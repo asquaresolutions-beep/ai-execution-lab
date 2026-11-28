@@ -13,8 +13,8 @@
 //   remaining = limit − reserve − otherSendsToday − dripAttemptsToday − campaignAttemptsToday
 //
 //   otherSendsToday        distinct messages with a provider 'sent' or 'suppressed' event
-//                          since 00:00 UTC that are NOT attributed to a campaign: on-demand
-//                          mail, and the drip's own sends once their events have arrived;
+//                          since 00:00 UTC that are attributed neither to a campaign nor to the
+//                          welcome drip (no `welcomeKey`): on-demand mail;
 //   dripAttemptsToday      drip attempts claimed since 00:00 UTC − DRIP_CLAIM_LOOKBACK_MS by any run, except those
 //                          the provider definitely did not send (failed, deferred, skipped);
 //   campaignAttemptsToday  campaign attempts claimed since 00:00 UTC − CAMPAIGN_CLAIM_LOOKBACK_MS,
@@ -26,7 +26,14 @@
 // lookback onwards therefore covers every campaign message the provider can count today,
 // including those whose events are late or were never stored (the webhook's store write is
 // best-effort). Counting the events as well would count each campaign message twice.
-// A drip send is counted twice once its event arrives (drip events carry no attribution):
+// The same holds for the welcome drip (asq-quota-count-welcome-once-v1): its only provider call
+// (welcome-sequence.ts) follows the claim it created ("Only the run that creates the claim may
+// call the provider") and is the only caller that passes `welcomeKey`, so every drip message is
+// in dripAttemptsToday. Its events therefore stay out of otherSendsToday too. A drip claim is left
+// out of dripAttemptsToday only when the provider definitely did not send (failed = a 4xx refusal,
+// deferred = 429/account refusal, skipped = not attempted), which never produces a 'sent' event.
+// Until 14 Nov 2026 drip events carried no attribution and each drip send was counted twice.
+// A drip event that somehow arrives without `welcomeKey` is still counted as other mail:
 // that can only make a sender stop early, never late.
 //
 // What this guarantees: the drip and campaigns together start no attempt once
@@ -72,7 +79,7 @@ const DRIP_NOT_SENT = new Set(['failed', 'deferred', 'skipped'])
 export interface DailyQuotaReading {
   limit: number
   reserve: number
-  /** Provider-reported messages today that no campaign claims (see the header). */
+  /** Provider-reported messages today that no campaign or drip claim covers (see the header). */
   otherSendsToday: number
   dripAttemptsToday: number
   campaignAttemptsToday: number
@@ -97,9 +104,9 @@ export function quotaErrorText(err: unknown): string {
   return raw.replace(/[^\s<>"'`,;:()[\]]+(?:@|%40)[^\s<>"'`,;:()[\]]+/gi, '[address]').slice(0, 200)
 }
 
-/** Provider-reported messages since `dayStartMs` that are not attributed to a campaign. Pure. */
+/** Provider-reported messages since `dayStartMs` attributed neither to a campaign nor to the welcome drip. Pure. */
 export function countOtherProviderSends(events: readonly ProviderEventLike[], dayStartMs: number): number {
-  return countProviderSends(events.filter((e) => !e.campaignId), dayStartMs)
+  return countProviderSends(events.filter((e) => !e.campaignId && !e.welcomeKey), dayStartMs)
 }
 
 /**
