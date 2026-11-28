@@ -48,12 +48,13 @@ globalThis.fetch = async (url, init) => {
   const body = JSON.parse(String(init?.body ?? '{}'))
   const to = Array.isArray(body.to) ? body.to[0] : body.to
   const campaignTag = (body.tags || []).find((t) => /campaign/i.test(String(t.name)))
-  const req = { n: provider.requests.length + 1, to, key: (init?.headers || {})['Idempotency-Key'] ?? null, campaignId: campaignTag ? String(campaignTag.value) : null }
+  const welcomeTag = (body.tags || []).find((t) => String(t.name) === 'welcomeKey')
+  const req = { n: provider.requests.length + 1, to, key: (init?.headers || {})['Idempotency-Key'] ?? null, campaignId: campaignTag ? String(campaignTag.value) : null, welcomeKey: welcomeTag ? String(welcomeTag.value) : null }
   provider.requests.push(req)
   const status = provider.respond ? provider.respond(req) : 200
   if (status < 300 && provider.webhook && provider.real) {
-    // What the webhook stores for an accepted message: campaign mail carries its campaign id.
-    await provider.real.set('email_events', null, { type: 'sent', email: String(to).toLowerCase(), ts: Date.now(), messageId: `msg_q_${req.n}`, campaignId: req.campaignId })
+    // What the webhook stores for an accepted message: campaign mail carries its campaign id, drip mail its welcomeKey.
+    await provider.real.set('email_events', null, { type: 'sent', email: String(to).toLowerCase(), ts: Date.now(), messageId: `msg_q_${req.n}`, campaignId: req.campaignId, ...(req.welcomeKey ? { welcomeKey: req.welcomeKey } : {}) })
   }
   return new Response(JSON.stringify(status < 300 ? { id: `msg_q_${req.n}` } : { message: `refused ${status}` }), { status, headers: { 'content-type': 'application/json' } })
 }
@@ -145,7 +146,7 @@ const post = (body) => POST(new Request('https://lab.example.test/api/admin/camp
 // ════════════════════════════════════════════════════════════════════════════════
 // The reading
 // ════════════════════════════════════════════════════════════════════════════════
-test('Q1 the reading: other mail, drip attempts and campaign attempts each count once; campaign events, yesterday and non-sends do not', async () => {
+test('Q1 the reading: other mail, drip attempts and campaign attempts each count once; campaign and drip events, yesterday and non-sends do not', async () => {
   const h = harness()
   const now = Date.now()
   const day = W.utcDayStart(now)
@@ -158,6 +159,7 @@ test('Q1 the reading: other mail, drip attempts and campaign attempts each count
   await ev({ type: 'delivered', ts: day + 4000, messageId: 'm1' })                                // delivery of a counted message
   for (let i = 0; i < 3; i++) await ev({ type: 'sent', ts: day - 1000 - i, messageId: `y${i}` })  // yesterday
   for (let i = 0; i < 4; i++) await ev({ type: 'sent', ts: day + 5000 + i, messageId: `c${i}`, campaignId: 'c1' })   // campaign mail: counted by its claims
+  for (let i = 0; i < 3; i++) await ev({ type: 'sent', ts: day + 6000 + i, messageId: `w${i}`, welcomeKey: `welcome-rec${i}-step1` })   // drip mail: counted by its claims, once
 
   const drip = (seq, outcome, at = day + 10_000) => h.real.set(DRIP, `rec__s1__c${seq}`, { recordId: 'rec', step: 1, seq, keyGen: 1, runId: 'r', claimedAt: new Date(at).toISOString(), claimedAtMs: at, ...(outcome === undefined ? {} : { outcome }) })
   await drip(1, 'sent'); await drip(2, 'unknown'); await drip(3, undefined)                      // 3 that may have gone out
