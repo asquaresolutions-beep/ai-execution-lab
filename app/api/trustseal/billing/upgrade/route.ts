@@ -35,10 +35,13 @@ export async function POST(req: Request) {
   if (!ok) return NextResponse.json({ error: 'razorpay_error' }, { status: 502 })
 
   // Persist immediately so entitlement reflects Business now; the webhook will
-  // reconcile (applyTransition preserves the tier set here).
+  // reconcile (applyTransition preserves the tier set here; if the webhook lands
+  // first, the configured Business plan id resolves to business/monthly anyway).
+  // The only Business plan used here is MONTHLY, so the interval is stored with it —
+  // a later reactivation then re-buys Business Monthly, not an unconfigured yearly.
   try {
     await getStore().update<Subscription>(SUBSCRIPTIONS, user.uid, {
-      plan: 'business', razorpayPlanId: businessPlanId, updatedAt: Date.now(),
+      plan: 'business', interval: 'monthly', razorpayPlanId: businessPlanId, updatedAt: Date.now(),
     })
   } catch { /* webhook will still reconcile from the Razorpay-side change */ }
 

@@ -61,8 +61,19 @@ export async function POST(req: Request) {
     const { firstSeen } = await persistEventOnce(store, event, digest)
     if (!firstSeen) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
-    const { applied, previousStatus, nextStatus } = await applyAndUpsert(store, event)
-    await markProcessed(store, event.eventId, applied ? `applied:${nextStatus}` : 'noop')
+    const { applied, previousStatus, nextStatus, decision, unmappedPlan } = await applyAndUpsert(store, event)
+    // The event row records WHY a refused event was a no-op (e.g. noop:stale_subscription).
+    await markProcessed(store, event.eventId, applied ? `applied:${nextStatus}` : `noop:${decision ?? 'unknown'}`)
+
+    // Cases a human must look at: a second subscription charging while the stored one
+    // is still renewing (possible double charge), or a plan id with no configured tier
+    // (applied as plan 'free' — no entitlement granted).
+    if (decision === 'concurrent_subscription' || unmappedPlan) {
+      await reportError('webhook.razorpay.review', new Error(decision === 'concurrent_subscription' ? 'concurrent subscription event refused' : 'unmapped Razorpay plan id'), {
+        severity: 'warning',
+        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision },
+      })
+    }
 
     if (applied && nextStatus !== 'none') {
       const action = auditActionFor(previousStatus, nextStatus)

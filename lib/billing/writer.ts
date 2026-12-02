@@ -13,8 +13,9 @@
 //   • applyTransition is itself idempotent + order-safe, so re-processing never
 //     double-applies or downgrades.
 // ─────────────────────────────────────────────────────────────────
-import { applyTransition, pendingSubscription } from './webhook.ts'
-import type { NormalizedSubEvent } from './webhook.ts'
+import { applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity } from './webhook.ts'
+import type { NormalizedSubEvent, PlanResolver, EventDecision } from './webhook.ts'
+import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
@@ -27,7 +28,7 @@ import type { DocumentStore } from '@/lib/store/adapter'
  */
 export async function createPendingSubscription(
   store: DocumentStore,
-  opts: { uid: string; interval: BillingInterval; razorpaySubscriptionId: string; razorpayPlanId: string; razorpayCustomerId?: string | null; plan?: BillingPlan },
+  opts: { uid: string; interval: BillingInterval; razorpaySubscriptionId: string; razorpayPlanId: string; razorpayCustomerId?: string | null; plan: Exclude<BillingPlan, 'free'> },
   now: number = Date.now(),
 ): Promise<Subscription> {
   const sub = pendingSubscription(opts.uid, opts, now)
@@ -72,23 +73,37 @@ export interface ApplyResult {
   applied: boolean
   previousStatus: SubscriptionStatus | 'none'
   nextStatus: SubscriptionStatus | 'none'
+  /** Why the event was applied or refused (identity / ordering / idempotency guard). */
+  decision?: EventDecision
+  /** Applied, but the plan id has no configured identity → tier set to 'free'. */
+  unmappedPlan?: boolean
 }
 
 /**
  * Load the account's subscription, apply the event via the pure state machine, and
  * persist only when state actually changed. No account (no notes.uid, no existing
- * doc) or a no-op (idempotent / out-of-order) returns applied=false.
+ * doc) or a refusal (duplicate / out-of-order / stale or concurrent subscription)
+ * returns applied=false with the `decision` that explains it.
+ *
+ * `resolvePlan` maps a Razorpay plan id to its configured tier; production uses
+ * the env-backed resolver (exact match on the RAZORPAY_PLAN_* ids only).
  */
-export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent): Promise<ApplyResult> {
+export async function applyAndUpsert(
+  store: DocumentStore,
+  event: NormalizedSubEvent,
+  resolvePlan: PlanResolver = envPlanResolver,
+): Promise<ApplyResult> {
   const uid = event.uid
   const current = uid ? (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null : null
-  const next = applyTransition(current, event)
+  const decision = classifyEvent(current, event)
+  const next = applyTransition(current, event, resolvePlan)
 
-  if (!next) return { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none' }
-  if (current && next === current) return { applied: false, previousStatus: current.status, nextStatus: current.status }
+  if (!next) return { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none', decision }
+  if (current && next === current) return { applied: false, previousStatus: current.status, nextStatus: current.status, decision }
 
+  const unmappedPlan = resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan).unmapped
   await store.set<Subscription>(SUBSCRIPTIONS, next.id, next)
-  return { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status }
+  return { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status, decision, unmappedPlan: unmappedPlan || undefined }
 }
 
 /**

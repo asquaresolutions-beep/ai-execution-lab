@@ -20,7 +20,11 @@ ok('plans: Business monthly = ₹1,999 (199900 paise)', planOption('monthly', 'b
 ok('plans: Business options have tier business', PLAN_OPTIONS.filter((p) => p.tier === 'business').length === 2)
 ok('plans: Pro options unchanged (tier pro)', planOption('monthly')?.tier === 'pro' && planOption('yearly')?.tier === 'pro')
 ok('plans: tier resolves from business plan id', planTierForRazorpayPlanId('plan_biz', { RAZORPAY_PLAN_BUSINESS_MONTHLY: 'plan_biz' }) === 'business')
-ok('plans: pro/unknown/null plan id → pro', planTierForRazorpayPlanId('plan_pro', {}) === 'pro' && planTierForRazorpayPlanId(null) === 'pro')
+// Billing-safety phase 1 (intentional spec change): an unknown / unconfigured / null
+// plan id NO LONGER defaults to 'pro' (that granted Pro to any unmapped plan). Only a
+// configured plan id maps to a tier; anything else → null (caller grants nothing).
+ok('plans: configured pro plan id → pro', planTierForRazorpayPlanId('plan_pro', { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_pro' }) === 'pro')
+ok('plans: unknown/unconfigured/null plan id → null (fail-safe, no tier)', planTierForRazorpayPlanId('plan_pro', {}) === null && planTierForRazorpayPlanId(null) === null)
 
 // ── entitlement (additive, non-regressive) ──
 ok('model: PLANS.business exists with monitoring', PLANS.business && PLANS.business.features.monitoring === true)
@@ -40,7 +44,10 @@ ok('webhook: pendingSubscription defaults to pro', pendingSubscription('u', { in
 const cur = sub({ plan: 'business', status: 'created', currentEnd: null, lastEventAt: NOW - 10_000 })
 const evt = { eventId: 'e1', type: 'subscription.activated', subscriptionId: 's', planId: 'p', uid: 'u', createdAt: NOW, currentStart: NOW, currentEnd: NOW + 86_400_000 }
 ok('webhook: applyTransition PRESERVES business tier', applyTransition(cur, evt)?.plan === 'business')
-ok('webhook: applyTransition defaults to pro with no prior record', applyTransition(null, evt)?.plan === 'pro')
+// Billing-safety phase 1 (intentional spec change): with no prior record the tier is
+// derived ONLY from a configured plan id — never a hardcoded 'pro' default.
+ok('webhook: no prior record + unknown plan id → free (no entitlement)', applyTransition(null, evt)?.plan === 'free' && deriveEntitlement(applyTransition(null, evt), NOW).active === false)
+ok('webhook: no prior record + configured Business plan id → business', applyTransition(null, evt, (id) => (id === 'p' ? { tier: 'business', interval: 'monthly' } : null))?.plan === 'business')
 
 // ── PART 1 wiring: checkout + UI ──
 const subRoute = read('app/api/trustseal/billing/subscribe/route.ts')

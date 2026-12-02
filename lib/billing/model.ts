@@ -24,6 +24,14 @@ export type BillingInterval = 'monthly' | 'yearly'
 export type SubscriptionStatus =
   | 'none' | 'created' | 'active' | 'past_due' | 'halted' | 'cancelled' | 'expired'
 
+// Server-side identity of a CONFIGURED Razorpay plan id (tier + billing interval).
+// Produced only by plans.planIdentityForRazorpayPlanId (env-matched); an unknown,
+// legacy or unconfigured plan id has NO identity (null) and must never grant a tier.
+export interface PlanIdentity {
+  tier: Exclude<BillingPlan, 'free'>
+  interval: BillingInterval
+}
+
 // ── Stored documents ──────────────────────────────────────────────
 // One subscription per account (owner-scoped v1); doc id = Firebase uid.
 export interface Subscription {
@@ -154,8 +162,10 @@ function paidEntitlement(plan: 'pro' | 'business', status: SubscriptionStatus, c
  *                        grace) — access ends exactly at currentEnd.
  *  - created / expired / none / free: Free.
  *
- * The tier (pro vs business) comes from sub.plan, which the webhook sets from the
- * Razorpay plan id (see plans.planTierForRazorpayPlanId).
+ * The tier (pro vs business) comes from sub.plan: set server-side at /subscribe or
+ * /upgrade, preserved while the Razorpay plan id is unchanged, and otherwise
+ * re-derived ONLY from a configured plan id (plans.planIdentityForRazorpayPlanId).
+ * An unknown plan id yields plan 'free' → no entitlement (fail-safe).
  */
 export function deriveEntitlement(sub: Subscription | null | undefined, now: number): Entitlement {
   const plan = sub?.plan

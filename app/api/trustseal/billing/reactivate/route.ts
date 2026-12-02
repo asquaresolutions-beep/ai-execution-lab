@@ -31,7 +31,12 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'not_cancel_scheduled' }, { status: 409 })
   }
 
-  const opt = sub.interval ? planOption(sub.interval) : null
+  // Preserve the customer's paid tier (Pro stays Pro, Business stays Business). A
+  // record without a paid tier (free / unmapped / legacy) is never re-sold a guessed
+  // plan — it must go through normal checkout instead.
+  const tier = sub.plan === 'pro' || sub.plan === 'business' ? sub.plan : null
+  if (!tier) return NextResponse.json({ error: 'not_eligible', plan: sub.plan }, { status: 409 })
+  const opt = sub.interval ? planOption(sub.interval, tier) : null
   if (!opt) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
   const planId = process.env[opt.envVar]
   if (!planId) return NextResponse.json({ error: 'plan_not_configured' }, { status: 503 })

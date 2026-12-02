@@ -16,7 +16,8 @@
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
 import { reconcileSubscription } from './webhook.ts'
-import type { RazorpaySnapshot } from './webhook.ts'
+import type { RazorpaySnapshot, PlanResolver } from './webhook.ts'
+import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
@@ -30,15 +31,23 @@ export interface ReconcileOutcome {
   healed: boolean
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
-  skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot'
+  skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot' | 'identity_mismatch'
+  /** Healed, but the snapshot's plan id has no configured identity → tier 'free'. */
+  unmappedPlan?: boolean
 }
 
-/** Reconcile one account's subscription against Razorpay. Fail-closed + idempotent. */
+/**
+ * Reconcile one account's subscription against Razorpay. Fail-closed + idempotent.
+ * Identity-safe: a snapshot that is not of the stored subscription (or carries a
+ * different notes.uid) is skipped, never applied. Plan-safe: the tier follows the
+ * configured plan ids via `resolvePlan` (never hardcoded).
+ */
 export async function reconcileAccount(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
   uid: string,
   now: number = Date.now(),
+  resolvePlan: PlanResolver = envPlanResolver,
 ): Promise<ReconcileOutcome> {
   const local = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
   const from = local?.status ?? 'none'
@@ -54,11 +63,12 @@ export async function reconcileAccount(
   }
   if (!snap) return { uid, changed: false, healed: false, from, to: from, skipped: 'no_snapshot' }
 
-  const r = reconcileSubscription(local, snap, now)
+  const r = reconcileSubscription(local, snap, now, resolvePlan)
+  if (r.identityMismatch) return { uid, changed: false, healed: false, from, to: from, skipped: 'identity_mismatch' }
   if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to }
 
   await store.set<Subscription>(SUBSCRIPTIONS, r.next.id, r.next)
-  return { uid, changed: true, healed: true, from: r.from, to: r.to }
+  return { uid, changed: true, healed: true, from: r.from, to: r.to, ...(r.unmappedPlan ? { unmappedPlan: true } : {}) }
 }
 
 export interface ReconcileSweep {
@@ -79,10 +89,11 @@ const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', '
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number } = {},
+  opts: { now?: number; limit?: number; resolvePlan?: PlanResolver } = {},
 ): Promise<ReconcileSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 100
+  const resolvePlan = opts.resolvePlan ?? envPlanResolver
   const seen = new Set<string>()
   const outcomes: ReconcileOutcome[] = []
 
@@ -95,7 +106,7 @@ export async function reconcileDue(
     for (const row of rows) {
       if (seen.has(row.id)) continue
       seen.add(row.id)
-      outcomes.push(await reconcileAccount(store, fetcher, row.id, now))
+      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, resolvePlan))
     }
   }
 

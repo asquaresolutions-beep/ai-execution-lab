@@ -22,7 +22,14 @@ export async function GET(req: Request) {
     const { scanned, healed, outcomes } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 200 })
     for (const o of outcomes) {
       if (o.healed) {
-        await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to } })
+        await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}) } })
+      }
+      // Identity guard refusals and unmapped plan ids are never silent.
+      if (o.skipped === 'identity_mismatch' || o.unmappedPlan) {
+        await reportError('cron.billing_reconcile.review', new Error(o.skipped === 'identity_mismatch' ? 'snapshot identity mismatch (skipped)' : 'unmapped Razorpay plan id'), {
+          severity: 'warning',
+          meta: { uid: o.uid, skipped: o.skipped ?? null },
+        })
       }
     }
     return NextResponse.json({ ok: true, scanned, healed })

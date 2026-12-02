@@ -115,7 +115,12 @@ ok('reconcile: leaves lastEventId/At untouched (webhook ordering preserved)', ((
   s._set(SUBSCRIPTIONS, 'u_drift', sub({ id: 'u_drift', accountId: 'u_drift', razorpaySubscriptionId: 'sub_d', status: 'past_due' }))
   s._set(SUBSCRIPTIONS, 'u_ok', sub({ id: 'u_ok', accountId: 'u_ok', razorpaySubscriptionId: 'sub_o', status: 'active' }))
   s._set(SUBSCRIPTIONS, 'u_done', sub({ id: 'u_done', accountId: 'u_done', razorpaySubscriptionId: 'sub_x', status: 'expired' })) // terminal, excluded
-  const fetcher = async (id) => id === 'sub_d' ? snap({ status: 'active', currentEnd: T + 90 * 86400000 }) : snap()
+  // Like Razorpay's GET /subscriptions/:id, the fake returns the REQUESTED subscription
+  // with its own notes.uid (billing-safety phase 1 adds an identity guard that refuses
+  // a snapshot of a different subscription/account — the old fixture returned sub_ABC
+  // / user_1 for every id).
+  const owner = { sub_d: 'u_drift', sub_o: 'u_ok', sub_x: 'u_done' }
+  const fetcher = async (id) => ({ ...(id === 'sub_d' ? snap({ status: 'active', currentEnd: T + 90 * 86400000 }) : snap()), subscriptionId: id, uid: owner[id] })
   const res = await reconcileDue(s, fetcher, { now: T, limit: 50 })
   ok('sweep: scans non-terminal subs only (expired excluded)', res.scanned === 2)
   ok('sweep: heals exactly the drifted one', res.healed === 1 && res.outcomes.find((o) => o.uid === 'u_drift').to === 'active')

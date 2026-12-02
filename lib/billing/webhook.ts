@@ -13,7 +13,7 @@
 // byte-identical.
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan } from '@/lib/billing/model'
+import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PlanIdentity } from '@/lib/billing/model'
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
 export type BillingAuditAction =
@@ -142,12 +142,14 @@ export function parseRazorpayEvent(body: unknown, eventId: string): NormalizedSu
 // activation/charge webhook lands. The id == uid (one subscription per account).
 export function pendingSubscription(
   uid: string,
-  opts: { interval: BillingInterval; razorpaySubscriptionId: string; razorpayPlanId: string; razorpayCustomerId?: string | null; plan?: BillingPlan },
+  opts: { interval: BillingInterval; razorpaySubscriptionId: string; razorpayPlanId: string; razorpayCustomerId?: string | null; plan: Exclude<BillingPlan, 'free'> },
   now: number,
 ): Subscription {
   return {
-    // Tier is decided by the caller (the /subscribe route knows the PlanOption tier)
-    // and PRESERVED across transitions — keeps this pure module free of value imports.
+    // Tier is decided by the caller (the /subscribe route passes the PlanOption tier;
+    // the type REQUIRES it) and PRESERVED across transitions while the Razorpay plan
+    // id is unchanged. The runtime fallback only serves legacy untyped callers; the
+    // record is 'created' (not entitled) either way.
     id: uid, accountId: uid, plan: opts.plan ?? 'pro', interval: opts.interval, status: 'created',
     razorpayCustomerId: opts.razorpayCustomerId ?? null,
     razorpaySubscriptionId: opts.razorpaySubscriptionId,
@@ -158,38 +160,147 @@ export function pendingSubscription(
 }
 
 // ── State machine ─────────────────────────────────────────────────
+// A record built from an event/snapshot with no prior doc starts with NO paid tier;
+// the tier is then derived only from a configured plan id (resolvePlanIdentity).
 function skeleton(uid: string, subscriptionId: string): Subscription {
   return {
-    id: uid, accountId: uid, plan: 'pro', interval: null, status: 'created',
+    id: uid, accountId: uid, plan: 'free', interval: null, status: 'created',
     razorpayCustomerId: null, razorpaySubscriptionId: subscriptionId, razorpayPlanId: null,
     currentStart: null, currentEnd: null, cancelAtCycleEnd: false,
     scheduledChange: null, lastEventId: null, lastEventAt: null, updatedAt: 0,
   }
 }
 
+// ── Plan identity (injected — this module stays pure) ─────────────
+/**
+ * Resolves a Razorpay plan id to its server-side identity, or null when the id is
+ * unknown / unconfigured. Production injects plans.envPlanResolver; the default
+ * here knows NO plans, so an unconfigured caller can never grant a paid tier.
+ */
+export type PlanResolver = (planId: string) => PlanIdentity | null
+const NO_PLANS: PlanResolver = () => null
+
+export interface ResolvedPlan {
+  plan: BillingPlan
+  interval: BillingInterval | null
+  /** true when the tier could not be established (unknown plan id) → plan 'free'. */
+  unmapped: boolean
+}
+
+/**
+ * PURE: decide the tier + interval a record should carry for an incoming plan id.
+ *
+ *  1. Same subscription and the plan id is unchanged (or either side has none —
+ *     legacy records without razorpayPlanId) → KEEP the stored tier. It was set by
+ *     our own server (/subscribe or /upgrade) for this exact subscription.
+ *  2. A different subscription on the SAME plan id (reactivation) → keep the tier.
+ *  3. Otherwise (plan changed, adopted subscription with a new plan, or no record)
+ *     → the tier comes ONLY from a configured plan id via `resolve`.
+ *  4. Unknown / unconfigured plan id → plan 'free' (no entitlement), unmapped=true.
+ *     Never guess 'pro'.
+ */
+export function resolvePlanIdentity(
+  current: Subscription | null,
+  subscriptionId: string,
+  planId: string | null,
+  resolve: PlanResolver,
+): ResolvedPlan {
+  // Only a PAID stored tier is preserved; a stored 'free' (previously unmapped) is
+  // re-resolved so a later-configured plan id can still map correctly.
+  if (current && (current.plan === 'pro' || current.plan === 'business')) {
+    const sameSub = !current.razorpaySubscriptionId || current.razorpaySubscriptionId === subscriptionId
+    const samePlan = planId != null && current.razorpayPlanId != null && planId === current.razorpayPlanId
+    if (samePlan || (sameSub && (planId == null || current.razorpayPlanId == null))) {
+      return { plan: current.plan, interval: current.interval, unmapped: false }
+    }
+  }
+  const id = planId ? resolve(planId) : null
+  if (id) return { plan: id.tier, interval: id.interval, unmapped: false }
+  return { plan: 'free', interval: current?.interval ?? null, unmapped: true }
+}
+
+// ── Subscription identity + ordering guard ────────────────────────
+/**
+ * What to do with an event, decided BEFORE any state is touched:
+ *  - 'apply'      same subscription as the stored one (or no stored subscription yet)
+ *  - 'adopt'      activation/charge of a DIFFERENT subscription for this account while
+ *                 the stored one can no longer renew on its own (cancel-scheduled,
+ *                 cancelled, halted, expired, not yet paid, past due) — e.g. a
+ *                 reactivation replacing a cancel-at-cycle-end subscription
+ *  - 'stale_subscription'      any other event of a DIFFERENT subscription (cancelled,
+ *                 completed, halted, pending, updated, authenticated) — it must never
+ *                 change the stored subscription
+ *  - 'concurrent_subscription' activation/charge of a different subscription while the
+ *                 stored one is cleanly active and renewing — needs human review
+ *                 (possible double charge); never auto-switches
+ *  - 'duplicate'  same event id already applied (idempotent replay)
+ *  - 'out_of_order' older than the last applied event
+ *  - 'no_account' no stored record and no notes.uid
+ *
+ * Identity is checked FIRST: a different subscription's deactivating event is
+ * refused regardless of its timestamp.
+ */
+export type EventDecision =
+  | 'apply' | 'adopt' | 'stale_subscription' | 'concurrent_subscription'
+  | 'duplicate' | 'out_of_order' | 'no_account'
+
+export function classifyEvent(current: Subscription | null, event: NormalizedSubEvent): EventDecision {
+  if (!current) return event.uid ? 'apply' : 'no_account'
+  if (current.lastEventId === event.eventId) return 'duplicate'
+
+  const stored = current.razorpaySubscriptionId
+  const sameSubscription = !stored || stored === event.subscriptionId
+  const isOlder = current.lastEventAt != null && event.createdAt < current.lastEventAt
+
+  if (!sameSubscription) {
+    const isActivation = event.type === 'subscription.activated' || event.type === 'subscription.charged'
+    if (!isActivation) return 'stale_subscription'
+    if (isOlder) return 'out_of_order'
+    const storedRenews = current.status === 'active' && !current.cancelAtCycleEnd
+    return storedRenews ? 'concurrent_subscription' : 'adopt'
+  }
+  return isOlder ? 'out_of_order' : 'apply'
+}
+
 /**
  * Apply a normalized event to the current subscription, returning the next state.
  * PURE and deterministic (no clock — derives all timestamps from the event).
  *
+ *  - Identity-safe: an event for a DIFFERENT subscription than the stored one never
+ *    changes it, except an activation/charge that adopts a replacement subscription
+ *    (see classifyEvent). A delayed `cancelled` from an old subscription cannot
+ *    deactivate the customer's newer active subscription.
  *  - Idempotent: re-applying the same eventId returns the current state unchanged.
  *  - Order-safe: an event OLDER than the last applied one is ignored, so a late
  *    `pending` can never downgrade an already-recovered `active` subscription.
+ *  - Plan-safe: the tier follows resolvePlanIdentity — preserved while the plan id
+ *    is unchanged, otherwise only from a configured plan id; unknown → 'free'.
  *  - Returns null only when no account can be resolved (no current doc AND no
- *    notes.uid on the event) — the caller logs/skips.
+ *    notes.uid on the event) — the caller logs/skips. Every other refusal returns
+ *    `current` itself (reference-equal), which callers treat as a no-op.
  */
-export function applyTransition(current: Subscription | null, event: NormalizedSubEvent): Subscription | null {
-  const uid = current?.accountId ?? event.uid
-  if (!uid) return null // cannot map event to an account
+export function applyTransition(
+  current: Subscription | null,
+  event: NormalizedSubEvent,
+  resolvePlan: PlanResolver = NO_PLANS,
+): Subscription | null {
+  const decision = classifyEvent(current, event)
+  if (decision === 'no_account') return null
+  if (decision !== 'apply' && decision !== 'adopt') return current
 
-  if (current) {
-    if (current.lastEventId === event.eventId) return current // idempotent replay
-    if (current.lastEventAt != null && event.createdAt < current.lastEventAt) return current // out-of-order
-  }
-
+  const uid = (current?.accountId ?? event.uid) as string
   const next: Subscription = { ...(current ?? skeleton(uid, event.subscriptionId)) }
-  // Preserve the tier set at /subscribe time (pro/business); only default to 'pro'
-  // when there's no prior record (e.g. an event seen before the pending write).
-  next.plan = current?.plan ?? 'pro'
+  const resolved = resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan)
+  next.plan = resolved.plan
+  next.interval = resolved.interval
+  if (decision === 'adopt') {
+    // A replacement subscription takes over: nothing subscription-specific from the
+    // previous one may leak into it (period, scheduled cancel/change).
+    next.currentStart = null
+    next.currentEnd = null
+    next.cancelAtCycleEnd = false
+    next.scheduledChange = null
+  }
   if (event.subscriptionId) next.razorpaySubscriptionId = event.subscriptionId
   if (event.planId) next.razorpayPlanId = event.planId
 
@@ -266,23 +377,48 @@ export interface ReconcileResult {
   next: Subscription | null
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
+  /** The snapshot is not of the stored subscription / account → never applied. */
+  identityMismatch?: boolean
+  /** The snapshot's plan id has no configured identity → tier set to 'free'. */
+  unmappedPlan?: boolean
 }
 
 /**
  * PURE: heal a local subscription against a Razorpay snapshot. Returns changed=false
- * (no write) when there is no drift, no account can be resolved, or the snapshot
- * status is unrecognized (fail-closed — never downgrade on an unknown status).
+ * (no write) when there is no drift, no account can be resolved, the snapshot is
+ * not OF the stored subscription/account (identity guard), or the snapshot status
+ * is unrecognized (fail-closed — never downgrade on an unknown status).
+ *
+ * The tier is NOT hardcoded: it follows resolvePlanIdentity (stored tier kept
+ * while the plan id is unchanged; otherwise only a configured plan id; unknown →
+ * 'free', flagged unmappedPlan).
  */
-export function reconcileSubscription(local: Subscription | null, snap: RazorpaySnapshot, now: number): ReconcileResult {
+export function reconcileSubscription(
+  local: Subscription | null,
+  snap: RazorpaySnapshot,
+  now: number,
+  resolvePlan: PlanResolver = NO_PLANS,
+): ReconcileResult {
   const uid = local?.accountId ?? snap.uid
   if (!uid) return { changed: false, next: null, from: local?.status ?? 'none', to: 'none' }
+
+  // Identity guard: only a snapshot of the STORED subscription, carrying THIS
+  // account's notes.uid (when present), may heal the record.
+  if (local && (
+    (local.razorpaySubscriptionId != null && snap.subscriptionId !== local.razorpaySubscriptionId)
+    || (snap.uid != null && snap.uid !== local.accountId)
+  )) {
+    return { changed: false, next: local, from: local.status, to: local.status, identityMismatch: true }
+  }
 
   const mapped = mapRazorpayStatus(snap.status)
   if (!mapped) return { changed: false, next: local, from: local?.status ?? 'none', to: local?.status ?? 'none' }
 
   const base = local ?? skeleton(uid, snap.subscriptionId)
   const next: Subscription = { ...base }
-  next.plan = 'pro'
+  const resolved = resolvePlanIdentity(local, snap.subscriptionId, snap.planId, resolvePlan)
+  next.plan = resolved.plan
+  next.interval = resolved.interval
   next.status = mapped
   next.razorpaySubscriptionId = snap.subscriptionId
   if (snap.planId) next.razorpayPlanId = snap.planId
@@ -300,7 +436,9 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
     || local.currentStart !== next.currentStart
     || local.razorpayPlanId !== next.razorpayPlanId
     || local.cancelAtCycleEnd !== next.cancelAtCycleEnd
+    || local.plan !== next.plan
+    || local.interval !== next.interval
   if (!changed) return { changed: false, next: local, from: local.status, to: local.status }
 
-  return { changed: true, next, from: local?.status ?? 'none', to: next.status }
+  return { changed: true, next, from: local?.status ?? 'none', to: next.status, unmappedPlan: resolved.unmapped || undefined }
 }
