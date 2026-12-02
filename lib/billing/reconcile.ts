@@ -15,18 +15,29 @@
 //     downgrades or clears local state on a transient failure.
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
-import { reconcileSubscription } from './webhook.ts'
+import { reconcileSubscription, reconcileReplacement, REPLACEMENT_CREATE_GRACE_MS, REPLACEMENT_CREATE_ABANDON_MS } from './webhook.ts'
 import type { RazorpaySnapshot, PlanResolver, ReconcileResult } from './webhook.ts'
 import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
-import type { Subscription, SubscriptionStatus } from './model.ts'
+import type { Subscription, SubscriptionStatus, ReplacementIntent } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
-import { withConditionalRetry } from './writer.ts'
+import { withConditionalRetry, attachReplacementSubscription, clearReplacementIntent, processDeferredEvents } from './writer.ts'
 import type { RetryOptions } from './writer.ts'
 import { AtomicStoreRequiredError } from '../store/conditional-commit.ts'
 
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
 export type SubscriptionFetcher = (subscriptionId: string) => Promise<RazorpaySnapshot | null>
+
+/** Result of looking up a subscription by its creation operation id (notes.op). */
+export type FindResult =
+  | { status: 'found'; subscriptionId: string; shortUrl: string | null }
+  | { status: 'not_found' }
+  | { status: 'error' }
+/** Port: find the subscription created for an operation (Razorpay list filtered by plan + time, matched on notes). */
+export type SubscriptionFinder = (q: { planId: string; uid: string; operationId: string; sinceMs: number }) => Promise<FindResult>
+
+export type ReplacementOutcome =
+  | 'adopted' | 'adopted_elsewhere' | 'waiting' | 'abandoned' | 'mismatch' | 'unknown' | 'in_flight' | 'gone'
 
 export interface ReconcileOutcome {
   uid: string
@@ -34,9 +45,81 @@ export interface ReconcileOutcome {
   healed: boolean
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
-  skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot' | 'identity_mismatch'
+  skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot' | 'identity_mismatch' | 'replacement_unknown'
   /** Healed, but the snapshot's plan id has no configured identity → tier 'free'. */
   unmappedPlan?: boolean
+  /** What happened to the account's expected replacement (CR-2), when it had one. */
+  replacement?: ReplacementOutcome
+  replacementReason?: string
+}
+
+/**
+ * CR-2: resolve the account's EXPLICIT replacement intent before anything else.
+ *  - creating, id unknown: within the create grace window → leave it (in flight);
+ *    otherwise look it up by operation id (finder). Found → attach. Not found after
+ *    REPLACEMENT_CREATE_ABANDON_MS → clear (documented terminal outcome). Lookup error →
+ *    'unknown' (old subscription NOT healed this run).
+ *  - known id: fetch THAT subscription (per attempt, after the versioned read) and apply
+ *    reconcileReplacement: adopt when paid; abandon when ended unpaid / expired; wait
+ *    otherwise; identity mismatch → never adopted, never cleared. Fetch error →
+ *    'unknown' (old subscription NOT healed this run — never downgrade merely because a
+ *    webhook or a fetch failed).
+ */
+async function reconcileIntent(
+  store: DocumentStore,
+  fetcher: SubscriptionFetcher,
+  uid: string,
+  intent0: ReplacementIntent,
+  now: number,
+  finder: SubscriptionFinder | undefined,
+  retry: RetryOptions,
+): Promise<{ outcome: ReplacementOutcome; blockOldHeal: boolean; to?: SubscriptionStatus; reason?: string; replacementId?: string }> {
+  let intentId = intent0.razorpaySubscriptionId
+  if (!intentId) {
+    if (now - intent0.createdAt < REPLACEMENT_CREATE_GRACE_MS) return { outcome: 'in_flight', blockOldHeal: false }
+    if (!finder) return { outcome: 'unknown', blockOldHeal: false, reason: 'no_finder' }
+    let found: FindResult
+    try {
+      found = await finder({ planId: intent0.razorpayPlanId, uid, operationId: intent0.operationId, sinceMs: intent0.createdAt - 10 * 60 * 1000 })
+    } catch {
+      found = { status: 'error' }
+    }
+    if (found.status === 'error') return { outcome: 'unknown', blockOldHeal: true, reason: 'lookup_error' }
+    if (found.status === 'not_found') {
+      if (now - intent0.createdAt >= REPLACEMENT_CREATE_ABANDON_MS) {
+        await clearReplacementIntent(store, uid, intent0.operationId, now, retry)
+        return { outcome: 'abandoned', blockOldHeal: false, reason: 'never_created' }
+      }
+      return { outcome: 'in_flight', blockOldHeal: false }
+    }
+    const a = await attachReplacementSubscription(store, uid, intent0.operationId, { razorpaySubscriptionId: found.subscriptionId, shortUrl: found.shortUrl }, now, retry)
+    if (a === 'adopted') return { outcome: 'adopted_elsewhere', blockOldHeal: false, replacementId: found.subscriptionId }
+    if (a === 'gone') return { outcome: 'gone', blockOldHeal: false }
+    if (a === 'mismatch') return { outcome: 'mismatch', blockOldHeal: false, reason: 'attached_id_differs' }
+    intentId = found.subscriptionId
+  }
+  const expectedId = intentId
+
+  return withConditionalRetry<{ outcome: ReplacementOutcome; blockOldHeal: boolean; to?: SubscriptionStatus; reason?: string; replacementId?: string }>(`replacement ${uid}`, async () => {
+    const cur = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
+    const local = cur?.data ?? null
+    if (local?.razorpaySubscriptionId === expectedId) return { done: true, value: { outcome: 'adopted_elsewhere' as const, blockOldHeal: false, replacementId: expectedId } }
+    const live = local?.replacementIntent
+    if (!cur || !local || !live || live.operationId !== intent0.operationId || live.razorpaySubscriptionId !== expectedId) {
+      return { done: true, value: { outcome: 'gone' as const, blockOldHeal: false } }
+    }
+    let snap: RazorpaySnapshot | null
+    try { snap = await fetcher(expectedId) } catch { snap = null }
+    if (!snap) return { done: true, value: { outcome: 'unknown' as const, blockOldHeal: true, reason: 'fetch_failed' } }
+    const dec = reconcileReplacement(local, snap, now)
+    if (dec.kind === 'wait') return { done: true, value: { outcome: 'waiting' as const, blockOldHeal: false, reason: dec.reason } }
+    if (dec.kind === 'mismatch') return { done: true, value: { outcome: 'mismatch' as const, blockOldHeal: false, reason: dec.reason } }
+    const ok = await store.commitAtomic([{ collection: SUBSCRIPTIONS, id: uid, data: dec.next as unknown as Record<string, unknown>, precondition: { version: cur.version } }])
+    if (!ok) return { done: false }
+    return dec.kind === 'adopt'
+      ? { done: true, value: { outcome: 'adopted' as const, blockOldHeal: false, to: dec.next.status, replacementId: expectedId } }
+      : { done: true, value: { outcome: 'abandoned' as const, blockOldHeal: false, reason: dec.reason } }
+  }, retry)
 }
 
 /**
@@ -52,9 +135,68 @@ export async function reconcileAccount(
   now: number = Date.now(),
   resolvePlan: PlanResolver = envPlanResolver,
   retry: RetryOptions = {},
+  ports: { finder?: SubscriptionFinder } = {},
 ): Promise<ReconcileOutcome> {
   if (typeof store.getVersioned !== 'function' || typeof store.commitAtomic !== 'function') throw new AtomicStoreRequiredError(store.name)
 
+  // CR-2: the EXPECTED replacement is resolved FIRST — before the old subscription is
+  // healed — so a paid replacement whose webhook was lost is adopted instead of the
+  // customer being moved to the old subscription's end state.
+  const pre = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
+  const intent = pre?.data?.replacementIntent ?? null
+  let replacement: ReplacementOutcome | undefined
+  let replacementReason: string | undefined
+  if (pre && intent) {
+    const r = await reconcileIntent(store, fetcher, uid, intent, now, ports.finder, retry)
+    replacement = r.outcome
+    replacementReason = r.reason
+    if (r.replacementId && (r.outcome === 'adopted' || r.outcome === 'adopted_elsewhere')) {
+      // events of the replacement that arrived before it could be correlated
+      await processDeferredEvents(store, r.replacementId, { resolvePlan, retry })
+    }
+    if (r.outcome === 'adopted') {
+      return { uid, changed: true, healed: true, from: pre.data.status, to: r.to ?? 'active', replacement, ...(replacementReason ? { replacementReason } : {}) }
+    }
+    if (r.blockOldHeal) {
+      const st = pre.data.status
+      return { uid, changed: false, healed: false, from: st, to: st, skipped: 'replacement_unknown', replacement, ...(replacementReason ? { replacementReason } : {}) }
+    }
+  }
+  const out = await healStored(store, fetcher, uid, now, resolvePlan, retry)
+  return replacement ? { ...out, replacement, ...(replacementReason ? { replacementReason } : {}) } : out
+}
+
+/**
+ * Resolve ONLY the account's replacement intent (used by /billing/reactivate before it
+ * would ever create another subscription). Same rules as the reconcile path.
+ */
+export async function reconcileReplacementIntent(
+  store: DocumentStore,
+  fetcher: SubscriptionFetcher,
+  uid: string,
+  now: number,
+  finder: SubscriptionFinder | undefined,
+  retry: RetryOptions = {},
+): Promise<{ outcome: ReplacementOutcome; reason?: string; replacementId?: string }> {
+  const pre = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
+  const intent = pre?.data?.replacementIntent
+  if (!intent) return { outcome: 'gone' }
+  const r = await reconcileIntent(store, fetcher, uid, intent, now, finder, retry)
+  if (r.replacementId && (r.outcome === 'adopted' || r.outcome === 'adopted_elsewhere')) {
+    await processDeferredEvents(store, r.replacementId, { retry })
+  }
+  return { outcome: r.outcome, reason: r.reason, replacementId: r.replacementId }
+}
+
+/** Heal the STORED subscription against its own Razorpay snapshot (identity-guarded, conditional). */
+async function healStored(
+  store: DocumentStore,
+  fetcher: SubscriptionFetcher,
+  uid: string,
+  now: number,
+  resolvePlan: PlanResolver,
+  retry: RetryOptions,
+): Promise<ReconcileOutcome> {
   // CR-3: one ATTEMPT = versioned read → Razorpay snapshot fetched AFTER that read →
   // decision → conditional commit. A conflict (a webhook committed meanwhile) re-runs
   // the whole attempt, INCLUDING a fresh snapshot, so a heal is never decided from a
@@ -107,7 +249,7 @@ const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', '
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number; resolvePlan?: PlanResolver } = {},
+  opts: { now?: number; limit?: number; resolvePlan?: PlanResolver; finder?: SubscriptionFinder } = {},
 ): Promise<ReconcileSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 100
@@ -124,7 +266,7 @@ export async function reconcileDue(
     for (const row of rows) {
       if (seen.has(row.id)) continue
       seen.add(row.id)
-      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, resolvePlan))
+      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, resolvePlan, {}, { finder: opts.finder }))
     }
   }
 

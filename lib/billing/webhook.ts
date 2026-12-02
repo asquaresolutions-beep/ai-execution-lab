@@ -13,7 +13,7 @@
 // byte-identical.
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PlanIdentity } from '@/lib/billing/model'
+import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PlanIdentity, ReplacementIntent, SupersededSubscription, SupersededKind } from '@/lib/billing/model'
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
 export type BillingAuditAction =
@@ -88,6 +88,8 @@ export interface NormalizedSubEvent {
   amount: number | null       // minor units (paise), from the payment entity
   currency: string | null
   cancelAtCycleEnd: boolean | null // Razorpay sub `cancel_at_cycle_end` (null if absent)
+  /** subscription.notes.op — the server operation id stamped at /reactivate (CR-2); null if absent. */
+  operationId: string | null
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
@@ -133,6 +135,7 @@ export function parseRazorpayEvent(body: unknown, eventId: string): NormalizedSu
     amount: pay && typeof pay.amount === 'number' ? pay.amount : null,
     currency: pay ? str(pay.currency) : null,
     cancelAtCycleEnd: bool(sub.cancel_at_cycle_end),
+    operationId: notes ? str(notes.op) : null,
   }
 }
 
@@ -242,60 +245,180 @@ export function resolvePlanIdentity(
   return { plan: 'free', interval: current?.interval ?? null, unmapped: true }
 }
 
+// ── Replacement lifecycle limits (CR-2) ───────────────────────────
+/** Most recent superseded ids kept per account (older ids fall back to "unknown" → never adopted). */
+export const SUPERSEDED_CAP = 20
+/** An unpaid replacement older than this is abandoned (checkout links are not kept open forever). */
+export const REPLACEMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000
+/** A 'creating' intent younger than this may still be inside its create request: never touched. */
+export const REPLACEMENT_CREATE_GRACE_MS = 2 * 60 * 1000
+/** A 'creating' intent with no Razorpay subscription found after this long is abandoned. */
+export const REPLACEMENT_CREATE_ABANDON_MS = 30 * 60 * 1000
+
+// ── Superseded subscriptions (CR-2) ───────────────────────────────
+/** PURE: add `id` to a superseded list (deduped, newest last, capped). */
+export function supersede(
+  list: SupersededSubscription[] | undefined,
+  id: string | null,
+  kind: SupersededKind,
+  at: number,
+): SupersededSubscription[] {
+  const base = (list ?? []).filter((x) => x.razorpaySubscriptionId !== id)
+  if (!id) return list ?? []
+  return [...base, { razorpaySubscriptionId: id, kind, at }].slice(-SUPERSEDED_CAP)
+}
+
+/** PURE: has this account explicitly moved away from subscription `id`? */
+export function isSuperseded(current: Subscription | null, id: string): boolean {
+  return !!current?.supersededSubscriptions?.some((x) => x.razorpaySubscriptionId === id)
+}
+
+/** PURE: a replacement intent that is still within its lifetime (server-ms TTL only). */
+export function hasFreshReplacementIntent(current: Subscription | null | undefined, now: number): boolean {
+  const i = current?.replacementIntent
+  return !!i && now - i.createdAt < REPLACEMENT_TTL_MS
+}
+
 // ── Subscription identity + ordering guard ────────────────────────
 /**
- * What to do with an event, decided BEFORE any state is touched:
- *  - 'apply'      same subscription as the stored one (or no stored subscription yet)
- *  - 'adopt'      activation/charge of a DIFFERENT subscription for this account while
- *                 the stored one can no longer renew on its own (cancel-scheduled,
- *                 cancelled, halted, expired, not yet paid, past due) — e.g. a
- *                 reactivation replacing a cancel-at-cycle-end subscription
- *  - 'stale_subscription'      any other event of a DIFFERENT subscription (cancelled,
- *                 completed, halted, pending, updated, authenticated) — it must never
- *                 change the stored subscription
- *  - 'concurrent_subscription' activation/charge of a different subscription while the
- *                 stored one is cleanly active and renewing — needs human review
- *                 (possible double charge); never auto-switches
- *  - 'duplicate'  same event id already applied (idempotent replay)
- *  - 'out_of_order' older than the last applied event
- *  - 'no_account' no stored record and no notes.uid
+ * What to do with an event, decided BEFORE any state is touched. Identity is checked
+ * FIRST — no decision compares an event of one subscription with the timeline of
+ * another, and no server clock is compared with Razorpay's.
  *
- * Identity is checked FIRST: a different subscription's deactivating event is
- * refused regardless of its timestamp.
+ *  - 'apply'      event of the STORED subscription (or no stored subscription yet)
+ *  - 'out_of_order' event of the stored subscription older than its last applied event
+ *  - 'duplicate'  same event id as the last applied one
+ *  - 'adopt_replacement'     activation/charge of the EXPLICITLY expected replacement
+ *                 (replacementIntent: matched by subscription id, or by notes.op while the
+ *                 id is not yet stored), with matching account, operation and plan id
+ *  - 'correlate_replacement' another event of the expected replacement while its id is
+ *                 not yet stored: records the id, changes nothing else
+ *  - 'replacement_pending'   non-activation event of the expected replacement (authenticated,
+ *                 pending, updated) — no state change
+ *  - 'replacement_abandoned' the expected replacement ended before it was ever adopted
+ *                 (cancelled/completed/halted): the intent is cleared, the id superseded
+ *  - 'replacement_mismatch'  looks like the expected replacement but the operation id or
+ *                 plan id does not match — never adopted, flagged for review
+ *  - 'stale_subscription'    event of a subscription this account already moved away from
+ *                 (supersededSubscriptions) — refused regardless of type or timestamp
+ *  - 'concurrent_subscription' activation/charge of an UNKNOWN subscription while the stored
+ *                 one still renews — refused, kept durably (deferred), flagged (double charge?)
+ *  - 'unexpected_subscription' any other event of an UNKNOWN subscription — never
+ *                 automatically adopted; kept durably (deferred) so it can be re-processed
+ *                 if it is later correlated
+ *  - 'no_account' no stored record and no notes.uid
  */
 export type EventDecision =
-  | 'apply' | 'adopt' | 'stale_subscription' | 'concurrent_subscription'
-  | 'duplicate' | 'out_of_order' | 'no_account'
+  | 'apply' | 'out_of_order' | 'duplicate'
+  | 'adopt_replacement' | 'correlate_replacement' | 'replacement_pending' | 'replacement_abandoned' | 'replacement_mismatch'
+  | 'stale_subscription' | 'concurrent_subscription' | 'unexpected_subscription'
+  | 'no_account'
+
+/** Decisions whose event is kept DURABLY (ledger status 'deferred', not processed) for later correlation. */
+export function isDeferredDecision(d: EventDecision): boolean {
+  return d === 'unexpected_subscription' || d === 'concurrent_subscription'
+}
+
+/** Decisions a human should review (reported by the webhook route). */
+export function isReviewDecision(d: EventDecision): boolean {
+  return d === 'concurrent_subscription' || d === 'unexpected_subscription' || d === 'replacement_mismatch'
+}
+
+const ACTIVATION: ReadonlySet<RazorpayEventType> = new Set(['subscription.activated', 'subscription.charged'])
+const TERMINAL: ReadonlySet<RazorpayEventType> = new Set(['subscription.cancelled', 'subscription.completed', 'subscription.halted'])
 
 export function classifyEvent(current: Subscription | null, event: NormalizedSubEvent): EventDecision {
   if (!current) return event.uid ? 'apply' : 'no_account'
   if (current.lastEventId === event.eventId) return 'duplicate'
 
   const stored = current.razorpaySubscriptionId
-  const sameSubscription = !stored || stored === event.subscriptionId
-  const isOlder = current.lastEventAt != null && event.createdAt < current.lastEventAt
-
-  if (!sameSubscription) {
-    const isActivation = event.type === 'subscription.activated' || event.type === 'subscription.charged'
-    if (!isActivation) return 'stale_subscription'
-    if (isOlder) return 'out_of_order'
-    const storedRenews = current.status === 'active' && !current.cancelAtCycleEnd
-    return storedRenews ? 'concurrent_subscription' : 'adopt'
+  const E = event.subscriptionId
+  // 1. the stored subscription: normal, order-guarded state machine
+  if (!stored || stored === E) {
+    const isOlder = current.lastEventAt != null && event.createdAt < current.lastEventAt
+    return isOlder ? 'out_of_order' : 'apply'
   }
-  return isOlder ? 'out_of_order' : 'apply'
+
+  // 2. the EXPLICITLY expected replacement (by stored id, or by operation id before the id is stored)
+  const intent = current.replacementIntent ?? null
+  const byId = !!intent?.razorpaySubscriptionId && intent.razorpaySubscriptionId === E
+  const byOp = !!intent && !intent.razorpaySubscriptionId && !!event.operationId && event.operationId === intent.operationId
+  if (intent && (byId || byOp)) {
+    const accountOk = event.uid != null && event.uid === current.accountId
+    const operationOk = event.operationId == null ? byId : event.operationId === intent.operationId
+    const planOk = event.planId != null && event.planId === intent.razorpayPlanId
+    if (!accountOk || !operationOk || !planOk) return 'replacement_mismatch'
+    if (ACTIVATION.has(event.type)) return 'adopt_replacement'
+    if (TERMINAL.has(event.type)) return 'replacement_abandoned'
+    return byOp ? 'correlate_replacement' : 'replacement_pending'
+  }
+
+  // 3. a subscription this account already moved away from: never takes over
+  if (isSuperseded(current, E)) return 'stale_subscription'
+
+  // 4. an UNKNOWN subscription: never automatically adopted
+  if (ACTIVATION.has(event.type)) {
+    const storedRenews = current.status === 'active' && !current.cancelAtCycleEnd
+    return storedRenews ? 'concurrent_subscription' : 'unexpected_subscription'
+  }
+  return 'unexpected_subscription'
 }
+
+/**
+ * PURE: switch the record to its expected replacement (shared by the webhook path and the
+ * reconcile path so both write identical state). The previous subscription is superseded
+ * ('replaced'); the tier/interval/plan come from the intent (set server-side from the
+ * configured catalog when the replacement was created); the intent is cleared.
+ */
+export function adoptReplacement(
+  current: Subscription,
+  intent: ReplacementIntent,
+  data: {
+    subscriptionId: string
+    status: SubscriptionStatus
+    currentStart: number | null
+    currentEnd: number | null
+    cancelAtCycleEnd: boolean
+    lastEventId: string | null
+    lastEventAt: number | null
+    at: number
+  },
+): Subscription {
+  const tierOk = isPaidTier(intent.tier)
+  return {
+    ...current,
+    supersededSubscriptions: supersede(current.supersededSubscriptions, current.razorpaySubscriptionId, 'replaced', data.at),
+    razorpaySubscriptionId: data.subscriptionId,
+    razorpayPlanId: intent.razorpayPlanId,
+    plan: tierOk ? intent.tier : 'free',
+    interval: intent.interval,
+    status: data.status,
+    currentStart: data.currentStart,
+    currentEnd: data.currentEnd,
+    cancelAtCycleEnd: data.cancelAtCycleEnd,
+    scheduledChange: null,
+    replacementIntent: null,
+    lastEventId: data.lastEventId,
+    lastEventAt: data.lastEventAt,
+    updatedAt: data.at,
+  }
+}
+
+// Paid states an `authenticated` event (the very first step of a subscription) must
+// never move a record back from.
+const PAID_OR_LATER: ReadonlySet<SubscriptionStatus> = new Set(['active', 'past_due', 'halted', 'cancelled', 'expired'])
 
 /**
  * Apply a normalized event to the current subscription, returning the next state.
  * PURE and deterministic (no clock — derives all timestamps from the event).
  *
- *  - Identity-safe: an event for a DIFFERENT subscription than the stored one never
- *    changes it, except an activation/charge that adopts a replacement subscription
- *    (see classifyEvent). A delayed `cancelled` from an old subscription cannot
- *    deactivate the customer's newer active subscription.
+ *  - Identity-safe (CR-2): only the stored subscription's events change its state; the
+ *    ONLY way to switch to another subscription is adopting the explicitly expected
+ *    replacement (classifyEvent). An old or unknown subscription can never take over.
  *  - Idempotent: re-applying the same eventId returns the current state unchanged.
  *  - Order-safe: an event OLDER than the last applied one is ignored, so a late
- *    `pending` can never downgrade an already-recovered `active` subscription.
+ *    `pending` can never downgrade an already-recovered `active` subscription; a late
+ *    `authenticated` never moves a paid record back to 'created'.
  *  - Plan-safe: the tier follows resolvePlanIdentity — preserved while the plan id
  *    is unchanged, otherwise only from a configured plan id; unknown → 'free'.
  *  - Returns null only when no account can be resolved (no current doc AND no
@@ -309,26 +432,44 @@ export function applyTransition(
 ): Subscription | null {
   const decision = classifyEvent(current, event)
   if (decision === 'no_account') return null
-  if (decision !== 'apply' && decision !== 'adopt') return current
+
+  if (current && decision === 'adopt_replacement') {
+    const intent = current.replacementIntent as ReplacementIntent
+    return adoptReplacement(current, intent, {
+      subscriptionId: event.subscriptionId,
+      status: STATUS_BY_EVENT[event.type] ?? 'active',
+      currentStart: event.currentStart,
+      currentEnd: event.currentEnd,
+      cancelAtCycleEnd: event.cancelAtCycleEnd === true,
+      lastEventId: event.eventId,
+      lastEventAt: event.createdAt,
+      at: event.createdAt,
+    })
+  }
+  if (current && decision === 'correlate_replacement') {
+    const intent = current.replacementIntent as ReplacementIntent
+    return { ...current, replacementIntent: { ...intent, razorpaySubscriptionId: event.subscriptionId, state: 'awaiting_payment' } }
+  }
+  if (current && decision === 'replacement_abandoned') {
+    return {
+      ...current,
+      replacementIntent: null,
+      supersededSubscriptions: supersede(current.supersededSubscriptions, event.subscriptionId, 'abandoned_replacement', event.createdAt),
+    }
+  }
+  if (decision !== 'apply') return current
 
   const uid = (current?.accountId ?? event.uid) as string
   const next: Subscription = { ...(current ?? skeleton(uid, event.subscriptionId)) }
   const resolved = resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan)
   next.plan = resolved.plan
   next.interval = resolved.interval
-  if (decision === 'adopt') {
-    // A replacement subscription takes over: nothing subscription-specific from the
-    // previous one may leak into it (period, scheduled cancel/change).
-    next.currentStart = null
-    next.currentEnd = null
-    next.cancelAtCycleEnd = false
-    next.scheduledChange = null
-  }
   if (event.subscriptionId) next.razorpaySubscriptionId = event.subscriptionId
   if (event.planId) next.razorpayPlanId = event.planId
 
   const mapped = STATUS_BY_EVENT[event.type]
-  if (mapped) next.status = mapped
+  const regress = event.type === 'subscription.authenticated' && current != null && PAID_OR_LATER.has(current.status)
+  if (mapped && !regress) next.status = mapped
 
   switch (event.type) {
     case 'subscription.activated':
@@ -376,6 +517,10 @@ export interface RazorpaySnapshot {
   currentStart: number | null // ms
   currentEnd: number | null   // ms
   cancelAtCycleEnd: boolean | null
+  /** notes.op (CR-2); null/undefined when absent. */
+  operationId?: string | null
+  /** Razorpay `paid_count` — number of successful charges; null/undefined when unknown. */
+  paidCount?: number | null
 }
 
 // Razorpay subscription status → our SubscriptionStatus. Unknown → null (skip,
@@ -464,4 +609,66 @@ export function reconcileSubscription(
   if (!changed) return { changed: false, next: local, from: local.status, to: local.status }
 
   return { changed: true, next, from: local?.status ?? 'none', to: next.status, unmappedPlan: resolved.unmapped || undefined }
+}
+
+// ── Replacement recovery from a Razorpay snapshot (CR-2) ──────────
+export type ReplacementDecision =
+  | { kind: 'adopt'; next: Subscription }
+  | { kind: 'wait'; reason: 'not_paid_yet' | 'charge_pending' | 'unknown_status' }
+  | { kind: 'abandon'; next: Subscription; reason: 'ended_unpaid' | 'expired_unpaid' }
+  | { kind: 'mismatch'; reason: 'subscription' | 'account' | 'operation' | 'plan' | 'no_intent' }
+
+const RZ_TERMINAL = new Set(['cancelled', 'expired', 'completed', 'halted'])
+
+/**
+ * PURE: decide what to do with the record's expected replacement given Razorpay's
+ * CURRENT snapshot of exactly that subscription (fetched by its stored id).
+ *  - Identity: the snapshot must be OF the expected subscription, carry THIS account's
+ *    notes.uid, the intent's notes.op (when present) and the intent's plan id —
+ *    otherwise 'mismatch' (never adopted, never cleared).
+ *  - Paid (paid_count ≥ 1, or status 'active' when paid_count is unknown) → 'adopt',
+ *    with the status Razorpay reports now (active / past_due / cancelled-but-paid …).
+ *  - Unpaid and ended in Razorpay → 'abandon' (documented terminal outcome).
+ *  - Unpaid and still open: 'wait' until REPLACEMENT_TTL_MS, then 'abandon'.
+ * The watermark after adoption is the snapshot's current period start (Razorpay's
+ * clock), so older events of the new subscription are ignored as out-of-order.
+ */
+export function reconcileReplacement(local: Subscription, snap: RazorpaySnapshot, now: number): ReplacementDecision {
+  const intent = local.replacementIntent
+  if (!intent || !intent.razorpaySubscriptionId) return { kind: 'mismatch', reason: 'no_intent' }
+  if (snap.subscriptionId !== intent.razorpaySubscriptionId) return { kind: 'mismatch', reason: 'subscription' }
+  if (snap.uid == null || snap.uid !== local.accountId) return { kind: 'mismatch', reason: 'account' }
+  if (snap.operationId != null && snap.operationId !== intent.operationId) return { kind: 'mismatch', reason: 'operation' }
+  if (snap.planId !== intent.razorpayPlanId) return { kind: 'mismatch', reason: 'plan' }
+
+  const paid = typeof snap.paidCount === 'number' ? snap.paidCount >= 1 : snap.status === 'active'
+  if (paid) {
+    const mapped = mapRazorpayStatus(snap.status)
+    if (!mapped || mapped === 'created') return { kind: 'wait', reason: 'unknown_status' }
+    return {
+      kind: 'adopt',
+      next: adoptReplacement(local, intent, {
+        subscriptionId: snap.subscriptionId,
+        status: mapped,
+        currentStart: snap.currentStart,
+        currentEnd: snap.currentEnd,
+        cancelAtCycleEnd: snap.cancelAtCycleEnd === true || (mapped === 'cancelled' && snap.currentEnd != null && snap.currentEnd > now),
+        lastEventId: null,
+        lastEventAt: snap.currentStart,
+        at: now,
+      }),
+    }
+  }
+  const abandon = (reason: 'ended_unpaid' | 'expired_unpaid'): ReplacementDecision => ({
+    kind: 'abandon',
+    reason,
+    next: {
+      ...local,
+      replacementIntent: null,
+      supersededSubscriptions: supersede(local.supersededSubscriptions, intent.razorpaySubscriptionId, 'abandoned_replacement', now),
+    },
+  })
+  if (RZ_TERMINAL.has(snap.status)) return abandon('ended_unpaid')
+  if (now - intent.createdAt >= REPLACEMENT_TTL_MS) return abandon('expired_unpaid')
+  return { kind: 'wait', reason: snap.status === 'pending' ? 'charge_pending' : 'not_paid_yet' }
 }

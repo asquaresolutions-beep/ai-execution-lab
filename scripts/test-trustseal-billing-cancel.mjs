@@ -70,10 +70,13 @@ ok('writer: setCancelScheduled updates cancelAtCycleEnd', /export async function
 
 // ── static-assert: /reactivate route ──
 const react = read('app/api/trustseal/billing/reactivate/route.ts')
+// billing-safety CR-2: the reactivation logic moved into lib/billing/reactivation.ts
+// (runReactivation, runtime-tested in test-trustseal-billing-cr2.mjs); the route keeps auth + config.
+const reactSvc = read('lib/billing/reactivation.ts')
 ok('reactivate: authed + billing-configured (live OR test)', /requireUser/.test(react) && /isRazorpayConfigured/.test(react))
-ok('reactivate: requires cancel-scheduled state', /sub\.cancelAtCycleEnd/.test(react) && /not_cancel_scheduled/.test(react))
-ok('reactivate: resubscribes via createSubscription, returns shortUrl', /createSubscription\(/.test(react) && /shortUrl: created\.shortUrl/.test(react))
-ok('reactivate: non-destructive (no pending downgrade write)', !/createPendingSubscription|status: 'created'/.test(react))
+ok('reactivate: requires cancel-scheduled state', /sub\.cancelAtCycleEnd/.test(reactSvc) && /not_cancel_scheduled/.test(reactSvc) && /runReactivation\(/.test(react))
+ok('reactivate: resubscribes via createSubscription, returns shortUrl', /createSubscription\(/.test(reactSvc) && /shortUrl: created\.shortUrl/.test(reactSvc))
+ok('reactivate: non-destructive (no pending downgrade write)', !/createPendingSubscription|status: 'created'/.test(reactSvc) && !/createPendingSubscription|status: 'created'/.test(react))
 
 // ── static-assert: razorpay snapshot reads the flag ──
 const rzp = read('lib/billing/razorpay.ts')

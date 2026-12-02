@@ -100,7 +100,8 @@ ok('cancel: authed + billing-configured + server-authoritative (no local status 
 
 // ── Razorpay client: create + cancel (writes); still no entitlement grant ─
 const client = read('lib/billing/razorpay.ts')
-ok('client: createSubscription POSTs with notes.uid', /export async function createSubscription/.test(client) && /method: 'POST'/.test(client) && /notes: \{ uid: opts\.uid \}/.test(client))
+// billing-safety CR-2: notes carry uid always, plus the reactivation operation id (op) when given.
+ok('client: createSubscription POSTs with notes.uid', /export async function createSubscription/.test(client) && /method: 'POST'/.test(client) && /notes: opts\.operationId \? \{ uid: opts\.uid, op: opts\.operationId \} : \{ uid: opts\.uid \}/.test(client))
 ok('client: cancelSubscription POSTs cancel', /export async function cancelSubscription/.test(client) && /\/cancel`/.test(client))
 
 // ── DASHBOARD RENDERING (static-assert) ───────────────────────────

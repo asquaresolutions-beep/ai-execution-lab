@@ -12,6 +12,8 @@ const API_BASE = 'https://api.razorpay.com/v1'
 
 const numToMs = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1000) : null)
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
+/** Per-request timeout for Razorpay calls (a webhook/cron must not hang on the API). */
+const RAZORPAY_TIMEOUT_MS = 10_000
 
 /** GET /subscriptions/:id → normalized snapshot, or null on missing config / non-OK / error. */
 export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null> {
@@ -25,9 +27,10 @@ export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise
     res = await fetch(`${API_BASE}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
       headers: { Authorization: `Basic ${auth}` },
       cache: 'no-store',
+      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
     })
   } catch {
-    return null // network error → fail-closed (caller skips, keeps local state)
+    return null // network error / timeout → fail-closed (caller skips, keeps local state)
   }
   if (!res.ok) return null
 
@@ -48,7 +51,47 @@ export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise
     currentStart: numToMs(j.current_start),
     currentEnd: numToMs(j.current_end),
     cancelAtCycleEnd: typeof cace === 'boolean' ? cace : cace === 1 ? true : cace === 0 ? false : null,
+    operationId: notes ? str(notes.op) : null,
+    paidCount: typeof j.paid_count === 'number' ? j.paid_count : null,
   }
+}
+
+export type FindByOperationResult =
+  | { status: 'found'; subscriptionId: string; shortUrl: string | null }
+  | { status: 'not_found' }
+  | { status: 'error' }
+
+/**
+ * CR-2 recovery: find the subscription a reactivation created for `operationId`
+ * (stamped in notes.op) when the create response was lost. Uses the documented
+ * GET /v1/subscriptions filters only (plan_id, from, count ≤ 100, skip) and matches
+ * notes.op AND notes.uid. Reads at most 5 pages. Never creates or mutates anything.
+ */
+export async function findSubscriptionByOperation(q: { planId: string; uid: string; operationId: string; sinceMs: number }): Promise<FindByOperationResult> {
+  const auth = authHeader()
+  if (!auth || !q.planId || !q.operationId) return { status: 'error' }
+  const from = Math.max(0, Math.floor(q.sinceMs / 1000))
+  for (let page = 0; page < 5; page++) {
+    const url = `${API_BASE}/subscriptions?plan_id=${encodeURIComponent(q.planId)}&from=${from}&count=100&skip=${page * 100}`
+    let res: Response
+    try {
+      res = await fetch(url, { headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS) })
+    } catch {
+      return { status: 'error' }
+    }
+    if (!res.ok) return { status: 'error' }
+    let j: { items?: Array<Record<string, unknown>> }
+    try { j = (await res.json()) as { items?: Array<Record<string, unknown>> } } catch { return { status: 'error' } }
+    const items = Array.isArray(j.items) ? j.items : []
+    for (const it of items) {
+      const notes = it.notes && typeof it.notes === 'object' ? (it.notes as Record<string, unknown>) : null
+      if (notes && notes.op === q.operationId && notes.uid === q.uid && typeof it.id === 'string') {
+        return { status: 'found', subscriptionId: it.id, shortUrl: str(it.short_url) }
+      }
+    }
+    if (items.length < 100) return { status: 'not_found' }
+  }
+  return { status: 'not_found' }
 }
 
 function authHeader(): string | null {
@@ -72,14 +115,18 @@ export interface CreatedSubscription {
  * Returns null on missing config / non-OK / error (caller maps to 5xx). Does NOT
  * grant entitlement — that happens only when the activation webhook lands.
  */
-export async function createSubscription(opts: { planId: string; uid: string; totalCount: number }): Promise<CreatedSubscription | null> {
+export async function createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId?: string }): Promise<CreatedSubscription | null> {
   const auth = authHeader()
   if (!auth || !opts.planId || !opts.uid) return null
+  // CR-2: Razorpay documents no idempotency key for subscription creation, so the
+  // reactivation flow stamps its own operation id into notes.op (≤15 notes allowed):
+  // webhooks then carry it (correlation before the id is stored locally) and a create
+  // whose response was lost can be FOUND by listing instead of creating a duplicate.
   const body = JSON.stringify({
     plan_id: opts.planId,
     total_count: opts.totalCount,
     customer_notify: 1,
-    notes: { uid: opts.uid },
+    notes: opts.operationId ? { uid: opts.uid, op: opts.operationId } : { uid: opts.uid },
   })
   let res: Response
   try {
@@ -88,6 +135,8 @@ export async function createSubscription(opts: { planId: string; uid: string; to
       headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body,
       cache: 'no-store',
+      // A timeout means "outcome unknown": callers recover by operation-id lookup.
+      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
     })
   } catch {
     return null

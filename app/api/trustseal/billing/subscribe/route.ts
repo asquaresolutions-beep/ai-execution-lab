@@ -10,11 +10,11 @@
 import { NextResponse } from 'next/server'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
-import { getEntitlement } from '@/lib/billing/entitlement'
+import { getEntitlement, getSubscription } from '@/lib/billing/entitlement'
 import { createPendingSubscription, SubscriptionConflictError } from '@/lib/billing/writer'
 import { createSubscription } from '@/lib/billing/razorpay'
 import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
-import { isPaidTier } from '@/lib/billing/webhook'
+import { isPaidTier, hasFreshReplacementIntent } from '@/lib/billing/webhook'
 
 export const dynamic = 'force-dynamic'
 
@@ -50,6 +50,11 @@ export async function POST(req: Request) {
   // Server-authoritative guard: a currently-entitled account cannot double-subscribe.
   const ent = await getEntitlement(user.uid)
   if (ent.active) return NextResponse.json({ error: 'already_subscribed' }, { status: 409 })
+  // CR-2: an open reactivation owns this account's next subscription — refuse a second
+  // checkout BEFORE creating anything in Razorpay (re-checked inside the write as well).
+  if (hasFreshReplacementIntent(await getSubscription(user.uid), Date.now())) {
+    return NextResponse.json({ error: 'reactivation_pending' }, { status: 409 })
+  }
 
   const created = await createSubscription({ planId, uid: user.uid, totalCount: opt.totalCount })
   if (!created) return NextResponse.json({ error: 'razorpay_error' }, { status: 502 })

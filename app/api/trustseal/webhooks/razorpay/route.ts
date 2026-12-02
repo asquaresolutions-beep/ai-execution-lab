@@ -22,7 +22,7 @@
 import { NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { getStore } from '@/lib/store/adapter'
-import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor } from '@/lib/billing/webhook'
+import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor, isReviewDecision } from '@/lib/billing/webhook'
 import { processSubscriptionEvent } from '@/lib/billing/writer'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
@@ -66,18 +66,22 @@ export async function POST(req: Request) {
     // Durable receipt + fresh-state decision + ONE atomic commit of the subscription
     // change and the ledger row (result records WHY a refused event was a no-op,
     // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
-    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan } = await processSubscriptionEvent(store, event, digest)
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred } = await processSubscriptionEvent(store, event, digest)
     if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
-    // Cases a human must look at: a second subscription charging while the stored one
-    // is still renewing (possible double charge), or a plan id with no configured tier
-    // (applied as plan 'free' — no entitlement granted).
-    if (decision === 'concurrent_subscription' || unmappedPlan) {
-      await reportError('webhook.razorpay.review', new Error(decision === 'concurrent_subscription' ? 'concurrent subscription event refused' : 'unmapped Razorpay plan id'), {
+    // Cases a human must look at (CR-2): a second subscription charging while the stored
+    // one still renews (possible double charge), an event of an unknown subscription
+    // (never adopted; kept durably as 'deferred'), an expected replacement whose
+    // operation/plan/account does not match (never adopted), or a plan id with no
+    // configured tier (applied as plan 'free' — no entitlement granted).
+    if ((decision && isReviewDecision(decision)) || unmappedPlan) {
+      await reportError('webhook.razorpay.review', new Error(unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
-        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision },
+        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, deferred: deferred === true },
       })
     }
+    // Kept durably for later correlation (not applied, not discarded) — acknowledged.
+    if (deferred) return NextResponse.json({ ok: true, deferred: true, decision })
 
     if (applied && nextStatus !== 'none') {
       const action = auditActionFor(previousStatus, nextStatus)

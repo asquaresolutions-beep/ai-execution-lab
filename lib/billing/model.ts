@@ -53,7 +53,41 @@ export interface Subscription {
   // ── billing-safety CR-3 (optional; absent on older records) ──
   /** Last ledger event committed atomically with this record (concurrency stamp; informational). */
   lastLedgerEventId?: string | null
+  // ── billing-safety CR-2 (optional; absent on older records) ──
+  /** The ONE subscription this account may switch to (set by /billing/reactivate). */
+  replacementIntent?: ReplacementIntent | null
+  /** Subscriptions this record has moved away from — their events can never take over again. */
+  supersededSubscriptions?: SupersededSubscription[]
 }
+
+/**
+ * Explicit, durable intent to replace the stored subscription (CR-2). Created BEFORE the
+ * Razorpay subscription is created; its `operationId` is stamped into the new
+ * subscription's Razorpay `notes.op`, so a webhook can be correlated even before the new
+ * subscription id is saved here, and a lost create response can be recovered by listing.
+ * Timestamps are server ms and are used ONLY for TTLs — never to order events.
+ */
+export interface ReplacementIntent {
+  operationId: string
+  state: 'creating' | 'awaiting_payment'
+  razorpaySubscriptionId: string | null
+  shortUrl: string | null
+  razorpayPlanId: string
+  tier: Exclude<BillingPlan, 'free'>
+  interval: BillingInterval
+  replacesSubscriptionId: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type SupersededKind = 'unpaid_checkout' | 'ended' | 'replaced' | 'abandoned_replacement'
+export interface SupersededSubscription {
+  razorpaySubscriptionId: string
+  kind: SupersededKind
+  at: number
+}
+// Lifecycle limits (SUPERSEDED_CAP, REPLACEMENT_*_MS) live in lib/billing/webhook.ts,
+// which must stay free of value imports.
 
 // Append-only webhook log; doc id = Razorpay event id (the idempotency key).
 // Carries enough payment/period metadata to (a) generate GST invoices later

@@ -9,7 +9,7 @@ import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { getStore } from '@/lib/store/adapter'
 import { reconcileDue } from '@/lib/billing/reconcile'
-import { fetchSubscriptionSnapshot } from '@/lib/billing/razorpay'
+import { fetchSubscriptionSnapshot, findSubscriptionByOperation } from '@/lib/billing/razorpay'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
 
@@ -19,16 +19,22 @@ export async function GET(req: Request) {
   if (!isAuthorizedCron(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
 
   try {
-    const { scanned, healed, outcomes } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 200 })
+    // CR-2: the finder lets reconcile recover a reactivation whose create response was
+    // lost (lookup by notes.op), so no second subscription is ever needed.
+    const { scanned, healed, outcomes } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 200, finder: findSubscriptionByOperation })
     for (const o of outcomes) {
       if (o.healed) {
-        await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}) } })
+        await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}), ...(o.replacement ? { replacement: o.replacement } : {}) } })
       }
-      // Identity guard refusals and unmapped plan ids are never silent.
-      if (o.skipped === 'identity_mismatch' || o.unmappedPlan) {
-        await reportError('cron.billing_reconcile.review', new Error(o.skipped === 'identity_mismatch' ? 'snapshot identity mismatch (skipped)' : 'unmapped Razorpay plan id'), {
+      // Identity guard refusals, unmapped plan ids and replacement problems are never silent.
+      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown') {
+        const what = o.skipped === 'identity_mismatch' ? 'snapshot identity mismatch (skipped)'
+          : o.replacement === 'mismatch' ? 'replacement subscription identity mismatch (not adopted)'
+            : o.skipped === 'replacement_unknown' ? 'replacement status unknown (old subscription left untouched)'
+              : 'unmapped Razorpay plan id'
+        await reportError('cron.billing_reconcile.review', new Error(what), {
           severity: 'warning',
-          meta: { uid: o.uid, skipped: o.skipped ?? null },
+          meta: { uid: o.uid, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null },
         })
       }
     }

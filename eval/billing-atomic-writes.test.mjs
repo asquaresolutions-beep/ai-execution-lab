@@ -188,3 +188,36 @@ test('route: permanent write contention → 500 (Razorpay retries), ledger left 
   const retry = await POST(req(payload('subscription.activated', T + 1), 'evt_syn_busy'))
   assert.deepEqual(await retry.json(), { ok: true, applied: true, status: 'active' })
 })
+
+// ── CR-2 through the real route ───────────────────────────────────
+const { beginReplacementIntent, attachReplacementSubscription } = await imp('lib/billing/writer.ts')
+
+test('route (CR-2): an UNKNOWN subscription event is acknowledged as deferred — stored, not applied', async () => {
+  const s = await seeded()
+  await POST(req(payload('subscription.activated', T + 1), 'evt_syn_own'))
+  // lastLedgerEventId is the CR-3 version-guard stamp (written even for no-op/deferred
+  // decisions so they are validated against the latest record) — not billing state.
+  const billing = (d) => JSON.stringify({ ...d, lastLedgerEventId: undefined })
+  const before = billing((await s.get(SUBSCRIPTIONS, 'user_syn_1')).data)
+  const res = await POST(req(payload('subscription.charged', T + 5, { id: 'sub_syn_STRANGER' }), 'evt_syn_stranger'))
+  assert.equal(res.status, 200)
+  assert.deepEqual(await res.json(), { ok: true, deferred: true, decision: 'concurrent_subscription' })
+  const led = (await s.get(BILLING_EVENTS, 'evt_syn_stranger')).data
+  assert.equal(led.status, 'deferred'); assert.equal(led.processed, false); assert.equal(led.normalized.subscriptionId, 'sub_syn_STRANGER')
+  assert.equal(billing((await s.get(SUBSCRIPTIONS, 'user_syn_1')).data), before, 'no change to the account')
+})
+
+test('route (CR-2): the EXPECTED replacement is adopted; the old subscription is then stale', async () => {
+  const s = await seeded()
+  await POST(req(payload('subscription.activated', T + 1), 'evt_syn_o1'))
+  await POST(req(payload('subscription.updated', T + 2, { cancel_at_cycle_end: 1 }), 'evt_syn_o2'))
+  const begun = await beginReplacementIntent(s, 'user_syn_1', { operationId: 'op_syn_route', razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly' }, (T + 3) * 1000)
+  assert.equal(begun.ok, true)
+  assert.equal(await attachReplacementSubscription(s, 'user_syn_1', 'op_syn_route', { razorpaySubscriptionId: 'sub_syn_2', shortUrl: null }, (T + 3) * 1000), 'attached')
+  const adopt = await POST(req(payload('subscription.activated', T + 10, { id: 'sub_syn_2', notes: { uid: 'user_syn_1', op: 'op_syn_route' } }), 'evt_syn_n1'))
+  assert.deepEqual(await adopt.json(), { ok: true, applied: true, status: 'active' })
+  assert.equal((await s.get(SUBSCRIPTIONS, 'user_syn_1')).data.razorpaySubscriptionId, 'sub_syn_2')
+  const stale = await POST(req(payload('subscription.cancelled', T + 30 * 86400, { current_end: T + 30 * 86400 }), 'evt_syn_o3'))
+  assert.deepEqual(await stale.json(), { ok: true, applied: false, status: 'active' })
+  assert.equal((await s.get(BILLING_EVENTS, 'evt_syn_o3')).data.result, 'noop:stale_subscription')
+})

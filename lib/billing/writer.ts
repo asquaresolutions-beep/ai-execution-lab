@@ -20,8 +20,12 @@
 //     is written and ConcurrencyExhaustedError is thrown (the webhook route answers
 //     5xx so Razorpay redelivers; the ledger row stays unprocessed).
 // ─────────────────────────────────────────────────────────────────
-import { applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity } from './webhook.ts'
+import {
+  applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, supersede,
+  hasFreshReplacementIntent, isPaidTier, REPLACEMENT_TTL_MS,
+} from './webhook.ts'
 import type { NormalizedSubEvent, PlanResolver, EventDecision } from './webhook.ts'
+import type { ReplacementIntent } from './model.ts'
 import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
@@ -143,12 +147,129 @@ export async function createPendingSubscription(
   retry: RetryOptions = {},
 ): Promise<Subscription> {
   const sub = pendingSubscription(opts.uid, opts, now)
-  const { result } = await casMutateSubscription<string | null>(store, opts.uid, (current) => {
-    if (current && deriveEntitlement(current, now).active) return { next: null, result: 'already_subscribed' }
-    return { next: sub, result: null }
+  const { result } = await casMutateSubscription<{ refused: string | null; written: Subscription | null }>(store, opts.uid, (current) => {
+    if (current && deriveEntitlement(current, now).active) return { next: null, result: { refused: 'already_subscribed', written: null } }
+    // CR-2: an open reactivation (explicit replacement intent) owns this account's next
+    // subscription — a second checkout must not race it (double purchase).
+    if (hasFreshReplacementIntent(current, now)) return { next: null, result: { refused: 'reactivation_pending', written: null } }
+    // CR-2: the subscription being replaced is superseded, so a delayed activation/charge
+    // of it can never take this record over again (CodeRabbit CR-2). An unpaid previous
+    // checkout is 'unpaid_checkout'; anything else 'ended'.
+    let superseded = current?.supersededSubscriptions ?? []
+    if (current?.razorpaySubscriptionId && current.razorpaySubscriptionId !== sub.razorpaySubscriptionId) {
+      superseded = supersede(superseded, current.razorpaySubscriptionId, current.status === 'created' ? 'unpaid_checkout' : 'ended', now)
+    }
+    const stale = current?.replacementIntent?.razorpaySubscriptionId // an expired, never-paid replacement
+    if (stale) superseded = supersede(superseded, stale, 'abandoned_replacement', now)
+    const next: Subscription = { ...sub, supersededSubscriptions: superseded }
+    return { next, result: { refused: null, written: next } }
   }, retry)
-  if (result) throw new SubscriptionConflictError(result)
-  return sub
+  if (result.refused) throw new SubscriptionConflictError(result.refused)
+  return result.written ?? sub
+}
+
+// ── Replacement intent (CR-2) ─────────────────────────────────────
+export type BeginIntentResult =
+  | { ok: true; intent: ReplacementIntent }
+  | { ok: false; reason: 'no_subscription' | 'not_eligible' | 'not_cancel_scheduled' | 'intent_exists'; intent?: ReplacementIntent | null }
+
+/**
+ * Persist the explicit replacement intent BEFORE the Razorpay subscription is created
+ * (conditional write; refused when the record is not eligible or an intent already
+ * exists). The returned intent's operationId must be stamped into the new
+ * subscription's notes.op.
+ */
+export async function beginReplacementIntent(
+  store: DocumentStore,
+  uid: string,
+  input: { operationId: string; razorpayPlanId: string; tier: Exclude<BillingPlan, 'free'>; interval: BillingInterval },
+  now: number,
+  retry: RetryOptions = {},
+): Promise<BeginIntentResult> {
+  if (!isPaidTier(input.tier)) return { ok: false, reason: 'not_eligible' }
+  const { result } = await casMutateSubscription<BeginIntentResult>(store, uid, (current) => {
+    if (!current || !current.razorpaySubscriptionId) return { next: null, result: { ok: false, reason: 'no_subscription' } }
+    if (!isPaidTier(current.plan)) return { next: null, result: { ok: false, reason: 'not_eligible' } }
+    if (!current.cancelAtCycleEnd) return { next: null, result: { ok: false, reason: 'not_cancel_scheduled' } }
+    if (current.replacementIntent) return { next: null, result: { ok: false, reason: 'intent_exists', intent: current.replacementIntent } }
+    const intent: ReplacementIntent = {
+      operationId: input.operationId,
+      state: 'creating',
+      razorpaySubscriptionId: null,
+      shortUrl: null,
+      razorpayPlanId: input.razorpayPlanId,
+      tier: input.tier,
+      interval: input.interval,
+      replacesSubscriptionId: current.razorpaySubscriptionId,
+      createdAt: now,
+      updatedAt: now,
+    }
+    return { next: { ...current, replacementIntent: intent }, result: { ok: true, intent } }
+  }, retry)
+  return result
+}
+
+/**
+ * Record the Razorpay subscription created for intent `operationId` (state →
+ * 'awaiting_payment'). Applied only while the record still holds THAT intent; if a
+ * webhook already correlated the same id it just fills in the checkout URL. Returns
+ * 'adopted' when the replacement was already adopted, 'gone' when the intent is no
+ * longer there, 'mismatch' when the intent already points at a different id.
+ */
+export async function attachReplacementSubscription(
+  store: DocumentStore,
+  uid: string,
+  operationId: string,
+  created: { razorpaySubscriptionId: string; shortUrl: string | null },
+  now: number,
+  retry: RetryOptions = {},
+): Promise<'attached' | 'adopted' | 'gone' | 'mismatch'> {
+  const { result } = await casMutateSubscription<'attached' | 'adopted' | 'gone' | 'mismatch'>(store, uid, (current) => {
+    if (current?.razorpaySubscriptionId === created.razorpaySubscriptionId) return { next: null, result: 'adopted' }
+    const intent = current?.replacementIntent
+    if (!current || !intent || intent.operationId !== operationId) return { next: null, result: 'gone' }
+    if (intent.razorpaySubscriptionId && intent.razorpaySubscriptionId !== created.razorpaySubscriptionId) return { next: null, result: 'mismatch' }
+    const next: Subscription = {
+      ...current,
+      replacementIntent: { ...intent, razorpaySubscriptionId: created.razorpaySubscriptionId, shortUrl: created.shortUrl ?? intent.shortUrl, state: 'awaiting_payment', updatedAt: now },
+    }
+    return { next, result: 'attached' }
+  }, retry)
+  return result
+}
+
+/**
+ * Clear intent `operationId` after a documented terminal outcome (abandoned, never
+ * created, ended unpaid). Its subscription id (if any) is superseded so it can never
+ * be adopted later. No-op if the record no longer holds that intent.
+ */
+export async function clearReplacementIntent(
+  store: DocumentStore,
+  uid: string,
+  operationId: string,
+  now: number,
+  retry: RetryOptions = {},
+): Promise<boolean> {
+  const { written } = await casMutateSubscription<null>(store, uid, (current) => {
+    const intent = current?.replacementIntent
+    if (!current || !intent || intent.operationId !== operationId) return { next: null, result: null }
+    return {
+      next: {
+        ...current,
+        replacementIntent: null,
+        supersededSubscriptions: intent.razorpaySubscriptionId
+          ? supersede(current.supersededSubscriptions, intent.razorpaySubscriptionId, 'abandoned_replacement', now)
+          : current.supersededSubscriptions ?? [],
+      },
+      result: null,
+    }
+  }, retry)
+  return written
+}
+
+/** True when the intent is past its TTL (server ms; used for abandonment only). */
+export function isReplacementExpired(intent: ReplacementIntent, now: number): boolean {
+  return now - intent.createdAt >= REPLACEMENT_TTL_MS
 }
 
 // ── Event ledger (ts_billing_events) ──────────────────────────────
@@ -223,6 +344,8 @@ export interface ApplyResult {
 export interface ProcessResult extends ApplyResult {
   /** The ledger already had this event as processed (true replay) — nothing done. */
   duplicate: boolean
+  /** Kept durably (ledger 'deferred', not processed) for later correlation (CR-2). */
+  deferred?: boolean
 }
 
 /** Shared pure step: decide an event against FRESH state. */
@@ -230,7 +353,10 @@ function decide(current: Subscription | null, event: NormalizedSubEvent, resolve
   const decision = classifyEvent(current, event)
   const next = applyTransition(current, event, resolvePlan)
   const changed = !!next && next !== current
-  const unmappedPlan = changed ? resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan).unmapped : false
+  const unmappedPlan = !changed ? false
+    : decision === 'adopt_replacement' ? next!.plan === 'free'
+      : decision === 'apply' ? resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan).unmapped
+        : false
   const result: ApplyResult = !next
     ? { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none', decision }
     : !changed
@@ -308,19 +434,49 @@ export async function processSubscriptionEvent(
       // No state change: still guard the decision with the record's version.
       writes.push({ collection: SUBSCRIPTIONS, id: uid, data: { lastLedgerEventId: event.eventId }, mask: ['lastLedgerEventId'], precondition: { version: sub.version } })
     }
-    const ledgerPatch = {
-      processed: true,
-      status: 'processed',
-      result: d.result.applied ? `applied:${d.result.nextStatus}` : `noop:${d.decision}`,
-      processedAt: now(),
-      attempts: (led.data.attempts ?? 0) + 1,
-    }
+    // CR-2: an event of an UNKNOWN subscription is never applied and never discarded: it
+    // is kept durably as 'deferred' (processed=false) and re-processed once correlated.
+    const deferred = isDeferredDecision(d.decision)
+    const ledgerPatch = deferred
+      ? { processed: false, status: 'deferred', result: `deferred:${d.decision}`, processedAt: null, attempts: (led.data.attempts ?? 0) + 1 }
+      : {
+        processed: true,
+        status: 'processed',
+        result: d.result.applied ? `applied:${d.result.nextStatus}` : `noop:${d.decision}`,
+        processedAt: now(),
+        attempts: (led.data.attempts ?? 0) + 1,
+      }
     writes.push({ collection: BILLING_EVENTS, id: event.eventId, data: ledgerPatch, mask: Object.keys(ledgerPatch), precondition: { version: led.version } })
 
     const ok = await store.commitAtomic(writes)
     if (!ok) return { done: false }
-    return { done: true, value: { duplicate: false, ...d.result } }
+    return { done: true, value: { duplicate: false, ...d.result, ...(deferred ? { deferred: true } : {}) } }
   }, opts.retry)
+}
+
+/**
+ * Re-process events of `subscriptionId` that were kept as 'deferred' (received before
+ * they could be correlated), oldest first, through the same atomic path. Idempotent:
+ * an event already processed is a duplicate; one still uncorrelatable stays deferred.
+ * Uses a single-field equality query (Firestore's automatic index — no new index).
+ */
+export async function processDeferredEvents(
+  store: DocumentStore,
+  subscriptionId: string,
+  opts: { resolvePlan?: PlanResolver; now?: () => number; retry?: RetryOptions } = {},
+): Promise<{ reprocessed: number; applied: number; stillDeferred: number }> {
+  const rows = await store.query<BillingEvent>(BILLING_EVENTS, { where: [{ field: 'subscriptionId', op: '==', value: subscriptionId }] })
+  const pending = rows
+    .map((r) => r.data)
+    .filter((e) => e.processed !== true && e.status === 'deferred' && e.normalized && typeof e.normalized === 'object')
+    .sort((a, b) => Number((a.normalized as { createdAt?: number }).createdAt ?? 0) - Number((b.normalized as { createdAt?: number }).createdAt ?? 0))
+  let applied = 0, stillDeferred = 0
+  for (const row of pending) {
+    const r = await processSubscriptionEvent(store, row.normalized as unknown as NormalizedSubEvent, row.payloadDigest, opts)
+    if (r.applied) applied++
+    if (r.deferred) stillDeferred++
+  }
+  return { reprocessed: pending.length, applied, stillDeferred }
 }
 
 /**

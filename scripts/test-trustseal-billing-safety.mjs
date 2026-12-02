@@ -7,7 +7,7 @@
 import fs from 'node:fs'
 import { createHmac } from 'node:crypto'
 import { verifyRazorpaySignature, parseRazorpayEvent, applyTransition, classifyEvent, reconcileSubscription, resolvePlanIdentity, pendingSubscription, isPaidTier, InvalidPlanTierError } from '../lib/billing/webhook.ts'
-import { persistEventOnce, applyAndUpsert, markProcessed, createPendingSubscription } from '../lib/billing/writer.ts'
+import { persistEventOnce, applyAndUpsert, markProcessed, createPendingSubscription, beginReplacementIntent, attachReplacementSubscription } from '../lib/billing/writer.ts'
 import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
 import { planIdentityForRazorpayPlanId, planTierForRazorpayPlanId, planOption, PLAN_OPTIONS } from '../lib/billing/plans.ts'
 import { deriveEntitlement, SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
@@ -64,16 +64,20 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   let d = await getDoc(s)
   ok('reactivation(pro): old sub active + cancel-scheduled', d.status === 'active' && d.cancelAtCycleEnd === true && d.razorpaySubscriptionId === 'sub_OLD')
 
-  // reactivation: a NEW subscription on the same Pro plan. Its `authenticated` must not
+  // reactivation: a NEW subscription on the same Pro plan. CR-2: /billing/reactivate now
+  // records it as the EXPLICIT expected replacement first (intent → Razorpay create →
+  // attach id); only that subscription may ever be adopted. Its `authenticated` must not
   // touch the still-paid old period (customer stays Pro while paying).
+  await beginReplacementIntent(s, 'user_R', { operationId: 'op_R', razorpayPlanId: 'plan_pro_m', tier: 'pro', interval: 'monthly' }, (T + 3 * DAY) * 1000)
+  await attachReplacementSubscription(s, 'user_R', 'op_R', { razorpaySubscriptionId: 'sub_NEW', shortUrl: 'https://checkout.example.test/sub_NEW' }, (T + 3 * DAY) * 1000)
   const auth = await ingest(s, evt('subscription.authenticated', 'n0', { sub: 'sub_NEW', at: T + 3 * DAY }))
   d = await getDoc(s)
-  ok('reactivation(pro): new sub authenticated → refused as stale_subscription', auth.applied === false && auth.decision === 'stale_subscription')
+  ok('reactivation(pro): new sub authenticated → not applied (replacement_pending)', auth.applied === false && auth.decision === 'replacement_pending')
   ok('reactivation(pro): customer still entitled Pro during re-checkout', ent(d, T + 3 * DAY).active === true && d.razorpaySubscriptionId === 'sub_OLD')
 
   const act = await ingest(s, evt('subscription.activated', 'n1', { sub: 'sub_NEW', at: T + 3 * DAY + 60, current_end: T + 3 * DAY + 30 * DAY }))
   d = await getDoc(s)
-  ok('reactivation(pro): new sub activation ADOPTED', act.applied === true && act.decision === 'adopt' && d.razorpaySubscriptionId === 'sub_NEW')
+  ok('reactivation(pro): new sub activation ADOPTED', act.applied === true && act.decision === 'adopt_replacement' && d.razorpaySubscriptionId === 'sub_NEW')
   ok('reactivation(pro): tier preserved = pro, interval monthly', d.plan === 'pro' && d.interval === 'monthly')
   ok('reactivation(pro): adopted period + scheduled-cancel cleared', d.currentEnd === (T + 33 * DAY) * 1000 && d.cancelAtCycleEnd === false)
 
@@ -102,9 +106,12 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   const E = (type, id, o) => evt(type, id, { uid: 'user_B', plan: 'plan_biz_m', ...o })
   await ingest(s, E('subscription.activated', 'b1', { sub: 'sub_BOLD', at: T + 1 }))
   await ingest(s, E('subscription.updated', 'b2', { sub: 'sub_BOLD', at: T + DAY, cancel_at_cycle_end: true }))
+  // CR-2: the expected replacement is recorded explicitly (as /billing/reactivate does).
+  await beginReplacementIntent(s, 'user_B', { operationId: 'op_B', razorpayPlanId: 'plan_biz_m', tier: 'business', interval: 'monthly' }, (T + 2 * DAY) * 1000)
+  await attachReplacementSubscription(s, 'user_B', 'op_B', { razorpaySubscriptionId: 'sub_BNEW', shortUrl: null }, (T + 2 * DAY) * 1000)
   const a = await ingest(s, E('subscription.activated', 'b3', { sub: 'sub_BNEW', at: T + 2 * DAY, current_end: T + 32 * DAY }))
   let d = await getDoc(s, 'user_B')
-  ok('reactivation(business): adopted, plan stays business', a.decision === 'adopt' && d.plan === 'business' && d.razorpaySubscriptionId === 'sub_BNEW')
+  ok('reactivation(business): adopted, plan stays business', a.decision === 'adopt_replacement' && d.plan === 'business' && d.razorpaySubscriptionId === 'sub_BNEW')
   ok('reactivation(business): entitlement Business', ent(d, T + 3 * DAY).plan === 'business' && ent(d, T + 3 * DAY).active === true)
   await ingest(s, E('subscription.cancelled', 'b4', { sub: 'sub_BOLD', at: T + 30 * DAY, current_end: T + 30 * DAY }))
   d = await getDoc(s, 'user_B')
@@ -114,11 +121,14 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   ok('reactivation(business): Business Yearly unconfigured → no plan id (route returns plan_not_configured)', !ENV[planOption('yearly', 'business').envVar])
 }
 {
-  const r = read('app/api/trustseal/billing/reactivate/route.ts')
+  // CR-2: the reactivation logic moved from the route into lib/billing/reactivation.ts
+  // (runReactivation, runtime-tested in test-trustseal-billing-cr2.mjs); the route keeps auth + config.
+  const r = read('lib/billing/reactivation.ts')
+  const route = read('app/api/trustseal/billing/reactivate/route.ts')
   ok('reactivate route: tier taken from the stored subscription (pro|business)', /const tier = sub\.plan === 'pro' \|\| sub\.plan === 'business' \? sub\.plan : null/.test(r))
   ok('reactivate route: planOption gets the stored tier (no Pro default)', /planOption\(sub\.interval, tier\)/.test(r) && !/planOption\(sub\.interval\)\s*:/.test(r))
-  ok('reactivate route: non-paid / unmapped record refused (409 not_eligible)', /if \(!tier\) return NextResponse\.json\(\{ error: 'not_eligible'/.test(r))
-  ok('reactivate route: still requires cancel-scheduled + configured key', /not_cancel_scheduled/.test(r) && /isRazorpayConfigured/.test(r))
+  ok('reactivate route: non-paid / unmapped record refused (409 not_eligible)', /if \(!tier\) return \{ status: 409, body: \{ error: 'not_eligible'/.test(r) && /runReactivation\(getStore\(\), user\.uid/.test(route))
+  ok('reactivate route: still requires cancel-scheduled + configured key', /not_cancel_scheduled/.test(r) && /isRazorpayConfigured/.test(route))
 }
 
 // ══ 2. DUPLICATE cancellation event ══
@@ -164,10 +174,12 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   ok('out-of-order: newer same-sub event still applies', newerPending.status === 'past_due')
   // identity is checked BEFORE time: a different subscription's NEWER cancel is refused
   const foreignNewer = applyTransition(charged, evt('subscription.cancelled', 'x6', { uid: 'user_X', sub: 'sub_OTHER', at: T + 90 * DAY }), RESOLVE)
-  ok('identity before timestamp: newer cancel of a DIFFERENT sub refused', foreignNewer === charged && classifyEvent(charged, evt('subscription.cancelled', 'x6', { uid: 'user_X', sub: 'sub_OTHER', at: T + 90 * DAY })) === 'stale_subscription')
+  // CR-2: an UNKNOWN subscription (not stored, not the expected replacement, not superseded)
+  // is classified 'unexpected_subscription' — refused and kept durably, never adopted.
+  ok('identity before timestamp: newer cancel of a DIFFERENT sub refused', foreignNewer === charged && classifyEvent(charged, evt('subscription.cancelled', 'x6', { uid: 'user_X', sub: 'sub_OTHER', at: T + 90 * DAY })) === 'unexpected_subscription')
   // an OLDER activation of a different subscription is not adopted
   const cancelSched = { ...charged, cancelAtCycleEnd: true }
-  ok('out-of-order: older activation of another sub not adopted', classifyEvent(cancelSched, evt('subscription.activated', 'x7', { uid: 'user_X', sub: 'sub_OTHER', at: T + 2 })) === 'out_of_order')
+  ok('out-of-order: older activation of another sub not adopted', classifyEvent(cancelSched, evt('subscription.activated', 'x7', { uid: 'user_X', sub: 'sub_OTHER', at: T + 2 })) === 'unexpected_subscription' && applyTransition(cancelSched, evt('subscription.activated', 'x7', { uid: 'user_X', sub: 'sub_OTHER', at: T + 2 }), RESOLVE) === cancelSched)
 }
 
 // ══ concurrent subscription (stored one still renewing) → refused, never auto-switched ══
@@ -201,10 +213,12 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   const moved = applyTransition(pro, evt('subscription.updated', 'u3', { uid: 'user_V', sub: 'sub_V', plan: 'plan_mystery', at: T + 1 }), RESOLVE)
   ok('unknown plan (plan change): Pro → unknown plan id → free, not entitled', pro.plan === 'pro' && moved.plan === 'free' && ent(moved, T + 2).active === false)
 
-  // adopting a replacement subscription on an unknown plan → free
-  const sched = { ...pro, cancelAtCycleEnd: true }
+  // CR-2: there is no heuristic adoption any more. The EXPECTED replacement activating on a
+  // plan id other than the one it was created with (here an unknown one) is a mismatch:
+  // never adopted, so the unknown plan can never grant a paid tier.
+  const sched = { ...pro, cancelAtCycleEnd: true, replacementIntent: { operationId: 'op_V', state: 'awaiting_payment', razorpaySubscriptionId: 'sub_V2', shortUrl: null, razorpayPlanId: 'plan_pro_m', tier: 'pro', interval: 'monthly', replacesSubscriptionId: 'sub_V', createdAt: T * 1000, updatedAt: T * 1000 } }
   const adopted = applyTransition(sched, evt('subscription.activated', 'u4', { uid: 'user_V', sub: 'sub_V2', plan: 'plan_mystery', at: T + 2 }), RESOLVE)
-  ok('unknown plan (adoption): replacement on unknown plan → free', adopted.razorpaySubscriptionId === 'sub_V2' && adopted.plan === 'free')
+  ok('unknown plan (adoption): replacement on an unexpected/unknown plan → NOT adopted, no paid tier from it', adopted === sched && classifyEvent(sched, evt('subscription.activated', 'u4', { uid: 'user_V', sub: 'sub_V2', plan: 'plan_mystery', at: T + 2 })) === 'replacement_mismatch' && adopted.razorpaySubscriptionId === 'sub_V')
 
   // reconcile: snapshot moved to an unknown plan id → free + flagged
   const rec = reconcileSubscription(pro, { subscriptionId: 'sub_V', status: 'active', uid: 'user_V', planId: 'plan_mystery', currentStart: T * 1000, currentEnd: (T + 30 * DAY) * 1000, cancelAtCycleEnd: false }, T * 1000, RESOLVE)
@@ -357,7 +371,8 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   // event with the SAME unknown id does not regain the paid tier
   const again = applyTransition(legacyAfter, ev('subscription.charged', 'L4', 'plan_unconfigured', T + 31 * DAY), RESOLVE)
   ok('CR-1 #2: later event with the same unknown id stays free (no samePlan leak)', legacyAfter.razorpayPlanId === 'plan_unconfigured' && again.plan === 'free' && ent(again, T + 32 * DAY).active === false)
-  ok('CR-1 #2: route reports unmapped plans for review', /decision === 'concurrent_subscription' \|\| unmappedPlan/.test(read('app/api/trustseal/webhooks/razorpay/route.ts')))
+  // CR-2: the route's review condition is now isReviewDecision(decision) || unmappedPlan.
+  ok('CR-1 #2: route reports unmapped plans for review', /\(decision && isReviewDecision\(decision\)\) \|\| unmappedPlan/.test(read('app/api/trustseal/webhooks/razorpay/route.ts')))
 
   // 3. existing paid record + CONFIGURED UNCHANGED plan id → preserve the existing tier
   ok('CR-1 #3: paid + configured unchanged plan id → tier preserved', JSON.stringify(resolvePlanIdentity(paid(), 'sub_L', 'plan_biz_m', RESOLVE)) === JSON.stringify({ plan: 'business', interval: 'monthly', unmapped: false }))
@@ -402,7 +417,8 @@ ok('planOption refuses an unknown tier', planOption('monthly', 'basic') === null
   ok('route: idempotency key still required (400 without event id)', /missing_event_id/.test(route))
   // CR-3: the decision is recorded by the writer in the SAME atomic commit as the transition.
   ok('route: refused events recorded with their decision', /noop:\$\{d\.decision\}/.test(read('lib/billing/writer.ts')) && /processSubscriptionEvent\(store, event, digest\)/.test(route))
-  ok('route: concurrent subscription / unmapped plan reported for review', /decision === 'concurrent_subscription' \|\| unmappedPlan/.test(route) && /reportError\('webhook\.razorpay\.review'/.test(route))
+  // CR-2: review covers concurrent + unexpected subscriptions and replacement mismatches.
+  ok('route: concurrent subscription / unmapped plan reported for review', /\(decision && isReviewDecision\(decision\)\) \|\| unmappedPlan/.test(route) && /reportError\('webhook\.razorpay\.review'/.test(route) && /return d === 'concurrent_subscription' \|\| d === 'unexpected_subscription' \|\| d === 'replacement_mismatch'/.test(read('lib/billing/webhook.ts')))
 }
 
 // ══ static: wiring of the safety layer ══
