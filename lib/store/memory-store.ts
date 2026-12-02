@@ -15,6 +15,7 @@ import {
   applyQuery,
   genId,
 } from './adapter'
+import { type AtomicWrite, type Versioned, pickMasked } from './conditional-commit'
 
 const STORE_FILE = process.env.STORE_FILE || ''
 
@@ -22,6 +23,16 @@ export class MemoryStore implements DocumentStore {
   readonly name = 'memory'
   private db = new Map<string, Map<string, DocData>>()
   private loaded = false
+  // Per-document version, bumped by EVERY mutation (so conditional commits detect
+  // writes made through set/update/create/increment/delete too).
+  private versions = new Map<string, number>()
+  private seq = 0
+  private bump(collection: string, id: string): void {
+    this.versions.set(`${collection}/${id}`, ++this.seq)
+  }
+  private versionOf(collection: string, id: string): string {
+    return String(this.versions.get(`${collection}/${id}`) ?? 0)
+  }
 
   private col(name: string): Map<string, DocData> {
     let c = this.db.get(name)
@@ -61,6 +72,7 @@ export class MemoryStore implements DocumentStore {
     await this.ensureLoaded()
     const docId = id || genId()
     this.col(collection).set(docId, { ...data, id: docId } as DocData)
+    this.bump(collection, docId)
     await this.persist()
     return docId
   }
@@ -71,6 +83,7 @@ export class MemoryStore implements DocumentStore {
     // has() and set() run with no await between them, so no other caller can interleave.
     if (c.has(id)) return false
     c.set(id, { ...data, id } as DocData)
+    this.bump(collection, id)
     await this.persist()
     return true
   }
@@ -80,6 +93,7 @@ export class MemoryStore implements DocumentStore {
     const c = this.col(collection)
     const existing = c.get(id) ?? { id }
     c.set(id, { ...existing, ...patch } as DocData)
+    this.bump(collection, id)
     await this.persist()
   }
 
@@ -100,6 +114,7 @@ export class MemoryStore implements DocumentStore {
   async delete(collection: string, id: string): Promise<void> {
     await this.ensureLoaded()
     this.col(collection).delete(id)
+    this.bump(collection, id)
     await this.persist()
   }
 
@@ -109,7 +124,33 @@ export class MemoryStore implements DocumentStore {
     const existing = c.get(id) ?? { id }
     const next = ((existing[field] as number) || 0) + by
     c.set(id, { ...existing, [field]: next })
+    this.bump(collection, id)
     await this.persist()
     return next
+  }
+
+  async getVersioned<T extends object = DocData>(collection: string, id: string): Promise<Versioned<T> | null> {
+    await this.ensureLoaded()
+    const data = this.col(collection).get(id)
+    return data ? { id, data: structuredClone(data) as unknown as T, version: this.versionOf(collection, id) } : null
+  }
+
+  async commitAtomic(writes: AtomicWrite[]): Promise<boolean> {
+    await this.ensureLoaded()
+    // Check EVERY precondition, then apply EVERY write, with no await in between:
+    // no other caller can interleave, so the commit is all-or-nothing.
+    for (const w of writes) {
+      const exists = this.col(w.collection).has(w.id)
+      const p = w.precondition
+      if ('exists' in p) { if (exists) return false } else if (!exists || this.versionOf(w.collection, w.id) !== p.version) return false
+    }
+    for (const w of writes) {
+      const c = this.col(w.collection)
+      const data = structuredClone(w.data)
+      c.set(w.id, w.mask ? { ...(c.get(w.id) ?? { id: w.id }), ...pickMasked(data, w.mask) } : { ...data, id: w.id })
+      this.bump(w.collection, w.id)
+    }
+    await this.persist()
+    return true
   }
 }

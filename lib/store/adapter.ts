@@ -33,6 +33,9 @@ export interface StoredDoc<T extends object = DocData> {
   data: T
 }
 
+import type { Versioned, AtomicWrite } from './conditional-commit'
+export type { Versioned, AtomicWrite, WritePrecondition } from './conditional-commit'
+
 export interface DocumentStore {
   readonly name: string
   /** Create or fully overwrite a document. Generates an id when omitted. */
@@ -55,6 +58,18 @@ export interface DocumentStore {
   delete(collection: string, id: string): Promise<void>
   /** Atomic-ish numeric increment for counters (rate limits, metrics). */
   increment(collection: string, id: string, field: string, by: number): Promise<number>
+  /**
+   * Read a document together with its opaque version (Firestore `updateTime`). The
+   * version is only meaningful as a `commitAtomic` precondition; never parse it.
+   */
+  getVersioned<T extends object = DocData>(collection: string, id: string): Promise<Versioned<T> | null>
+  /**
+   * Apply every write ATOMICALLY (all or nothing), each guarded by its precondition.
+   * Resolves true when committed, false when any precondition failed or the commit
+   * contended (nothing written → caller re-reads and re-decides). Throws
+   * RetryableStoreError for transient failures and Error for anything else.
+   */
+  commitAtomic(writes: AtomicWrite[]): Promise<boolean>
 }
 
 // ── Shared query evaluation (used by every in-process backend) ─────

@@ -11,7 +11,7 @@ import { NextResponse } from 'next/server'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement } from '@/lib/billing/entitlement'
-import { createPendingSubscription } from '@/lib/billing/writer'
+import { createPendingSubscription, SubscriptionConflictError } from '@/lib/billing/writer'
 import { createSubscription } from '@/lib/billing/razorpay'
 import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
 import { isPaidTier } from '@/lib/billing/webhook'
@@ -54,14 +54,24 @@ export async function POST(req: Request) {
   const created = await createSubscription({ planId, uid: user.uid, totalCount: opt.totalCount })
   if (!created) return NextResponse.json({ error: 'razorpay_error' }, { status: 502 })
 
-  await createPendingSubscription(getStore(), {
-    uid: user.uid,
-    interval: opt.interval,
-    razorpaySubscriptionId: created.id,
-    razorpayPlanId: planId,
-    razorpayCustomerId: created.customerId,
-    plan: opt.tier, // 'pro' | 'business' — preserved through all webhook transitions
-  })
+  try {
+    // Conditional write (CR-3): re-checks entitlement on the FRESH record and never
+    // overwrites a currently-entitled subscription.
+    await createPendingSubscription(getStore(), {
+      uid: user.uid,
+      interval: opt.interval,
+      razorpaySubscriptionId: created.id,
+      razorpayPlanId: planId,
+      razorpayCustomerId: created.customerId,
+      plan: opt.tier, // 'pro' | 'business' — preserved through all webhook transitions
+    })
+  } catch (err) {
+    // The account became entitled (or busy) between our check and the write. The
+    // just-created Razorpay subscription stays unpaid ('created'): its checkout URL
+    // is never returned, so it cannot be paid through this flow.
+    if (err instanceof SubscriptionConflictError) return NextResponse.json({ error: err.code }, { status: 409 })
+    throw err
+  }
 
   return NextResponse.json(
     { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl, keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ?? null },

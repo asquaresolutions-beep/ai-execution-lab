@@ -16,16 +16,11 @@ const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) }
 const eq = (l, got, want) => ok(`${l} (got ${JSON.stringify(got)})`, JSON.stringify(got) === JSON.stringify(want))
 const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
-function fakeStore() {
-  const m = new Map(); const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake',
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, d) { m.set(k(c, id), clone(d)); return id },
-    async update(c, id, p) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(p) }) },
-    async delete(c, id) { m.delete(k(c, id)) }, async query() { return [] }, async increment() { return 0 },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 // ── plan catalog ──────────────────────────────────────────────────
 // Pro monthly+yearly (default tier) + Business monthly+yearly (Phase: Business billing).

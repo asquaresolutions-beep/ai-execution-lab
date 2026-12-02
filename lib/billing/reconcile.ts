@@ -16,11 +16,14 @@
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
 import { reconcileSubscription } from './webhook.ts'
-import type { RazorpaySnapshot, PlanResolver } from './webhook.ts'
+import type { RazorpaySnapshot, PlanResolver, ReconcileResult } from './webhook.ts'
 import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
+import { withConditionalRetry } from './writer.ts'
+import type { RetryOptions } from './writer.ts'
+import { AtomicStoreRequiredError } from '../store/conditional-commit.ts'
 
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
 export type SubscriptionFetcher = (subscriptionId: string) => Promise<RazorpaySnapshot | null>
@@ -48,27 +51,42 @@ export async function reconcileAccount(
   uid: string,
   now: number = Date.now(),
   resolvePlan: PlanResolver = envPlanResolver,
+  retry: RetryOptions = {},
 ): Promise<ReconcileOutcome> {
-  const local = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
-  const from = local?.status ?? 'none'
-  if (!local || !local.razorpaySubscriptionId) {
-    return { uid, changed: false, healed: false, from, to: from, skipped: 'no_subscription' }
-  }
+  if (typeof store.getVersioned !== 'function' || typeof store.commitAtomic !== 'function') throw new AtomicStoreRequiredError(store.name)
 
-  let snap: RazorpaySnapshot | null
-  try {
-    snap = await fetcher(local.razorpaySubscriptionId)
-  } catch {
-    return { uid, changed: false, healed: false, from, to: from, skipped: 'fetch_error' } // fail-closed: keep local
-  }
-  if (!snap) return { uid, changed: false, healed: false, from, to: from, skipped: 'no_snapshot' }
+  // CR-3: one ATTEMPT = versioned read → Razorpay snapshot fetched AFTER that read →
+  // decision → conditional commit. A conflict (a webhook committed meanwhile) re-runs
+  // the whole attempt, INCLUDING a fresh snapshot, so a heal is never decided from a
+  // snapshot older than the record it would overwrite (no cross-clock comparisons).
+  return withConditionalRetry<ReconcileOutcome>(`reconcile ${uid}`, async () => {
+    const cur = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
+    const local = cur?.data ?? null
+    const from = local?.status ?? 'none'
+    if (!cur || !local || !local.razorpaySubscriptionId) {
+      return { done: true, value: { uid, changed: false, healed: false, from, to: from, skipped: 'no_subscription' } }
+    }
 
-  const r = reconcileSubscription(local, snap, now, resolvePlan)
-  if (r.identityMismatch) return { uid, changed: false, healed: false, from, to: from, skipped: 'identity_mismatch' }
-  if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to }
+    let fetched: RazorpaySnapshot | null
+    try {
+      fetched = await fetcher(local.razorpaySubscriptionId)
+    } catch {
+      return { done: true, value: { uid, changed: false, healed: false, from, to: from, skipped: 'fetch_error' } } // fail-closed: keep local
+    }
+    if (!fetched) return { done: true, value: { uid, changed: false, healed: false, from, to: from, skipped: 'no_snapshot' } }
+    const snap: RazorpaySnapshot = fetched
 
-  await store.set<Subscription>(SUBSCRIPTIONS, r.next.id, r.next)
-  return { uid, changed: true, healed: true, from: r.from, to: r.to, ...(r.unmappedPlan ? { unmappedPlan: true } : {}) }
+    const r: ReconcileResult = reconcileSubscription(local, snap, now, resolvePlan)
+    if (r.identityMismatch) return { done: true, value: { uid, changed: false, healed: false, from, to: from, skipped: 'identity_mismatch' } }
+    if (!r.changed || !r.next) return { done: true, value: { uid, changed: false, healed: false, from: r.from, to: r.to } }
+
+    const ok = await store.commitAtomic([{
+      collection: SUBSCRIPTIONS, id: uid, data: r.next as unknown as Record<string, unknown>,
+      precondition: { version: cur.version },
+    }])
+    if (!ok) return { done: false }
+    return { done: true, value: { uid, changed: true, healed: true, from: r.from, to: r.to, ...(r.unmappedPlan ? { unmappedPlan: true } : {}) } }
+  }, retry)
 }
 
 export interface ReconcileSweep {

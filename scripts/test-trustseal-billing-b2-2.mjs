@@ -17,20 +17,11 @@ const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 
 // ── minimal fake DocumentStore (clones in/out, like Firestore) ────
-function fakeStore() {
-  const m = new Map()
-  const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake',
-    _dump: () => m,
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, data) { m.set(k(c, id), clone(data)); return id },
-    async update(c, id, patch) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(patch) }) },
-    async delete(c, id) { m.delete(k(c, id)) },
-    async query() { return [] },
-    async increment(c, id, f, by) { const d = m.get(k(c, id)) || {}; d[f] = (d[f] || 0) + by; m.set(k(c, id), d); return d[f] },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000
 const payload = (event, over = {}, createdAtSec = T) => ({
@@ -131,8 +122,13 @@ ok('route: raw body via req.text() BEFORE JSON.parse', route.indexOf('req.text()
 ok('route: verifies signature, 401 on invalid', /verifyRazorpaySignature\(rawBody, signature, secret\)/.test(route) && /status: 401/.test(route))
 ok('route: 503 when secret missing (fail-closed config)', /RAZORPAY_WEBHOOK_SECRET/.test(route) && /status: 503/.test(route))
 ok('route: unsupported event → ACK, no mutation', /parseRazorpayEvent/.test(route) && /ignored: true/.test(route))
-ok('route: dedupe → ACK no-op on replay', /persistEventOnce/.test(route) && /duplicate: true/.test(route))
-ok('route: applies + marks processed', /applyAndUpsert/.test(route) && /markProcessed/.test(route))
+// billing-safety CR-3: the route no longer runs persistEventOnce → applyAndUpsert →
+// markProcessed as three separate writes (an event could be marked processed apart
+// from its transition). It calls processSubscriptionEvent, which records the receipt,
+// decides on fresh state and commits the transition + ledger row in ONE atomic commit
+// (runtime-proven in scripts/test-trustseal-billing-cr3.mjs).
+ok('route: dedupe → ACK no-op on replay', /processSubscriptionEvent\(/.test(route) && /if \(duplicate\) return NextResponse\.json\(\{ ok: true, duplicate: true \}\)/.test(route))
+ok('route: applies + marks processed (atomically, one commit)', /processSubscriptionEvent\(store, event, digest\)/.test(route) && !/markProcessed|applyAndUpsert/.test(route))
 ok('route: audits via auditActionFor', /auditActionFor\(previousStatus, nextStatus\)/.test(route) && /actor: 'public:razorpay'/.test(route))
 ok('route: fail-closed → 500 on processing error', /catch \(err\)/.test(route) && /status: 500/.test(route) && /reportError\('webhook\.razorpay'/.test(route))
 ok('route: writes go ONLY through writer (no direct store.set of subscriptions)', !/getStore\(\)\.set/.test(route))

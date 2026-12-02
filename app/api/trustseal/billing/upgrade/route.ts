@@ -10,8 +10,7 @@ import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement, getSubscription } from '@/lib/billing/entitlement'
 import { updateSubscriptionPlan } from '@/lib/billing/razorpay'
-import { SUBSCRIPTIONS } from '@/lib/billing/model'
-import type { Subscription } from '@/lib/billing/model'
+import { casMutateSubscription } from '@/lib/billing/writer'
 
 export const dynamic = 'force-dynamic'
 
@@ -39,9 +38,13 @@ export async function POST(req: Request) {
   // first, the configured Business plan id resolves to business/monthly anyway).
   // The only Business plan used here is MONTHLY, so the interval is stored with it —
   // a later reactivation then re-buys Business Monthly, not an unconfigured yearly.
+  // CR-3: a CONDITIONAL write on the fresh record — applied only if it still refers to
+  // the subscription we just changed in Razorpay; otherwise nothing is written and the
+  // subscription.updated webhook / reconcile bring the record in line.
   try {
-    await getStore().update<Subscription>(SUBSCRIPTIONS, user.uid, {
-      plan: 'business', interval: 'monthly', razorpayPlanId: businessPlanId, updatedAt: Date.now(),
+    await casMutateSubscription(getStore(), user.uid, (current) => {
+      if (!current || current.razorpaySubscriptionId !== sub.razorpaySubscriptionId) return { next: null, result: null }
+      return { next: { ...current, plan: 'business', interval: 'monthly', razorpayPlanId: businessPlanId, updatedAt: Date.now() }, result: null }
     })
   } catch { /* webhook will still reconcile from the Razorpay-side change */ }
 

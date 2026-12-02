@@ -11,6 +11,11 @@
 //     processed=false so the retry re-runs), never a silent success
 //   • unsupported events → ACK 200 with NO mutation
 //   • replayed (already-processed) events → ACK 200 no-op
+//   • CR-3: the subscription transition and the ledger row (processed=true) commit
+//     in ONE atomic conditional commit (processSubscriptionEvent); concurrent
+//     deliveries re-read and re-decide instead of overwriting each other. If the
+//     bounded retries are exhausted NOTHING is written, the row stays unprocessed
+//     and we answer 500 so Razorpay redelivers.
 //
 // Writes happen ONLY via lib/billing/writer.ts. No Razorpay API calls here.
 // ─────────────────────────────────────────────────────────────────
@@ -18,7 +23,7 @@ import { NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { getStore } from '@/lib/store/adapter'
 import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor } from '@/lib/billing/webhook'
-import { persistEventOnce, applyAndUpsert, markProcessed } from '@/lib/billing/writer'
+import { processSubscriptionEvent } from '@/lib/billing/writer'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
 
@@ -58,12 +63,11 @@ export async function POST(req: Request) {
     }
 
     const digest = createHash('sha256').update(rawBody, 'utf8').digest('hex')
-    const { firstSeen } = await persistEventOnce(store, event, digest)
-    if (!firstSeen) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
-
-    const { applied, previousStatus, nextStatus, decision, unmappedPlan } = await applyAndUpsert(store, event)
-    // The event row records WHY a refused event was a no-op (e.g. noop:stale_subscription).
-    await markProcessed(store, event.eventId, applied ? `applied:${nextStatus}` : `noop:${decision ?? 'unknown'}`)
+    // Durable receipt + fresh-state decision + ONE atomic commit of the subscription
+    // change and the ledger row (result records WHY a refused event was a no-op,
+    // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan } = await processSubscriptionEvent(store, event, digest)
+    if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
     // Cases a human must look at: a second subscription charging while the stored one
     // is still renewing (possible double charge), or a plan id with no configured tier
@@ -90,7 +94,8 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, applied, status: nextStatus })
   } catch (err) {
     // Fail-closed: surface a 5xx so Razorpay retries; the event row remains
-    // processed=false, so the retry re-processes (applyTransition stays idempotent).
+    // processed=false (nothing was committed), so the retry re-processes it.
+    // Includes ConcurrencyExhaustedError (bounded conditional-write retries used up).
     await reportError('webhook.razorpay', err, { severity: 'error' })
     return NextResponse.json({ error: 'processing_failed' }, { status: 500 })
   }

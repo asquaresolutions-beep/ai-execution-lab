@@ -50,6 +50,9 @@ export interface Subscription {
   lastEventId: string | null
   lastEventAt: number | null
   updatedAt: number
+  // ── billing-safety CR-3 (optional; absent on older records) ──
+  /** Last ledger event committed atomically with this record (concurrency stamp; informational). */
+  lastLedgerEventId?: string | null
 }
 
 // Append-only webhook log; doc id = Razorpay event id (the idempotency key).
@@ -71,6 +74,13 @@ export interface BillingEvent {
   currency: string | null
   currentStart: number | null  // billing period start, ms
   currentEnd: number | null    // billing period end, ms
+  // ── billing-safety CR-3 (optional; absent on older rows) ──
+  /** 'received' (durable receipt, not yet applied) · 'processed' · 'deferred' (kept for later correlation). */
+  status?: 'received' | 'processed' | 'deferred'
+  /** The normalized event, kept so a received/deferred event can be re-processed later. */
+  normalized?: Record<string, unknown> | null
+  attempts?: number
+  processedAt?: number | null
 }
 
 // GST tax-invoice record; doc id = sequential invoice number (e.g. TS-2026-0001).

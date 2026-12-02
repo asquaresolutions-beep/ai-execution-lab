@@ -22,6 +22,13 @@ import {
   genId,
 } from './adapter'
 import { getAccessToken, hasVertexAuth } from '@/lib/ai/vertex-auth'
+import {
+  type AtomicWrite,
+  type Versioned,
+  RetryableStoreError,
+  classifyStoreFailure,
+  pickMasked,
+} from './conditional-commit'
 
 const PROJECT = process.env.FIREBASE_PROJECT_ID || ''
 const API_KEY = process.env.FIREBASE_API_KEY || ''
@@ -97,6 +104,49 @@ export class FirestoreStore implements DocumentStore {
     if (!res.ok) throw new Error(`Firestore get ${res.status}`)
     const doc = (await res.json()) as FirestoreDoc
     return { id, data: fromFirestoreFields(doc.fields) as T }
+  }
+
+  async getVersioned<T extends object = DocData>(collection: string, id: string): Promise<Versioned<T> | null> {
+    const { qs, headers } = await this.auth()
+    let res: Response
+    try {
+      res = await fetch(`${ROOT}/${collection}/${id}${qs}`, { headers, cache: 'no-store' })
+    } catch (e) {
+      throw new RetryableStoreError(`Firestore getVersioned network: ${(e as Error).message}`)
+    }
+    if (res.status === 404) return null
+    if (!res.ok) {
+      const body = await res.text()
+      if (classifyStoreFailure(res.status, body) === 'retryable') throw new RetryableStoreError(`Firestore getVersioned ${res.status}`)
+      throw new Error(`Firestore getVersioned ${res.status}`)
+    }
+    const doc = (await res.json()) as FirestoreDoc
+    // updateTime is passed back VERBATIM as the precondition (microsecond-aligned; never parsed).
+    if (!doc.updateTime) throw new Error('Firestore getVersioned: response has no updateTime')
+    return { id, data: fromFirestoreFields(doc.fields) as T, version: doc.updateTime }
+  }
+
+  async commitAtomic(writes: AtomicWrite[]): Promise<boolean> {
+    // documents:commit applies its writes "always executed atomically and in order".
+    // Each write carries a currentDocument precondition, so a stale decision can never
+    // overwrite newer data: if any precondition fails, NOTHING is written.
+    const { qs, headers } = await this.auth()
+    const url = `${ROOT.replace('/documents', '')}/documents:commit${qs}`
+    const body = JSON.stringify({ writes: buildCommitWrites(writes) })
+    let res: Response
+    try {
+      res = await fetch(url, { method: 'POST', headers, body, cache: 'no-store' })
+    } catch (e) {
+      // The commit may or may not have landed; a retry re-reads first, and its
+      // precondition then fails if it did land — so retrying is safe.
+      throw new RetryableStoreError(`Firestore commit network: ${(e as Error).message}`)
+    }
+    if (res.ok) return true
+    const text = await res.text()
+    const kind = classifyStoreFailure(res.status, text)
+    if (kind === 'conflict') return false
+    if (kind === 'retryable') throw new RetryableStoreError(`Firestore commit ${res.status}`)
+    throw new Error(`Firestore commit ${res.status}: ${text.slice(0, 300)}`)
   }
 
   async query<T extends object = DocData>(collection: string, opts: QueryOptions = {}): Promise<StoredDoc<T>[]> {
@@ -185,8 +235,23 @@ const FS_OP: Record<string, string> = {
 interface FirestoreDoc {
   name?: string
   fields?: Record<string, FirestoreValue>
+  updateTime?: string
 }
 type FirestoreValue = Record<string, unknown>
+
+/** Build the `writes` array of a documents:commit request (exported for tests). */
+export function buildCommitWrites(writes: AtomicWrite[]): Array<Record<string, unknown>> {
+  return writes.map((w) => {
+    const name = `projects/${PROJECT}/databases/${DB}/documents/${w.collection}/${w.id}`
+    const fields = toFirestoreFields(w.mask ? pickMasked(w.data, w.mask) : { ...w.data, id: w.id })
+    const currentDocument = 'exists' in w.precondition ? { exists: false } : { updateTime: w.precondition.version }
+    return {
+      update: { name, fields },
+      ...(w.mask ? { updateMask: { fieldPaths: w.mask } } : {}),
+      currentDocument,
+    }
+  })
+}
 
 function toFirestoreValue(v: unknown): FirestoreValue {
   if (v === null || v === undefined) return { nullValue: null }

@@ -17,23 +17,11 @@ const eq = (l, got, want) => ok(`${l} (got ${JSON.stringify(got)})`, JSON.string
 const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 
-function fakeStore() {
-  const m = new Map(); const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake', _set: (c, id, d) => m.set(k(c, id), clone(d)),
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, d) { m.set(k(c, id), clone(d)); return id },
-    async update(c, id, p) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(p) }) },
-    async delete(c, id) { m.delete(k(c, id)) },
-    async query(c, opts = {}) {
-      let rows = [...m.entries()].filter(([key]) => key.startsWith(c + '/')).map(([key, data]) => ({ id: key.slice(c.length + 1), data: clone(data) }))
-      for (const f of opts.where || []) rows = rows.filter((r) => r.data[f.field] === f.value)
-      if (opts.orderBy) rows.sort((a, b) => (a.data[opts.orderBy.field] - b.data[opts.orderBy.field]) * (opts.orderBy.dir === 'desc' ? -1 : 1))
-      return opts.limit ? rows.slice(0, opts.limit) : rows
-    },
-    async increment() { return 0 },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000_000 // ms
 const sub = (over = {}) => ({

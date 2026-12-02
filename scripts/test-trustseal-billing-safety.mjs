@@ -17,23 +17,11 @@ const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) }
 const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 
-function fakeStore() {
-  const m = new Map(); const k = (c, id) => `${c}/${id}`
-  let writes = 0
-  return {
-    name: 'fake', _dump: () => m, writes: () => writes,
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, d) { writes++; m.set(k(c, id), clone(d)); return id },
-    async update(c, id, p) { writes++; m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(p) }) },
-    async delete(c, id) { m.delete(k(c, id)) },
-    async query(c, opts = {}) {
-      let rows = [...m.entries()].filter(([key]) => key.startsWith(c + '/')).map(([key, data]) => ({ id: key.slice(c.length + 1), data: clone(data) }))
-      for (const f of opts.where || []) rows = rows.filter((r) => r.data[f.field] === f.value)
-      return opts.limit ? rows.slice(0, opts.limit) : rows
-    },
-    async increment() { return 0 },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 // ── configured plans (what the RAZORPAY_PLAN_* env vars hold) ─────
 const ENV = {
@@ -407,11 +395,13 @@ ok('planOption refuses an unknown tier', planOption('monthly', 'basic') === null
   ok('signature: empty / garbage / length-mismatch rejected', !verifyRazorpaySignature(raw, '', SEC) && !verifyRazorpaySignature(raw, 'zz', SEC) && !verifyRazorpaySignature(raw, good + '0', SEC) && !verifyRazorpaySignature(raw, good, ''))
   const route = read('app/api/trustseal/webhooks/razorpay/route.ts')
   const iVerify = route.indexOf('verifyRazorpaySignature(rawBody, signature, secret)')
-  ok('route: signature verified BEFORE parse / persist / apply', iVerify > 0 && iVerify < route.indexOf('JSON.parse(rawBody)') && iVerify < route.indexOf('persistEventOnce(') && iVerify < route.indexOf('applyAndUpsert('))
+  // CR-3: persist + apply now happen inside processSubscriptionEvent (one atomic commit).
+  ok('route: signature verified BEFORE parse / persist / apply', iVerify > 0 && iVerify < route.indexOf('JSON.parse(rawBody)') && route.indexOf('processSubscriptionEvent(store') > iVerify)
   ok('route: invalid signature → 401 (mandatory, unchanged)', /if \(!verifyRazorpaySignature\(rawBody, signature, secret\)\) \{\s*return NextResponse\.json\(\{ error: 'invalid_signature' \}, \{ status: 401 \}\)/.test(route))
   ok('route: missing secret → 503 (never unsigned processing)', /if \(!secret\) return NextResponse\.json\(\{ error: 'webhook_not_configured' \}, \{ status: 503 \}\)/.test(route))
   ok('route: idempotency key still required (400 without event id)', /missing_event_id/.test(route))
-  ok('route: refused events recorded with their decision', /noop:\$\{decision \?\? 'unknown'\}/.test(route))
+  // CR-3: the decision is recorded by the writer in the SAME atomic commit as the transition.
+  ok('route: refused events recorded with their decision', /noop:\$\{d\.decision\}/.test(read('lib/billing/writer.ts')) && /processSubscriptionEvent\(store, event, digest\)/.test(route))
   ok('route: concurrent subscription / unmapped plan reported for review', /decision === 'concurrent_subscription' \|\| unmappedPlan/.test(route) && /reportError\('webhook\.razorpay\.review'/.test(route))
 }
 
