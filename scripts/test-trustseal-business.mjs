@@ -44,7 +44,11 @@ ok('webhook: pendingSubscription honors plan (business)', pendingSubscription('u
 // longer defaults to 'pro' — the builder throws instead of silently granting a tier.
 ok('webhook: pendingSubscription honors plan (pro)', pendingSubscription('u', { interval: 'monthly', razorpaySubscriptionId: 's', razorpayPlanId: 'p', plan: 'pro' }, NOW).plan === 'pro')
 ok('webhook: pendingSubscription WITHOUT a plan throws (no Pro default)', (() => { try { pendingSubscription('u', { interval: 'monthly', razorpaySubscriptionId: 's', razorpayPlanId: 'p' }, NOW); return false } catch (e) { return e?.code === 'invalid_plan_tier' } })())
-const cur = sub({ plan: 'business', status: 'created', currentEnd: null, lastEventAt: NOW - 10_000 })
+// A real pending record always stores the plan id it was created with (/subscribe
+// writes razorpayPlanId; the type requires it). CR-1: a record WITHOUT a stored plan
+// id no longer keeps its tier for an unconfigured incoming plan id (tested in
+// test-trustseal-billing-safety.mjs), so the fixture carries its plan id here.
+const cur = sub({ plan: 'business', status: 'created', currentEnd: null, lastEventAt: NOW - 10_000, razorpayPlanId: 'p' })
 const evt = { eventId: 'e1', type: 'subscription.activated', subscriptionId: 's', planId: 'p', uid: 'u', createdAt: NOW, currentStart: NOW, currentEnd: NOW + 86_400_000 }
 ok('webhook: applyTransition PRESERVES business tier', applyTransition(cur, evt)?.plan === 'business')
 // Billing-safety phase 1 (intentional spec change): with no prior record the tier is

@@ -339,6 +339,58 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   ok('call sites: the only client of /subscribe always sends the plan explicitly', /JSON\.stringify\(\{ interval, plan \}\)/.test(ui))
 }
 
+// ══ CR-1 (CodeRabbit): paid tier preserved ONLY for a missing incoming plan id or the unchanged stored id ══
+{
+  const paid = (o = {}) => ({ id: 'user_L', accountId: 'user_L', plan: 'business', interval: 'monthly', status: 'active', razorpayCustomerId: null, razorpaySubscriptionId: 'sub_L', razorpayPlanId: 'plan_biz_m', currentStart: T * 1000, currentEnd: (T + 30 * DAY) * 1000, cancelAtCycleEnd: false, scheduledChange: null, lastEventId: 'l0', lastEventAt: T * 1000, updatedAt: T * 1000, ...o })
+  const legacy = (o = {}) => paid({ razorpayPlanId: null, ...o }) // pre-PR record without a stored plan id
+  const ev = (type, id, plan, at, o = {}) => evt(type, id, { uid: 'user_L', sub: 'sub_L', plan, at, ...o })
+  const snapL = (planId, o = {}) => ({ subscriptionId: 'sub_L', status: 'active', uid: 'user_L', planId, currentStart: T * 1000, currentEnd: (T + 60 * DAY) * 1000, cancelAtCycleEnd: false, ...o })
+
+  // 1. existing paid record + MISSING incoming plan id → preserve the existing tier
+  ok('CR-1 #1: paid + missing incoming plan id → tier preserved (pure)', JSON.stringify(resolvePlanIdentity(paid(), 'sub_L', null, RESOLVE)) === JSON.stringify({ plan: 'business', interval: 'monthly', unmapped: false }))
+  ok('CR-1 #1: legacy paid (no stored id) + missing plan id → preserved', resolvePlanIdentity(legacy(), 'sub_L', null, RESOLVE).plan === 'business')
+  ok('CR-1 #1: webhook event without plan_id keeps the tier', applyTransition(paid(), ev('subscription.charged', 'L1', null, T + DAY), RESOLVE).plan === 'business')
+  ok('CR-1 #1: reconcile snapshot without plan id keeps the tier', reconcileSubscription(paid({ status: 'past_due' }), snapL(null), T * 1000, RESOLVE).next.plan === 'business')
+
+  // 2. existing paid record + UNKNOWN incoming plan id → fail safe to Free, flagged
+  const u1 = resolvePlanIdentity(legacy(), 'sub_L', 'plan_unconfigured', RESOLVE)
+  ok('CR-1 #2: LEGACY paid (no stored id) + unknown plan id → free + unmapped (the CR-1 case)', u1.plan === 'free' && u1.unmapped === true)
+  const u2 = resolvePlanIdentity(paid(), 'sub_L', 'plan_unconfigured', RESOLVE)
+  ok('CR-1 #2: paid (stored id) + different unknown plan id → free + unmapped', u2.plan === 'free' && u2.unmapped === true)
+  const legacyAfter = applyTransition(legacy(), ev('subscription.charged', 'L2', 'plan_unconfigured', T + DAY), RESOLVE)
+  ok('CR-1 #2: webhook → plan free, NOT entitled', legacyAfter.plan === 'free' && ent(legacyAfter, T + 2 * DAY).active === false)
+  ok('CR-1 #2: reconcile → plan free + unmappedPlan flag', (() => { const r = reconcileSubscription(legacy(), snapL('plan_unconfigured'), T * 1000, RESOLVE); return r.next.plan === 'free' && r.unmappedPlan === true })())
+  {
+    const s = fakeStore(); s._dump().set(`${SUBSCRIPTIONS}/user_L`, clone(legacy()))
+    const r = await applyAndUpsert(s, ev('subscription.charged', 'L3', 'plan_unconfigured', T + DAY), RESOLVE)
+    ok('CR-1 #2: writer applies free AND flags unmappedPlan (route reports it for review)', r.applied === true && r.unmappedPlan === true && (await getDoc(s, 'user_L')).plan === 'free')
+  }
+  // the leak path CodeRabbit described is closed: the unknown id is stored, but a later
+  // event with the SAME unknown id does not regain the paid tier
+  const again = applyTransition(legacyAfter, ev('subscription.charged', 'L4', 'plan_unconfigured', T + 31 * DAY), RESOLVE)
+  ok('CR-1 #2: later event with the same unknown id stays free (no samePlan leak)', legacyAfter.razorpayPlanId === 'plan_unconfigured' && again.plan === 'free' && ent(again, T + 32 * DAY).active === false)
+  ok('CR-1 #2: route reports unmapped plans for review', /decision === 'concurrent_subscription' \|\| unmappedPlan/.test(read('app/api/trustseal/webhooks/razorpay/route.ts')))
+
+  // 3. existing paid record + CONFIGURED UNCHANGED plan id → preserve the existing tier
+  ok('CR-1 #3: paid + configured unchanged plan id → tier preserved', JSON.stringify(resolvePlanIdentity(paid(), 'sub_L', 'plan_biz_m', RESOLVE)) === JSON.stringify({ plan: 'business', interval: 'monthly', unmapped: false }))
+  ok('CR-1 #3: webhook renewal on the unchanged plan keeps Business', applyTransition(paid(), ev('subscription.charged', 'L5', 'plan_biz_m', T + 30 * DAY, { current_end: T + 60 * DAY }), RESOLVE).plan === 'business')
+  ok('CR-1 #3: reconcile on the unchanged plan keeps Business (no heal)', reconcileSubscription(paid({ currentEnd: (T + 60 * DAY) * 1000 }), snapL('plan_biz_m'), T * 1000, RESOLVE).changed === false)
+
+  // 4. existing paid record + CONFIGURED DIFFERENT plan id → resolve the configured tier
+  const toPro = resolvePlanIdentity(paid(), 'sub_L', 'plan_pro_y', RESOLVE)
+  ok('CR-1 #4: Business record + configured Pro Yearly id → pro/yearly', toPro.plan === 'pro' && toPro.interval === 'yearly' && toPro.unmapped === false)
+  const toBiz = resolvePlanIdentity(paid({ plan: 'pro', interval: 'yearly', razorpayPlanId: 'plan_pro_y' }), 'sub_L', 'plan_biz_m', RESOLVE)
+  ok('CR-1 #4: Pro record + configured Business id → business/monthly', toBiz.plan === 'business' && toBiz.interval === 'monthly')
+  ok('CR-1 #4: legacy (no stored id) + configured id → resolved from config', resolvePlanIdentity(legacy({ plan: 'pro', interval: null }), 'sub_L', 'plan_biz_m', RESOLVE).plan === 'business')
+  ok('CR-1 #4: webhook plan change via configured id → business persisted', applyTransition(paid({ plan: 'pro', interval: 'monthly', razorpayPlanId: 'plan_pro_m' }), ev('subscription.updated', 'L6', 'plan_biz_m', T + DAY), RESOLVE).plan === 'business')
+  ok('CR-1 #4: reconcile plan change via configured id → healed to the configured tier', (() => { const r = reconcileSubscription(paid({ plan: 'pro', interval: 'monthly', razorpayPlanId: 'plan_pro_m' }), snapL('plan_biz_m'), T * 1000, RESOLVE); return r.changed && r.next.plan === 'business' && r.next.interval === 'monthly' })())
+
+  // design decision (documented): the UNCHANGED stored id keeps its tier even if that id is
+  // no longer in the env (grandfathered subscribers after a plan/price change). Safe because a
+  // paid tier is only ever stored with an id that was configured when stored.
+  ok('CR-1 design: grandfathered paid + unchanged id no longer configured → preserved', resolvePlanIdentity(paid({ razorpayPlanId: 'plan_old_price' }), 'sub_L', 'plan_old_price', RESOLVE).plan === 'business')
+}
+
 // ══ "Basic" can never be (re)created ══
 ok('no Basic tier exists in the plan catalog', PLAN_OPTIONS.every((p) => p.tier === 'pro' || p.tier === 'business'))
 ok('no catalog price matches the legacy ₹149 / ₹299 plans', PLAN_OPTIONS.every((p) => p.amountPaise !== 14900 && p.amountPaise !== 29900))

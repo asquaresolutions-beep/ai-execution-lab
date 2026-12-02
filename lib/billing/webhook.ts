@@ -208,14 +208,18 @@ export interface ResolvedPlan {
 /**
  * PURE: decide the tier + interval a record should carry for an incoming plan id.
  *
- *  1. Same subscription and the plan id is unchanged (or either side has none —
- *     legacy records without razorpayPlanId) → KEEP the stored tier. It was set by
- *     our own server (/subscribe or /upgrade) for this exact subscription.
- *  2. A different subscription on the SAME plan id (reactivation) → keep the tier.
- *  3. Otherwise (plan changed, adopted subscription with a new plan, or no record)
- *     → the tier comes ONLY from a configured plan id via `resolve`.
- *  4. Unknown / unconfigured plan id → plan 'free' (no entitlement), unmapped=true.
- *     Never guess 'pro'.
+ *  1. Same subscription and the event carries NO plan id → KEEP the stored paid
+ *     tier (nothing new to resolve; the stored tier was set by our own server).
+ *  2. The incoming plan id EQUALS the stored razorpayPlanId (same subscription, or a
+ *     reactivation on the same plan) → keep the stored paid tier. Invariant that
+ *     makes this safe: a paid tier is only ever stored together with a plan id that
+ *     was CONFIGURED when it was stored (/subscribe, /upgrade, or rule 3), so this
+ *     also keeps grandfathered subscribers when the RAZORPAY_PLAN_* ids later change.
+ *  3. Any other non-null plan id — including a legacy record WITHOUT a stored
+ *     razorpayPlanId (CodeRabbit CR-1) — is resolved ONLY from the configured plan
+ *     ids via `resolve`; the stored tier is NOT preserved for it.
+ *  4. Unknown / unconfigured plan id → plan 'free' (no entitlement), unmapped=true
+ *     (callers report it for review). Never guess 'pro'.
  */
 export function resolvePlanIdentity(
   current: Subscription | null,
@@ -227,8 +231,9 @@ export function resolvePlanIdentity(
   // re-resolved so a later-configured plan id can still map correctly.
   if (current && isPaidTier(current.plan)) {
     const sameSub = !current.razorpaySubscriptionId || current.razorpaySubscriptionId === subscriptionId
+    const noIncomingPlan = planId == null
     const samePlan = planId != null && current.razorpayPlanId != null && planId === current.razorpayPlanId
-    if (samePlan || (sameSub && (planId == null || current.razorpayPlanId == null))) {
+    if ((sameSub && noIncomingPlan) || samePlan) {
       return { plan: current.plan, interval: current.interval, unmapped: false }
     }
   }
