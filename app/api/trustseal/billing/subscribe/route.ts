@@ -14,6 +14,7 @@ import { getEntitlement } from '@/lib/billing/entitlement'
 import { createPendingSubscription } from '@/lib/billing/writer'
 import { createSubscription } from '@/lib/billing/razorpay'
 import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
+import { isPaidTier } from '@/lib/billing/webhook'
 
 export const dynamic = 'force-dynamic'
 
@@ -27,12 +28,16 @@ export async function POST(req: Request) {
   }
 
   let interval = ''
-  let plan: 'pro' | 'business' = 'pro'
+  let plan: 'pro' | 'business' | null = null
   try {
     const body = (await req.json()) as { interval?: string; plan?: string }
     interval = String(body?.interval ?? '')
+    // The tier must be requested EXPLICITLY (the dashboard always sends it).
     if (body?.plan === 'business' || body?.plan === 'pro') plan = body.plan
   } catch { /* empty */ }
+  // Explicit tier validation BEFORE any Razorpay side effect: a missing or invalid
+  // plan is rejected — never silently substituted with Pro.
+  if (!isPaidTier(plan)) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
   const opt = planOption(interval, plan)
   if (!opt) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
 

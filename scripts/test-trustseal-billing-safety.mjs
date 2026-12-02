@@ -6,7 +6,7 @@
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-safety.mjs
 import fs from 'node:fs'
 import { createHmac } from 'node:crypto'
-import { verifyRazorpaySignature, parseRazorpayEvent, applyTransition, classifyEvent, reconcileSubscription, resolvePlanIdentity } from '../lib/billing/webhook.ts'
+import { verifyRazorpaySignature, parseRazorpayEvent, applyTransition, classifyEvent, reconcileSubscription, resolvePlanIdentity, pendingSubscription, isPaidTier, InvalidPlanTierError } from '../lib/billing/webhook.ts'
 import { persistEventOnce, applyAndUpsert, markProcessed, createPendingSubscription } from '../lib/billing/writer.ts'
 import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
 import { planIdentityForRazorpayPlanId, planTierForRazorpayPlanId, planOption, PLAN_OPTIONS } from '../lib/billing/plans.ts'
@@ -293,6 +293,50 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   ok('identity: same sub + event without plan id → keep', resolvePlanIdentity(base, 'sub_1', null, () => null).plan === 'business')
   ok('identity: different sub + same plan id (reactivation) → keep', resolvePlanIdentity(base, 'sub_2', 'plan_biz_m', () => null).plan === 'business')
   ok('identity: different sub + different unknown plan → free/unmapped', resolvePlanIdentity(base, 'sub_2', 'plan_x', () => null).unmapped === true)
+}
+
+// ══ pending subscription tier: REQUIRED + validated (no runtime Pro fallback) ══
+{
+  const base = { interval: 'monthly', razorpaySubscriptionId: 'sub_P1', razorpayPlanId: 'plan_pro_m' }
+  const throwsTier = (opts) => { try { pendingSubscription('user_T', opts, T * 1000); return false } catch (e) { return e instanceof InvalidPlanTierError && e.code === 'invalid_plan_tier' } }
+  ok('pending tier: MISSING plan → InvalidPlanTierError (never defaults to pro)', throwsTier({ ...base }))
+  ok('pending tier: undefined / null → error', throwsTier({ ...base, plan: undefined }) && throwsTier({ ...base, plan: null }))
+  ok("pending tier: 'free' → error (free is not a sellable subscription tier)", throwsTier({ ...base, plan: 'free' }))
+  ok("pending tier: invalid strings ('basic', 'PRO', '', ' pro') → error", ['basic', 'PRO', '', ' pro'].every((p) => throwsTier({ ...base, plan: p })))
+  ok('pending tier: non-string values (1, {}, true, []) → error', [1, {}, true, []].every((p) => throwsTier({ ...base, plan: p })))
+  const vp = pendingSubscription('user_T', { ...base, plan: 'pro' }, T * 1000)
+  const vb = pendingSubscription('user_T', { ...base, plan: 'business' }, T * 1000)
+  ok('pending tier: valid pro → plan pro, status created', vp.plan === 'pro' && vp.status === 'created')
+  ok('pending tier: valid business → plan business, status created', vb.plan === 'business' && vb.status === 'created')
+  ok('pending tier: a valid pending record is still NOT entitled', ent(vp, T + 1).active === false && ent(vb, T + 1).active === false)
+  ok('isPaidTier: only pro | business', isPaidTier('pro') && isPaidTier('business') && !isPaidTier('free') && !isPaidTier('basic') && !isPaidTier(undefined) && !isPaidTier(null))
+
+  // writer: invalid tier rejects BEFORE anything is written
+  const s = fakeStore()
+  let rejected = false
+  try { await createPendingSubscription(s, { uid: 'user_T', ...base }, T * 1000) } catch (e) { rejected = e instanceof InvalidPlanTierError }
+  ok('createPendingSubscription: missing plan rejects', rejected)
+  ok('createPendingSubscription: NO store write on an invalid tier', s.writes() === 0 && (await getDoc(s, 'user_T')) === null)
+  let rejected2 = false
+  try { await createPendingSubscription(s, { uid: 'user_T', ...base, plan: 'basic' }, T * 1000) } catch (e) { rejected2 = e instanceof InvalidPlanTierError }
+  ok("createPendingSubscription: 'basic' rejects, still no write", rejected2 && s.writes() === 0)
+  await createPendingSubscription(s, { uid: 'user_T', ...base, plan: 'business' }, T * 1000)
+  ok('createPendingSubscription: valid business persisted as business', (await getDoc(s, 'user_T')).plan === 'business' && s.writes() === 1)
+}
+{
+  // /subscribe validates the requested tier explicitly, BEFORE any Razorpay side effect
+  const sub = read('app/api/trustseal/billing/subscribe/route.ts')
+  const iGuard = sub.indexOf("if (!isPaidTier(plan)) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })")
+  ok('subscribe: explicit tier guard (missing/invalid → 400 invalid_plan)', iGuard > 0)
+  ok('subscribe: guard runs before planOption, createSubscription and the pending write', iGuard < sub.indexOf('planOption(interval, plan)') && iGuard < sub.indexOf('createSubscription(') && iGuard < sub.indexOf('createPendingSubscription('))
+  ok('subscribe: no silent Pro default for the requested plan', !/let plan: 'pro' \| 'business' = 'pro'/.test(sub) && /let plan: 'pro' \| 'business' \| null = null/.test(sub))
+  ok('subscribe: passes the validated catalog tier to the pending record', /plan: opt\.tier/.test(sub))
+  // every REAL production call site of the pending builders (lib/ app/ components/)
+  const files = ['lib', 'app', 'components'].flatMap((d) => fs.readdirSync(new URL(`../${d}/`, import.meta.url), { recursive: true }).filter((f) => /\.(ts|tsx)$/.test(f)).map((f) => `${d}/${String(f).replace(/\\/g, '/')}`))
+  const callers = files.filter((f) => /\b(createPendingSubscription|pendingSubscription)\(/.test(read(f).replace(/export (async )?function (createPendingSubscription|pendingSubscription)\(/g, '')) && !/\bconst sub = pendingSubscription\(opts\.uid, opts, now\)/.test(read(f)))
+  ok(`call sites: only the /subscribe route builds pending records (found: ${callers.join(', ') || 'none'})`, callers.length === 1 && callers[0] === 'app/api/trustseal/billing/subscribe/route.ts')
+  const ui = read('components/trustseal/billing/billing-section.tsx')
+  ok('call sites: the only client of /subscribe always sends the plan explicitly', /JSON\.stringify\(\{ interval, plan \}\)/.test(ui))
 }
 
 // ══ "Basic" can never be (re)created ══

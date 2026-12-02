@@ -40,7 +40,10 @@ ok('quota: business plan → 3000 rpm', quotaFor('business').rpm === 3000)
 
 // ── webhook tier threading (preserved across transitions) ──
 ok('webhook: pendingSubscription honors plan (business)', pendingSubscription('u', { interval: 'monthly', razorpaySubscriptionId: 's', razorpayPlanId: 'p', plan: 'business' }, NOW).plan === 'business')
-ok('webhook: pendingSubscription defaults to pro', pendingSubscription('u', { interval: 'monthly', razorpaySubscriptionId: 's', razorpayPlanId: 'p' }, NOW).plan === 'pro')
+// Billing-safety (owner-requested spec change, PR #134 follow-up): a missing tier no
+// longer defaults to 'pro' — the builder throws instead of silently granting a tier.
+ok('webhook: pendingSubscription honors plan (pro)', pendingSubscription('u', { interval: 'monthly', razorpaySubscriptionId: 's', razorpayPlanId: 'p', plan: 'pro' }, NOW).plan === 'pro')
+ok('webhook: pendingSubscription WITHOUT a plan throws (no Pro default)', (() => { try { pendingSubscription('u', { interval: 'monthly', razorpaySubscriptionId: 's', razorpayPlanId: 'p' }, NOW); return false } catch (e) { return e?.code === 'invalid_plan_tier' } })())
 const cur = sub({ plan: 'business', status: 'created', currentEnd: null, lastEventAt: NOW - 10_000 })
 const evt = { eventId: 'e1', type: 'subscription.activated', subscriptionId: 's', planId: 'p', uid: 'u', createdAt: NOW, currentStart: NOW, currentEnd: NOW + 86_400_000 }
 ok('webhook: applyTransition PRESERVES business tier', applyTransition(cur, evt)?.plan === 'business')

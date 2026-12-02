@@ -25,6 +25,7 @@ import type { DocumentStore } from '@/lib/store/adapter'
  * webhook). Status is 'created' (not entitled); the activation webhook flips it to
  * active. Safe to overwrite a prior non-entitled record (new checkout attempt) —
  * the route guards against overwriting a currently-entitled subscription.
+ * A missing/invalid `plan` throws InvalidPlanTierError BEFORE anything is written.
  */
 export async function createPendingSubscription(
   store: DocumentStore,

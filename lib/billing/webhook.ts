@@ -136,21 +136,39 @@ export function parseRazorpayEvent(body: unknown, eventId: string): NormalizedSu
   }
 }
 
+// ── Plan tier validation ──────────────────────────────────────────
+/** True only for the paid tiers a subscription may be sold/stored as ('pro' | 'business'). */
+export function isPaidTier(plan: unknown): plan is Exclude<BillingPlan, 'free'> {
+  return plan === 'pro' || plan === 'business'
+}
+
+/** Thrown when a subscription record would be built without a valid paid tier. */
+export class InvalidPlanTierError extends Error {
+  readonly code = 'invalid_plan_tier'
+  constructor(received: unknown) {
+    super(`invalid plan tier ${JSON.stringify(received ?? null)}: expected 'pro' or 'business'`)
+    this.name = 'InvalidPlanTierError'
+  }
+}
+
 // ── Builders ──────────────────────────────────────────────────────
 // PURE: a fresh 'created' subscription record stamped at /subscribe time, before
 // any webhook. Status is 'created' (NOT entitled) — Pro is granted only when the
 // activation/charge webhook lands. The id == uid (one subscription per account).
+//
+// The tier is REQUIRED and validated: a missing or invalid plan throws
+// InvalidPlanTierError — it is never silently defaulted to 'pro'. The caller (the
+// /subscribe route) passes the catalog PlanOption tier, validated before any
+// Razorpay side effect.
 export function pendingSubscription(
   uid: string,
   opts: { interval: BillingInterval; razorpaySubscriptionId: string; razorpayPlanId: string; razorpayCustomerId?: string | null; plan: Exclude<BillingPlan, 'free'> },
   now: number,
 ): Subscription {
+  if (!isPaidTier(opts.plan)) throw new InvalidPlanTierError(opts.plan)
   return {
-    // Tier is decided by the caller (the /subscribe route passes the PlanOption tier;
-    // the type REQUIRES it) and PRESERVED across transitions while the Razorpay plan
-    // id is unchanged. The runtime fallback only serves legacy untyped callers; the
-    // record is 'created' (not entitled) either way.
-    id: uid, accountId: uid, plan: opts.plan ?? 'pro', interval: opts.interval, status: 'created',
+    // Tier PRESERVED across transitions while the Razorpay plan id is unchanged.
+    id: uid, accountId: uid, plan: opts.plan, interval: opts.interval, status: 'created',
     razorpayCustomerId: opts.razorpayCustomerId ?? null,
     razorpaySubscriptionId: opts.razorpaySubscriptionId,
     razorpayPlanId: opts.razorpayPlanId,
@@ -207,7 +225,7 @@ export function resolvePlanIdentity(
 ): ResolvedPlan {
   // Only a PAID stored tier is preserved; a stored 'free' (previously unmapped) is
   // re-resolved so a later-configured plan id can still map correctly.
-  if (current && (current.plan === 'pro' || current.plan === 'business')) {
+  if (current && isPaidTier(current.plan)) {
     const sameSub = !current.razorpaySubscriptionId || current.razorpaySubscriptionId === subscriptionId
     const samePlan = planId != null && current.razorpayPlanId != null && planId === current.razorpayPlanId
     if (samePlan || (sameSub && (planId == null || current.razorpayPlanId == null))) {

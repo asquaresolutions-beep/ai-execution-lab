@@ -41,7 +41,8 @@ ok('plans: billing-configured accepts live AND test, rejects unconfigured', isRa
 
 // ── pendingSubscription builder (pure) ────────────────────────────
 const T = 1_750_000_000_000
-const pend = pendingSubscription('user_1', { interval: 'monthly', razorpaySubscriptionId: 'sub_NEW', razorpayPlanId: 'plan_pro_monthly', razorpayCustomerId: 'cust_9' }, T)
+// The tier is required (billing-safety: no silent Pro default) — the route passes opt.tier.
+const pend = pendingSubscription('user_1', { interval: 'monthly', razorpaySubscriptionId: 'sub_NEW', razorpayPlanId: 'plan_pro_monthly', razorpayCustomerId: 'cust_9', plan: 'pro' }, T)
 ok('pending: status created (NOT entitled yet)', pend.status === 'created' && pend.plan === 'pro')
 ok('pending: no currentEnd → entitlement Free until activation', pend.currentEnd === null && deriveEntitlement(pend, T).plan === 'free')
 ok('pending: stores razorpay ids + interval', pend.razorpaySubscriptionId === 'sub_NEW' && pend.razorpayPlanId === 'plan_pro_monthly' && pend.interval === 'monthly' && pend.razorpayCustomerId === 'cust_9')
@@ -50,7 +51,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
 // ── SUBSCRIPTION CREATION (writer + fake store) ───────────────────
 {
   const s = fakeStore()
-  const sub = await createPendingSubscription(s, { uid: 'user_1', interval: 'yearly', razorpaySubscriptionId: 'sub_Y', razorpayPlanId: 'plan_pro_yearly' }, T)
+  const sub = await createPendingSubscription(s, { uid: 'user_1', interval: 'yearly', razorpaySubscriptionId: 'sub_Y', razorpayPlanId: 'plan_pro_yearly', plan: 'pro' }, T)
   ok('create: persists a created record', sub.status === 'created')
   ok('create: readable from store', (await s.get(SUBSCRIPTIONS, 'user_1')).data.razorpaySubscriptionId === 'sub_Y')
   ok('create: does NOT grant Pro (entitlement still Free)', deriveEntitlement((await s.get(SUBSCRIPTIONS, 'user_1')).data, T).active === false)
@@ -61,7 +62,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
 // uid; the webhook path must map it back and activate the SAME account.
 {
   const s = fakeStore()
-  await createPendingSubscription(s, { uid: 'user_7', interval: 'monthly', razorpaySubscriptionId: 'sub_7', razorpayPlanId: 'plan_pro_monthly' }, T)
+  await createPendingSubscription(s, { uid: 'user_7', interval: 'monthly', razorpaySubscriptionId: 'sub_7', razorpayPlanId: 'plan_pro_monthly', plan: 'pro' }, T)
   // Razorpay sends subscription.activated carrying notes.uid = user_7
   const evt = parseRazorpayEvent({
     entity: 'event', event: 'subscription.activated', created_at: (T + 1000) / 1000,
@@ -76,7 +77,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
 // ── CANCELLATION LIFECYCLE (create → activate → cancel webhook) ───
 {
   const s = fakeStore()
-  await createPendingSubscription(s, { uid: 'user_c', interval: 'monthly', razorpaySubscriptionId: 'sub_c', razorpayPlanId: 'plan_pro_monthly' }, T)
+  await createPendingSubscription(s, { uid: 'user_c', interval: 'monthly', razorpaySubscriptionId: 'sub_c', razorpayPlanId: 'plan_pro_monthly', plan: 'pro' }, T)
   const mk = (event, over, atSec) => parseRazorpayEvent({ entity: 'event', event, created_at: atSec, payload: { subscription: { entity: { id: 'sub_c', plan_id: 'plan_pro_monthly', status: 'active', notes: { uid: 'user_c' }, ...over } } } }, event)
   await applyAndUpsert(s, mk('subscription.activated', { current_start: T / 1000, current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 1))
   const cancel = await applyAndUpsert(s, mk('subscription.cancelled', { current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 2))
