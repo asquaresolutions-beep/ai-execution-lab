@@ -252,8 +252,20 @@ export const SUPERSEDED_CAP = 20
 export const REPLACEMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 /** A 'creating' intent younger than this may still be inside its create request: never touched. */
 export const REPLACEMENT_CREATE_GRACE_MS = 2 * 60 * 1000
-/** A 'creating' intent with no Razorpay subscription found after this long is abandoned. */
+/**
+ * A 'creating' intent is abandoned after this long ONLY on a conclusive 'not_found'
+ * lookup (never on an incomplete or failed one). It must exceed the lookup window's
+ * upper bound, so the window is closed (no subscription can still enter it) by then.
+ */
 export const REPLACEMENT_CREATE_ABANDON_MS = 30 * 60 * 1000
+/**
+ * Operation-id lookup window around intent.createdAt (server ms). The subscription can
+ * only have been created DURING the create call that followed the intent write (10 s
+ * request timeout), so these margins only absorb clock skew between this server and
+ * Razorpay. Bounding both sides keeps the searched set small and fixed.
+ */
+export const REPLACEMENT_LOOKUP_BEFORE_MS = 10 * 60 * 1000
+export const REPLACEMENT_LOOKUP_AFTER_MS = 15 * 60 * 1000
 
 // ── Superseded subscriptions (CR-2) ───────────────────────────────
 /** PURE: add `id` to a superseded list (deduped, newest last, capped). */
@@ -273,10 +285,20 @@ export function isSuperseded(current: Subscription | null, id: string): boolean 
   return !!current?.supersededSubscriptions?.some((x) => x.razorpaySubscriptionId === id)
 }
 
-/** PURE: a replacement intent that is still within its lifetime (server-ms TTL only). */
+/**
+ * PURE: a replacement intent that still owns the account's next subscription.
+ *  - known Razorpay id: until REPLACEMENT_TTL_MS (server ms); reconcile then abandons it
+ *    from that subscription's own snapshot.
+ *  - 'creating' (no id yet): ALWAYS — a subscription may exist whose create response was
+ *    lost. It ends only through a conclusive lookup (found → attached; not_found after
+ *    REPLACEMENT_CREATE_ABANDON_MS → cleared), never by age alone, so an incomplete or
+ *    failing lookup can never let a new checkout create a second subscription (B1).
+ */
 export function hasFreshReplacementIntent(current: Subscription | null | undefined, now: number): boolean {
   const i = current?.replacementIntent
-  return !!i && now - i.createdAt < REPLACEMENT_TTL_MS
+  if (!i) return false
+  if (!i.razorpaySubscriptionId) return true
+  return now - i.createdAt < REPLACEMENT_TTL_MS
 }
 
 // ── Subscription identity + ordering guard ────────────────────────

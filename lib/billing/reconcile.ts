@@ -15,7 +15,7 @@
 //     downgrades or clears local state on a transient failure.
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
-import { reconcileSubscription, reconcileReplacement, REPLACEMENT_CREATE_GRACE_MS, REPLACEMENT_CREATE_ABANDON_MS } from './webhook.ts'
+import { reconcileSubscription, reconcileReplacement, REPLACEMENT_CREATE_GRACE_MS, REPLACEMENT_CREATE_ABANDON_MS, REPLACEMENT_LOOKUP_BEFORE_MS, REPLACEMENT_LOOKUP_AFTER_MS } from './webhook.ts'
 import type { RazorpaySnapshot, PlanResolver, ReconcileResult } from './webhook.ts'
 import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
@@ -28,13 +28,18 @@ import { AtomicStoreRequiredError } from '../store/conditional-commit.ts'
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
 export type SubscriptionFetcher = (subscriptionId: string) => Promise<RazorpaySnapshot | null>
 
-/** Result of looking up a subscription by its creation operation id (notes.op). */
+/**
+ * Result of looking up a subscription by its creation operation id (notes.op). Only
+ * 'found' and 'not_found' (result set conclusively exhausted) are conclusive;
+ * 'incomplete' (page cap reached) and 'error' never clear an intent or allow a create.
+ */
 export type FindResult =
   | { status: 'found'; subscriptionId: string; shortUrl: string | null }
   | { status: 'not_found' }
+  | { status: 'incomplete' }
   | { status: 'error' }
-/** Port: find the subscription created for an operation (Razorpay list filtered by plan + time, matched on notes). */
-export type SubscriptionFinder = (q: { planId: string; uid: string; operationId: string; sinceMs: number }) => Promise<FindResult>
+/** Port: find the subscription created for an operation (Razorpay list filtered by plan + a bounded creation window, matched on notes). */
+export type SubscriptionFinder = (q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }) => Promise<FindResult>
 
 export type ReplacementOutcome =
   | 'adopted' | 'adopted_elsewhere' | 'waiting' | 'abandoned' | 'mismatch' | 'unknown' | 'in_flight' | 'gone'
@@ -56,9 +61,12 @@ export interface ReconcileOutcome {
 /**
  * CR-2: resolve the account's EXPLICIT replacement intent before anything else.
  *  - creating, id unknown: within the create grace window → leave it (in flight);
- *    otherwise look it up by operation id (finder). Found → attach. Not found after
- *    REPLACEMENT_CREATE_ABANDON_MS → clear (documented terminal outcome). Lookup error →
- *    'unknown' (old subscription NOT healed this run).
+ *    otherwise look it up by operation id (finder) over the bounded window
+ *    [createdAt − REPLACEMENT_LOOKUP_BEFORE_MS, createdAt + REPLACEMENT_LOOKUP_AFTER_MS].
+ *    Found → attach. CONCLUSIVE not_found after REPLACEMENT_CREATE_ABANDON_MS → clear
+ *    (documented terminal outcome). Incomplete search / lookup error / malformed finder
+ *    result → 'unknown': the intent is KEPT (whatever its age) and the old subscription
+ *    is NOT healed this run (billing-safety B1).
  *  - known id: fetch THAT subscription (per attempt, after the versioned read) and apply
  *    reconcileReplacement: adopt when paid; abandon when ended unpaid / expired; wait
  *    otherwise; identity mismatch → never adopted, never cleared. Fetch error →
@@ -78,21 +86,30 @@ async function reconcileIntent(
   if (!intentId) {
     if (now - intent0.createdAt < REPLACEMENT_CREATE_GRACE_MS) return { outcome: 'in_flight', blockOldHeal: false }
     if (!finder) return { outcome: 'unknown', blockOldHeal: false, reason: 'no_finder' }
-    let found: FindResult
+    let found: FindResult | null
     try {
-      found = await finder({ planId: intent0.razorpayPlanId, uid, operationId: intent0.operationId, sinceMs: intent0.createdAt - 10 * 60 * 1000 })
+      found = await finder({
+        planId: intent0.razorpayPlanId, uid, operationId: intent0.operationId,
+        sinceMs: intent0.createdAt - REPLACEMENT_LOOKUP_BEFORE_MS,
+        untilMs: intent0.createdAt + REPLACEMENT_LOOKUP_AFTER_MS,
+      })
     } catch {
       found = { status: 'error' }
     }
-    if (found.status === 'error') return { outcome: 'unknown', blockOldHeal: true, reason: 'lookup_error' }
-    if (found.status === 'not_found') {
+    if (found?.status === 'not_found') {
+      // conclusive: the bounded set was exhausted without a match
       if (now - intent0.createdAt >= REPLACEMENT_CREATE_ABANDON_MS) {
         await clearReplacementIntent(store, uid, intent0.operationId, now, retry)
         return { outcome: 'abandoned', blockOldHeal: false, reason: 'never_created' }
       }
       return { outcome: 'in_flight', blockOldHeal: false }
     }
-    const a = await attachReplacementSubscription(store, uid, intent0.operationId, { razorpaySubscriptionId: found.subscriptionId, shortUrl: found.shortUrl }, now, retry)
+    if (found?.status !== 'found' || typeof found.subscriptionId !== 'string' || !found.subscriptionId) {
+      // inconclusive (incomplete search, lookup error, or a malformed finder result):
+      // keep the intent, never create, leave the old subscription untouched this run
+      return { outcome: 'unknown', blockOldHeal: true, reason: found?.status === 'incomplete' ? 'lookup_incomplete' : 'lookup_error' }
+    }
+    const a = await attachReplacementSubscription(store, uid, intent0.operationId, { razorpaySubscriptionId: found.subscriptionId, shortUrl: found.shortUrl ?? null }, now, retry)
     if (a === 'adopted') return { outcome: 'adopted_elsewhere', blockOldHeal: false, replacementId: found.subscriptionId }
     if (a === 'gone') return { outcome: 'gone', blockOldHeal: false }
     if (a === 'mismatch') return { outcome: 'mismatch', blockOldHeal: false, reason: 'attached_id_differs' }

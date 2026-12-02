@@ -34,7 +34,7 @@ import type { DocumentStore } from '@/lib/store/adapter'
 export interface ReactivationPorts {
   createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId: string }): Promise<{ id: string; shortUrl: string | null } | null>
   fetchSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null>
-  findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number }): Promise<FindResult>
+  findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }): Promise<FindResult>
   newOperationId(): string
   now(): number
   env?: Record<string, string | undefined>
@@ -61,6 +61,8 @@ async function resumeIntent(store: DocumentStore, uid: string, ports: Reactivati
     case 'in_flight':
       return { status: 409, body: { error: 'reactivation_in_progress', retryable: true } }
     case 'unknown':
+      // lookup inconclusive (incomplete search, Razorpay error/timeout, malformed response)
+      // or replacement fetch failed: retry later — never create another subscription (B1)
       return { status: 503, body: { error: 'replacement_status_unknown', retryable: true } }
     case 'mismatch':
       return { status: 409, body: { error: 'reactivation_review', reason: r.reason ?? null } }

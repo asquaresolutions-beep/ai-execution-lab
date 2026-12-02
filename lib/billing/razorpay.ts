@@ -13,7 +13,7 @@ const API_BASE = 'https://api.razorpay.com/v1'
 const numToMs = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1000) : null)
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
 /** Per-request timeout for Razorpay calls (a webhook/cron must not hang on the API). */
-const RAZORPAY_TIMEOUT_MS = 10_000
+export const RAZORPAY_TIMEOUT_MS = 10_000
 
 /** GET /subscriptions/:id → normalized snapshot, or null on missing config / non-OK / error. */
 export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null> {
@@ -56,42 +56,86 @@ export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise
   }
 }
 
+/**
+ * Outcome of an operation-id lookup. Only 'found' and 'not_found' are conclusive:
+ *  - 'found'      a subscription whose notes.op AND notes.uid both match;
+ *  - 'not_found'  the filtered result set was EXHAUSTED (a page shorter than the page
+ *                 size was received) without a match;
+ *  - 'incomplete' the page cap was reached on a FULL page — more results may exist;
+ *  - 'error'      config / network / timeout / HTTP / malformed response.
+ * Callers must treat 'incomplete' and 'error' alike: never abandon the intent and never
+ * create another subscription on them (billing-safety B1).
+ */
 export type FindByOperationResult =
   | { status: 'found'; subscriptionId: string; shortUrl: string | null }
   | { status: 'not_found' }
+  | { status: 'incomplete' }
   | { status: 'error' }
+
+/** Page size for the lookup — Razorpay's documented maximum `count` for list APIs. */
+export const OPERATION_LOOKUP_PAGE_SIZE = 100
+/** Pages read before the lookup gives up as 'incomplete' (never 'not_found'). */
+export const OPERATION_LOOKUP_MAX_PAGES = 5
 
 /**
  * CR-2 recovery: find the subscription a reactivation created for `operationId`
- * (stamped in notes.op) when the create response was lost. Uses the documented
- * GET /v1/subscriptions filters only (plan_id, from, count ≤ 100, skip) and matches
- * notes.op AND notes.uid. Reads at most 5 pages. Never creates or mutates anything.
+ * (stamped in notes.op) when the create response was lost. Never creates or mutates.
+ *
+ * Uses ONLY the documented GET /v1/subscriptions query parameters — plan_id, from, to
+ * (UNIX seconds, entity creation time), count (≤ 100) and skip — and matches notes.op
+ * AND notes.uid on each item (notes cannot be filtered server-side). The window
+ * [sinceMs, untilMs] is bounded on BOTH sides around the intent; boundary inclusivity
+ * is not documented, so the window is widened outward to whole seconds and the callers'
+ * margins (minutes) make it irrelevant. Item ordering is not documented and is not
+ * relied on: every page up to the cap is examined.
+ *
+ * Razorpay documents no total / has-more field, so exhaustion is established only by a
+ * page shorter than the requested count (including an empty page). A full page at the
+ * cap → 'incomplete'. A response whose documented `count` (items returned) contradicts
+ * its items, or that is not a well-formed collection → 'error'.
  */
-export async function findSubscriptionByOperation(q: { planId: string; uid: string; operationId: string; sinceMs: number }): Promise<FindByOperationResult> {
+export async function findSubscriptionByOperation(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }): Promise<FindByOperationResult> {
   const auth = authHeader()
-  if (!auth || !q.planId || !q.operationId) return { status: 'error' }
+  if (!auth || !q.planId || !q.uid || !q.operationId) return { status: 'error' }
+  if (!Number.isFinite(q.sinceMs) || !Number.isFinite(q.untilMs) || q.untilMs < q.sinceMs) return { status: 'error' }
   const from = Math.max(0, Math.floor(q.sinceMs / 1000))
-  for (let page = 0; page < 5; page++) {
-    const url = `${API_BASE}/subscriptions?plan_id=${encodeURIComponent(q.planId)}&from=${from}&count=100&skip=${page * 100}`
+  const to = Math.ceil(q.untilMs / 1000)
+  for (let page = 0; page < OPERATION_LOOKUP_MAX_PAGES; page++) {
+    const url = `${API_BASE}/subscriptions?plan_id=${encodeURIComponent(q.planId)}&from=${from}&to=${to}&count=${OPERATION_LOOKUP_PAGE_SIZE}&skip=${page * OPERATION_LOOKUP_PAGE_SIZE}`
     let res: Response
     try {
       res = await fetch(url, { headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS) })
     } catch {
-      return { status: 'error' }
+      return { status: 'error' } // network error / timeout
     }
-    if (!res.ok) return { status: 'error' }
-    let j: { items?: Array<Record<string, unknown>> }
-    try { j = (await res.json()) as { items?: Array<Record<string, unknown>> } } catch { return { status: 'error' } }
-    const items = Array.isArray(j.items) ? j.items : []
+    if (!res.ok) return { status: 'error' } // HTTP error incl. 401/403 auth failures and 429
+    let j: unknown
+    try { j = await res.json() } catch { return { status: 'error' } }
+    const items = wellFormedPage(j)
+    if (!items) return { status: 'error' } // malformed: never read as "no results"
     for (const it of items) {
       const notes = it.notes && typeof it.notes === 'object' ? (it.notes as Record<string, unknown>) : null
-      if (notes && notes.op === q.operationId && notes.uid === q.uid && typeof it.id === 'string') {
+      if (notes && notes.op === q.operationId && notes.uid === q.uid) {
+        if (typeof it.id !== 'string' || !it.id) return { status: 'error' }
         return { status: 'found', subscriptionId: it.id, shortUrl: str(it.short_url) }
       }
     }
-    if (items.length < 100) return { status: 'not_found' }
+    if (items.length < OPERATION_LOOKUP_PAGE_SIZE) return { status: 'not_found' } // conclusively exhausted
   }
-  return { status: 'not_found' }
+  return { status: 'incomplete' } // cap reached on a full page: more results may exist
+}
+
+/** A documented collection page → its items; anything else → null (treated as an error). */
+function wellFormedPage(j: unknown): Array<Record<string, unknown>> | null {
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null
+  const o = j as Record<string, unknown>
+  if (o.entity !== undefined && o.entity !== 'collection') return null
+  if (!Array.isArray(o.items)) return null
+  if (o.items.length > OPERATION_LOOKUP_PAGE_SIZE) return null
+  // documented: `count` = number of items returned. A contradiction means the page cannot be trusted.
+  if (o.count !== undefined && o.count !== o.items.length) return null
+  if (!o.items.every((it) => !!it && typeof it === 'object' && !Array.isArray(it))) return null
+  return o.items as Array<Record<string, unknown>>
 }
 
 function authHeader(): string | null {

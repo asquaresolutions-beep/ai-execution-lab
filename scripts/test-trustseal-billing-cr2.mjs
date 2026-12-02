@@ -328,7 +328,8 @@ async function cancelScheduledAccount(tier = 'pro', plan = 'plan_syn_pro_m') {
   const cls = wh.slice(wh.indexOf('export function classifyEvent'), wh.indexOf('export function adoptReplacement'))
   ok('static: classifyEvent never compares event time with the intent (server) timestamps', !/intent\.(createdAt|updatedAt)/.test(cls) && !/Date\.now/.test(cls))
   ok("static: the heuristic 'adopt' decision no longer exists", !/'adopt'\s*[|:]/.test(wh) && /'adopt_replacement'/.test(wh))
-  ok('static: Razorpay create stamps notes.op; lookup reads only documented list params', /op: opts\.operationId/.test(read('lib/billing/razorpay.ts')) && /plan_id=\$\{encodeURIComponent\(q\.planId\)\}&from=\$\{from\}&count=100&skip=/.test(read('lib/billing/razorpay.ts')))
+  // B1: the lookup URL now also carries the documented `to` bound; page size is a named constant (100).
+  ok('static: Razorpay create stamps notes.op; lookup reads only documented list params', /op: opts\.operationId/.test(read('lib/billing/razorpay.ts')) && /plan_id=\$\{encodeURIComponent\(q\.planId\)\}&from=\$\{from\}&to=\$\{to\}&count=\$\{OPERATION_LOOKUP_PAGE_SIZE\}&skip=/.test(read('lib/billing/razorpay.ts')) && /export const OPERATION_LOOKUP_PAGE_SIZE = 100\b/.test(read('lib/billing/razorpay.ts')))
 }
 
 console.log(`\nBilling SAFETY CR-2 (explicit replacement) tests: ${pass} passed, ${fail} failed`)
