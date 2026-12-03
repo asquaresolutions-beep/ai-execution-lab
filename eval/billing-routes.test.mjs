@@ -28,6 +28,7 @@ process.env.RAZORPAY_PLAN_PRO_MONTHLY = 'plan_syn_pro_m'
 process.env.RAZORPAY_PLAN_PRO_YEARLY = 'plan_syn_pro_y'
 process.env.RAZORPAY_PLAN_BUSINESS_MONTHLY = 'plan_syn_biz_m'
 process.env.CRON_SECRET = 'synthetic-cron-secret'
+process.env.RAZORPAY_WEBHOOK_SECRET = 'whsec_synthetic_routes_only'
 
 const B = decodeURIComponent(new URL('../', import.meta.url).pathname).replace(/^\/(?=[A-Za-z]:)/, '')
 const imp = (p) => import(pathToFileURL(B + p).href)
@@ -38,6 +39,9 @@ const upgrade = await imp('app/api/trustseal/billing/upgrade/route.ts')
 const cancel = await imp('app/api/trustseal/billing/cancel/route.ts')
 const subscribe = await imp('app/api/trustseal/billing/subscribe/route.ts')
 const cron = await imp('app/api/cron/billing-reconcile/route.ts')
+const webhook = await imp('app/api/trustseal/webhooks/razorpay/route.ts')
+const { BILLING_EVENTS } = await imp('lib/billing/model.ts')
+const { createHmac } = await import('node:crypto')
 
 const UID = 'user_syn_route'
 const DAY = 86400_000
@@ -176,4 +180,24 @@ test('R2-11: a review warning keyed by event id is written ONCE, however many de
   assert.equal(rows.length, 1)
   const route = (await import('node:fs')).readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
   assert.equal((route.match(/dedupeKey: `review:\$\{event\.eventId\}`/g) || []).length, 2, 'both review paths use the event-id key')
+})
+
+test('webhook (M14 / R2-21): a duplicate carrying an UNREPORTED review is reported once and marked, through the real route', async () => {
+  const s = await freshStore(activePro({ plan: 'free', razorpayPlanId: 'plan_syn_unknown' }))
+  razorpay()
+  const eventId = 'evt_syn_m14_route'
+  // the original delivery's commit landed (plan downgraded, warning recorded) but its response was lost
+  await s.set(BILLING_EVENTS, eventId, { id: eventId, type: 'subscription.activated', subscriptionId: 'sub_syn_A', accountId: UID, payloadDigest: 'd', receivedAt: NOW, processed: true, status: 'processed', result: 'applied:active;review=unmapped_plan', attempts: 1, processedAt: NOW, paymentId: null, invoiceId: null, amount: null, currency: null, currentStart: null, currentEnd: null })
+  const body = JSON.stringify({ entity: 'event', event: 'subscription.activated', created_at: Math.floor(NOW / 1000), payload: { subscription: { entity: { id: 'sub_syn_A', plan_id: 'plan_syn_unknown', status: 'active', notes: { uid: UID } } } } })
+  const sig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(body, 'utf8').digest('hex')
+  const deliver = () => webhook.POST(new Request('http://local.test/api/trustseal/webhooks/razorpay', { method: 'POST', headers: { 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId, 'content-type': 'application/json' }, body }))
+  const [a, b] = await Promise.all([deliver(), deliver()]) // two concurrent redeliveries
+  assert.deepEqual([await a.json(), await b.json()], [{ ok: true, duplicate: true }, { ok: true, duplicate: true }])
+  const reviews = (await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review')
+  assert.equal(reviews.length, 1, 'reported exactly once')
+  assert.equal(reviews[0].id, `review:${eventId}`)
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan;reported$/)
+  const again = await deliver()
+  assert.deepEqual(await again.json(), { ok: true, duplicate: true })
+  assert.equal((await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review').length, 1, 'an ordinary duplicate does not repeat it')
 })

@@ -6,7 +6,7 @@
 // contract; `next build` is the integration proof.
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-b2-2.mjs
 import fs from 'node:fs'
-import { persistEventOnce, applyAndUpsert, markProcessed } from '../lib/billing/writer.ts'
+import { persistEventOnce, applyAndUpsert, markProcessed, processSubscriptionEvent } from '../lib/billing/writer.ts'
 import { parseRazorpayEvent, auditActionFor } from '../lib/billing/webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
 
@@ -84,13 +84,15 @@ eq('audit: →expired', auditActionFor('active', 'expired'), 'billing.expire')
 eq('audit: →created = null (not audited)', auditActionFor('none', 'created'), null)
 
 // ── FULL ingest flow (mirrors the route) — idempotency + replay ───
+// CodeRabbit 5ddb5cc R2-22: route-behaviour assertions run the PRODUCTION writer
+// (processSubscriptionEvent: receipt + decision + ONE atomic commit; an existing but
+// unprocessed receipt is re-processed). The legacy helpers keep their own blocks above.
+const FAST_RETRY = { sleep: () => new Promise((r) => setImmediate(r)), random: () => 0.5 }
 async function ingest(store, event, digest = 'd') {
-  const { firstSeen } = await persistEventOnce(store, event, digest)
-  if (!firstSeen) return { duplicate: true }
-  const r = await applyAndUpsert(store, event)
-  await markProcessed(store, event.eventId, r.applied ? `applied:${r.nextStatus}` : 'noop')
+  const r = await processSubscriptionEvent(store, event, digest, { retry: FAST_RETRY })
+  if (r.duplicate) return { duplicate: true }
   const action = r.applied && r.nextStatus !== 'none' ? auditActionFor(r.previousStatus, r.nextStatus) : null
-  return { duplicate: false, ...r, action }
+  return { ...r, duplicate: false, action }
 }
 {
   const s = fakeStore()

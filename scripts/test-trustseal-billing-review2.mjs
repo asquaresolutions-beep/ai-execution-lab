@@ -257,7 +257,13 @@ const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interv
   // I4: a different plan → the previous unpaid checkout is cancelled at Razorpay FIRST, then replaced
   const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
   const first = await runCheckout(s, coReq(), coPorts(s, rz, clock))
-  const biz = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
+  // CodeRabbit R2-18: record the previous checkout's state AT THE MOMENT the new one is created
+  let prevAtCreate = null
+  const bizPorts = coPorts(s, rz, clock, { planId: BIZ, tier: 'business' })
+  const bizCreate = bizPorts.createSubscription
+  bizPorts.createSubscription = async (o) => { prevAtCreate = rz.subs.get(first.body.subscriptionId).status; return bizCreate(o) }
+  const biz = await runCheckout(s, coReq(BIZ, 'business'), bizPorts)
+  ok('I4: the previous checkout was ALREADY cancelled when the new one was created (retire before create)', prevAtCreate === 'cancelled')
   const d = await getSub(s)
   ok('I4: plan switch → previous checkout cancelled at Razorpay, new one returned, old one superseded', biz.status === 200 && rz.subs.get(first.body.subscriptionId).status === 'cancelled' && d.razorpaySubscriptionId === biz.body.subscriptionId && d.plan === 'business' && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === first.body.subscriptionId && x.kind === 'unpaid_checkout'))
   // previous checkout mid-authorisation → never cancelled, nothing new created
@@ -353,7 +359,12 @@ const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interv
   clock.now = MS(T + 6 * DAY)
   const same = await runCheckout(s, coReq(), coPorts(s, rz, clock))
   ok('I3: open replacement on the same plan → its checkout is reused (no second subscription)', same.status === 200 && same.body.reused === true && same.body.subscriptionId === 'sub_syn_new_1' && rz.calls.create === 1)
-  const other = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
+  let replAtCreate = null
+  const otherPorts = coPorts(s, rz, clock, { planId: BIZ, tier: 'business' })
+  const otherCreate = otherPorts.createSubscription
+  otherPorts.createSubscription = async (o) => { replAtCreate = rz.subs.get('sub_syn_new_1').status; return otherCreate(o) }
+  const other = await runCheckout(s, coReq(BIZ, 'business'), otherPorts)
+  ok('I3: the replacement was ALREADY cancelled when the new checkout was created (R2-18)', replAtCreate === 'cancelled')
   ok('I3: another plan → the unpaid replacement is cancelled at Razorpay, then the new checkout is created', other.status === 200 && rz.subs.get('sub_syn_new_1').status === 'cancelled' && (await getSub(s)).plan === 'business' && rz.calls.create === 2)
 }
 
@@ -377,7 +388,7 @@ const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interv
   s.commitAtomic = async (ws) => { const okc = await orig(ws); if (!lost && okc && ws.some((w) => w.collection === SUBSCRIPTIONS && w.data.replacementIntent)) { lost = true; throw new RetryableStoreError('commit response lost (synthetic)') } return okc }
   const res = await runReactivation(s, UID, ports(rz, clock))
   s.commitAtomic = orig
-  ok('I15: lost commit response for our own intent → 200 with the checkout, exactly ONE Razorpay create', res.status === 200 && !!res.body.shortUrl && rz.calls.create === 1 && (await getSub(s)).replacementIntent?.razorpaySubscriptionId === res.body.subscriptionId)
+  ok('I15: lost commit response for our own intent → 200 with the checkout, exactly ONE Razorpay create', lost === true && res.status === 200 && !!res.body.shortUrl && rz.calls.create === 1 && (await getSub(s)).replacementIntent?.razorpaySubscriptionId === res.body.subscriptionId)
   const other = await beginReplacementIntent(s, UID, { operationId: 'op_syn_other', razorpayPlanId: PLAN, tier: 'pro', interval: 'monthly' }, clock.now, FAST)
   ok('I15: a DIFFERENT operation still gets intent_exists', other.ok === false && other.reason === 'intent_exists')
 }
@@ -529,6 +540,7 @@ const uidOfSub = (id) => id.replace(/^sub_/, '')
   rz.pay('sub_syn_new_1', T + 3 * DAY + 100)
   await seedAccounts(s, 1, 'user_syn_plainexp')
   await casMutateSubscription(s, 'user_syn_plainexp00', (c) => ({ next: { ...c, status: 'expired' }, result: null }), FAST)
+  ok('O1: precondition — the account IS expired (with its intent) before the sweep (R2-20)', (await getSub(s)).status === 'expired' && !!(await getSub(s)).replacementIntent)
   const sweep = await reconcileDue(s, either(rz, oldSnap('completed', T + 30 * DAY, false)), { now: MS(T + 31 * DAY), finder: rz.findByOperation, cancel: rz.cancelSubscription, resolvePlan: RESOLVE, runId: 'run_o1' })
   const d = await getSub(s)
   ok('O1: expired + open intent → swept, paid replacement ADOPTED, entitled', sweep.outcomes.some((o) => o.uid === UID && o.replacement === 'adopted') && d.razorpaySubscriptionId === 'sub_syn_new_1' && entitled(d, MS(T + 31 * DAY)))

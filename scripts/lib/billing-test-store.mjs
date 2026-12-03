@@ -88,6 +88,8 @@ export function makeFakeStore(opts = {}) {
         if (!w.mask) return [key, { ...data, id: w.id }]
         const picked = {}
         for (const f of w.mask) {
+          // same contract as lib/store/conditional-commit.ts pickMasked (CodeRabbit R2-15)
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(f)) throw new Error(`unsupported mask field "${f}"`)
           if (!Object.prototype.hasOwnProperty.call(data, f)) throw new Error(`mask field "${f}" is not present in the write data`)
           picked[f] = data[f]
         }

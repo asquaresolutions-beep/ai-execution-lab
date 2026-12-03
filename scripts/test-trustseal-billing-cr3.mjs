@@ -317,13 +317,15 @@ for (const order of ['old-first', 'new-first']) {
   forceSameRead(s2, 2); const seen = versionsSeen(s2)
   await Promise.all([processSubscriptionEvent(s2, upd('m5_cond'), 'c', { resolvePlan: RESOLVE, retry: FAST }), setCancelScheduled(s2, 'user_X', 'sub_X', true, FAST)])
   const d2 = await getSub(s2)
-  ok('M5 strict: conditional writer under the SAME schedule (same version read) keeps BOTH updates', seen[0] === seen[1] && d2.currentEnd === (T + 62 * DAY) * 1000 && d2.cancelAtCycleEnd === true)
+  ok('M5 strict: conditional writer under the SAME schedule (same version read) keeps BOTH updates', seen.length >= 2 && seen[0] === seen[1] && d2.currentEnd === (T + 62 * DAY) * 1000 && d2.cancelAtCycleEnd === true)
 }
 {
   // M6: exact backoff sequence with a cap the waits actually reach
-  const sleeps = []
-  await withConditionalRetry('x', async () => ({ done: false }), { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 60, sleep: async (ms) => { sleeps.push(ms) }, random: () => 0.999 }).catch(() => {})
+  const sleeps = []; let calls = 0; let rejected = null
+  await withConditionalRetry('x', async () => { calls++; return { done: false } }, { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 60, sleep: async (ms) => { sleeps.push(ms) }, random: () => 0.999 }).catch((e) => { rejected = e })
   ok('M6 strict: backoff = floor(0.999·min(cap, 25·2^n)) → exactly [24,49,59,59] (cap reached; 4 waits for 5 attempts)', JSON.stringify(sleeps) === '[24,49,59,59]')
+  // CodeRabbit R2-17: the loop really exhausts — 5 attempts, then ConcurrencyExhaustedError
+  ok('M6 strict: 5 attempts, then rejection with ConcurrencyExhaustedError', calls === 5 && rejected instanceof ConcurrencyExhaustedError)
 }
 
 console.log(`\nBilling SAFETY CR-3 (atomic writes) tests: ${pass} passed, ${fail} failed`)

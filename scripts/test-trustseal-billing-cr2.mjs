@@ -63,7 +63,8 @@ function fakeRazorpay() {
     pay(id, startSec) { const r = subs.get(id); r.status = 'active'; r.paid_count = 1; r.current_start = MS(startSec); r.current_end = MS(startSec + 30 * DAY) },
     set(id, patch) { Object.assign(subs.get(id), patch) },
     // cancel at Razorpay: only an unpaid 'created' subscription ends (synthetic)
-    async cancelSubscription(id) { rz.calls.cancel = (rz.calls.cancel ?? 0) + 1; const r = subs.get(id); if (r && r.status === 'created' && r.paid_count === 0) { r.status = 'cancelled'; return true } return false },
+    // records atCycleEnd; only an IMMEDIATE cancel (false) ends an unpaid checkout (CodeRabbit R2-23)
+    async cancelSubscription(id, atCycleEnd) { rz.calls.cancel = (rz.calls.cancel ?? 0) + 1; (rz.cancelArgs ??= []).push(atCycleEnd); const r = subs.get(id); if (r && r.status === 'created' && r.paid_count === 0 && atCycleEnd === false) { r.status = 'cancelled'; return true } return false },
   }
   return rz
 }
@@ -325,6 +326,7 @@ async function cancelScheduledAccount(tier = 'pro', plan = 'plan_syn_pro_m') {
   const r0 = await reconcileAccount(s2, rz2.fetchSnapshot, UID, MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + 1000, RESOLVE, FAST, { finder: rz2.findByOperation })
   ok('reconcile: past TTL WITHOUT a cancel port → retire_unresolved, intent kept, still payable checkout never forgotten', r0.replacement === 'retire_unresolved' && (await getSub(s2)).replacementIntent?.razorpaySubscriptionId === 'sub_syn_new_1')
   const r = await reconcileAccount(s2, rz2.fetchSnapshot, UID, MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + 1000, RESOLVE, FAST, { finder: rz2.findByOperation, cancel: rz2.cancelSubscription })
+  ok('reconcile: the retirement requested an IMMEDIATE cancel (cancel_at_cycle_end = false)', Array.isArray(rz2.cancelArgs) && rz2.cancelArgs.length > 0 && rz2.cancelArgs.every((a) => a === false))
   ok('reconcile: unpaid replacement past its TTL → cancelled at Razorpay, then abandoned (documented terminal outcome)', r.replacement === 'abandoned' && (await getSub(s2)).replacementIntent === null && rz2.subs.get('sub_syn_new_1').status === 'cancelled')
 }
 
