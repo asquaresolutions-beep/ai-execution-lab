@@ -154,6 +154,6 @@ export async function runReactivation(store: DocumentStore, uid: string, ports: 
   const attached = await attachReplacementSubscription(store, uid, operationId, { razorpaySubscriptionId: created.id, shortUrl: created.shortUrl }, now, ports.retry)
   if (attached === 'adopted') return { status: 200, body: { ok: true, reactivated: true, subscriptionId: created.id } }
   if (attached !== 'attached') return { status: 409, body: { error: 'reactivation_conflict' } }
-  await processDeferredEvents(store, created.id, { retry: ports.retry })
+  await processDeferredEvents(store, created.id, { retry: ports.retry, confirm: ports.fetchSnapshot }) // R2-4
   return { status: 200, body: { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl } }
 }

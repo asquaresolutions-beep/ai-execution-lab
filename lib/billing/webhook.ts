@@ -468,12 +468,19 @@ export function needsProviderConfirmation(current: Subscription | null, event: N
   return planChange || downgrade
 }
 
-/** PURE: does Razorpay's current snapshot contradict the event (→ the event is stale)? */
+/**
+ * PURE: does Razorpay's current snapshot contradict the event (→ the event is stale)?
+ *  - plan change: the snapshot must show the event's plan id;
+ *  - downgrade: the snapshot must show the event's TARGET status (pending → past_due,
+ *    halted → halted). Any other state — active (recovered), cancelled, completed, … — means
+ *    the event is stale: a cancelled subscription is never written as past_due (which would
+ *    grant a grace window that cancelled does not; CodeRabbit R2-1).
+ */
 export function contradictsProvider(current: Subscription, event: NormalizedSubEvent, snap: RazorpaySnapshot): boolean {
   const planChange = event.planId != null && current.razorpayPlanId != null && event.planId !== current.razorpayPlanId
   if (planChange && snap.planId !== event.planId) return true
   const downgrade = (event.type === 'subscription.pending' || event.type === 'subscription.halted') && current.status === 'active'
-  if (downgrade && mapRazorpayStatus(snap.status) === 'active') return true
+  if (downgrade && mapRazorpayStatus(snap.status) !== STATUS_BY_EVENT[event.type]) return true
   return false
 }
 

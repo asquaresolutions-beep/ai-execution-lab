@@ -237,7 +237,8 @@ export async function reconcileAccount(
   const currentId = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data?.razorpaySubscriptionId ?? null
   let deferredReplay: ReconcileOutcome['deferredReplay']
   if (currentId) {
-    const d = await processDeferredEvents(store, currentId, { resolvePlan, retry })
+    // CodeRabbit R2-4: replayed events get the SAME provider confirmation as live webhooks
+    const d = await processDeferredEvents(store, currentId, { resolvePlan, retry, confirm: fetcher })
     if (d.reprocessed > 0) deferredReplay = d
   }
   return {
@@ -266,7 +267,7 @@ export async function reconcileReplacementIntent(
   if (!intent) return { outcome: 'gone' }
   const r = await reconcileIntent(store, fetcher, uid, intent, now, ports, retry)
   if (r.replacementId && (r.outcome === 'adopted' || r.outcome === 'adopted_elsewhere')) {
-    await processDeferredEvents(store, r.replacementId, { retry })
+    await processDeferredEvents(store, r.replacementId, { retry, confirm: fetcher })
   }
   return { outcome: r.outcome, reason: r.reason, replacementId: r.replacementId, checkoutUrl: r.checkoutUrl }
 }
