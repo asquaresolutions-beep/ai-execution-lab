@@ -34,6 +34,8 @@ export interface StoredDoc<T extends object = DocData> {
 }
 
 import type { Versioned, AtomicWrite } from './conditional-commit'
+import { DOC_ID_FIELD } from './conditional-commit'
+export { DOC_ID_FIELD }
 export type { Versioned, AtomicWrite, WritePrecondition } from './conditional-commit'
 
 export interface DocumentStore {
@@ -90,16 +92,23 @@ export function matchesFilters(data: object, filters: QueryFilter[] = []): boole
   })
 }
 
+/**
+ * DOC_ID_FIELD (`__name__`) addresses the DOCUMENT ID itself. Supported in where (string
+ * comparison of ids) and orderBy, so a collection can be paged by id with a cursor without
+ * any composite index (billing-safety: reconcile sweep checkpoint).
+ */
+const withId = (r: StoredDoc<object>): object => ({ ...r.data, [DOC_ID_FIELD]: r.id })
+
 export function applyQuery<T extends object = DocData>(
   rows: StoredDoc<T>[],
   opts: QueryOptions = {},
 ): StoredDoc<T>[] {
-  let out = rows.filter((r) => matchesFilters(r.data, opts.where))
+  let out = rows.filter((r) => matchesFilters(withId(r), opts.where))
   if (opts.orderBy) {
     const { field, dir = 'asc' } = opts.orderBy
     out = [...out].sort((a, b) => {
-      const av = getPath(a.data, field) as number | string
-      const bv = getPath(b.data, field) as number | string
+      const av = getPath(withId(a), field) as number | string
+      const bv = getPath(withId(b), field) as number | string
       if (av === bv) return 0
       const cmp = av < bv ? -1 : 1
       return dir === 'asc' ? cmp : -cmp

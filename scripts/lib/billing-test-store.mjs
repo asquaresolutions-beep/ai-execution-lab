@@ -49,8 +49,11 @@ export function makeFakeStore(opts = {}) {
     async query(c, q = {}) {
       await yieldTicks(jitter())
       let rows = [...m.entries()].filter(([key]) => key.startsWith(c + '/')).map(([key, data]) => ({ id: key.slice(c.length + 1), data: clone(data) }))
-      for (const f of q.where || []) rows = rows.filter((r) => r.data[f.field] === f.value)
-      if (q.orderBy) rows.sort((a, b) => (a.data[q.orderBy.field] - b.data[q.orderBy.field]) * (q.orderBy.dir === 'desc' ? -1 : 1))
+      // `__name__` addresses the document id (Firestore semantics); ops as in lib/store/adapter.ts
+      const val = (r, field) => (field === '__name__' ? r.id : r.data[field])
+      const cmp = (v, op, w) => op === '>' ? v > w : op === '>=' ? v >= w : op === '<' ? v < w : op === '<=' ? v <= w : op === '!=' ? v !== w : v === w
+      for (const f of q.where || []) rows = rows.filter((r) => cmp(val(r, f.field), f.op ?? '==', f.value))
+      if (q.orderBy) rows.sort((a, b) => { const x = val(a, q.orderBy.field), y = val(b, q.orderBy.field); return (x === y ? 0 : x < y ? -1 : 1) * (q.orderBy.dir === 'desc' ? -1 : 1) })
       return q.limit ? rows.slice(0, q.limit) : rows
     },
     async increment() { return 0 },

@@ -35,7 +35,7 @@ import type { DocumentStore } from '@/lib/store/adapter'
 export interface ReactivationPorts {
   createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId: string; expireBySec?: number }): Promise<{ id: string; shortUrl: string | null } | null>
   fetchSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null>
-  findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }): Promise<FindResult>
+  findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number; deadlineAt?: number }): Promise<FindResult>
   /** Cancel at Razorpay (used only to retire a verified-unpaid replacement past its TTL). */
   cancelSubscription?(subscriptionId: string, atCycleEnd: boolean): Promise<boolean>
   newOperationId(): string

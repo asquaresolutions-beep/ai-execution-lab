@@ -15,15 +15,15 @@
 //     downgrades or clears local state on a transient failure.
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
-import { reconcileSubscription, reconcileReplacement, REPLACEMENT_CREATE_GRACE_MS, REPLACEMENT_CREATE_ABANDON_MS, REPLACEMENT_LOOKUP_BEFORE_MS, REPLACEMENT_LOOKUP_AFTER_MS } from './webhook.ts'
+import { reconcileSubscription, reconcileReplacement, retirePendingIds, REPLACEMENT_CREATE_GRACE_MS, REPLACEMENT_CREATE_ABANDON_MS, REPLACEMENT_LOOKUP_BEFORE_MS, REPLACEMENT_LOOKUP_AFTER_MS } from './webhook.ts'
 import type { RazorpaySnapshot, PlanResolver, ReconcileResult } from './webhook.ts'
 import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus, ReplacementIntent } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
-import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, processDeferredEvents } from './writer.ts'
+import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, processDeferredEvents, resolveRetirePending } from './writer.ts'
 import type { RetryOptions } from './writer.ts'
-import { AtomicStoreRequiredError } from '../store/conditional-commit.ts'
+import { AtomicStoreRequiredError, DOC_ID_FIELD } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
 
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
@@ -40,7 +40,7 @@ export type FindResult =
   | { status: 'incomplete' }
   | { status: 'error' }
 /** Port: find the subscription created for an operation (Razorpay list filtered by plan + a bounded creation window, matched on notes). */
-export type SubscriptionFinder = (q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }) => Promise<FindResult>
+export type SubscriptionFinder = (q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number; deadlineAt?: number }) => Promise<FindResult>
 
 export type ReplacementOutcome =
   | 'adopted' | 'adopted_elsewhere' | 'waiting' | 'abandoned' | 'mismatch' | 'unknown' | 'in_flight' | 'gone'
@@ -72,12 +72,18 @@ export interface ReconcileOutcome {
   healed: boolean
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
-  skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot' | 'identity_mismatch' | 'replacement_unknown'
+  skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot' | 'identity_mismatch' | 'replacement_unknown' | 'error'
   /** Healed, but the snapshot's plan id has no configured identity → tier 'free'. */
   unmappedPlan?: boolean
   /** What happened to the account's expected replacement (CR-2), when it had one. */
   replacement?: ReplacementOutcome
   replacementReason?: string
+  /** Unpaid checkouts awaiting confirmed retirement at Razorpay (CodeRabbit I4), when any. */
+  retirePending?: { resolved: number; pending: number; paid: string[] }
+  /** Deferred events of the current subscription replayed this run (CodeRabbit I14), when any. */
+  deferredReplay?: { reprocessed: number; applied: number; stillDeferred: number; failed: number }
+  /** The account's reconcile threw (isolated by the sweep; retried next run). */
+  error?: string
 }
 
 /**
@@ -202,27 +208,45 @@ export async function reconcileAccount(
   // healed — so a paid replacement whose webhook was lost is adopted instead of the
   // customer being moved to the old subscription's end state.
   const pre = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
+  // CodeRabbit I4: unpaid checkouts whose cancellation at Razorpay is unconfirmed are retried
+  // every run (verified retirement); a paid one is reported, never retired.
+  let retirePending: ReconcileOutcome['retirePending']
+  if (pre && retirePendingIds(pre.data).length > 0) {
+    retirePending = ports.cancel
+      ? await resolveRetirePending(store, uid, { fetchSnapshot: fetcher, cancelSubscription: ports.cancel }, now, retry)
+      : { resolved: 0, pending: retirePendingIds(pre.data).length, paid: [] }
+  }
   const intent = pre?.data?.replacementIntent ?? null
   let replacement: ReplacementOutcome | undefined
   let replacementReason: string | undefined
+  let out: ReconcileOutcome | null = null
   if (pre && intent) {
     const r = await reconcileIntent(store, fetcher, uid, intent, now, ports, retry)
     replacement = r.outcome
     replacementReason = r.reason
-    if (r.replacementId && (r.outcome === 'adopted' || r.outcome === 'adopted_elsewhere')) {
-      // events of the replacement that arrived before it could be correlated
-      await processDeferredEvents(store, r.replacementId, { resolvePlan, retry })
-    }
     if (r.outcome === 'adopted') {
-      return { uid, changed: true, healed: true, from: pre.data.status, to: r.to ?? 'active', replacement, ...(replacementReason ? { replacementReason } : {}) }
-    }
-    if (r.blockOldHeal) {
+      out = { uid, changed: true, healed: true, from: pre.data.status, to: r.to ?? 'active' }
+    } else if (r.blockOldHeal) {
       const st = pre.data.status
-      return { uid, changed: false, healed: false, from: st, to: st, skipped: 'replacement_unknown', replacement, ...(replacementReason ? { replacementReason } : {}) }
+      out = { uid, changed: false, healed: false, from: st, to: st, skipped: 'replacement_unknown' }
     }
   }
-  const out = await healStored(store, fetcher, uid, now, resolvePlan, retry)
-  return replacement ? { ...out, replacement, ...(replacementReason ? { replacementReason } : {}) } : out
+  if (!out) out = await healStored(store, fetcher, uid, now, resolvePlan, retry)
+  // CodeRabbit I14: deferred events of the CURRENT subscription are replayed on EVERY run
+  // (not only right after an adoption), each row isolated — a failed row is retried next run.
+  const currentId = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data?.razorpaySubscriptionId ?? null
+  let deferredReplay: ReconcileOutcome['deferredReplay']
+  if (currentId) {
+    const d = await processDeferredEvents(store, currentId, { resolvePlan, retry })
+    if (d.reprocessed > 0) deferredReplay = d
+  }
+  return {
+    ...out,
+    ...(replacement ? { replacement } : {}),
+    ...(replacementReason ? { replacementReason } : {}),
+    ...(retirePending ? { retirePending } : {}),
+    ...(deferredReplay ? { deferredReplay } : {}),
+  }
 }
 
 /**
@@ -294,40 +318,183 @@ export interface ReconcileSweep {
   scanned: number
   healed: number
   outcomes: ReconcileOutcome[]
+  /** Accounts whose reconcile threw (isolated; kept in the checkpoint retry list). */
+  errors: number
+  /** The 45 s processing budget ran out before a full cycle (the cursor continues next run). */
+  truncated: boolean
+  /** Another run holds the checkpoint lease: nothing was processed. */
+  locked?: boolean
+  /** Every account was visited in this run (cursor reset to the start). */
+  completedCycle: boolean
+  cursor: string | null
 }
 
-// Subscriptions in these states can drift and are worth re-checking. 'expired' is
-// terminal (no further changes) so it is intentionally excluded from the sweep.
-const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', 'halted', 'cancelled']
+// ── Sweep checkpoint (CodeRabbit 8cd2e60 I1 / X2 / O1; owner decision 3) ──
+/** Singleton checkpoint document of the reconcile sweep. */
+export const RECONCILE_CHECKPOINT_COLLECTION = 'ts_billing_cron'
+export const RECONCILE_CHECKPOINT_ID = 'reconcile'
+/** Processing budget inside the route's 60 s maxDuration: no account is STARTED after it. */
+export const RECONCILE_BUDGET_MS = 45_000
+/** Lease of one run on the checkpoint (longer than the platform limit). */
+export const RECONCILE_LEASE_MS = 70_000
+const RETRY_CAP = 50
+
+export interface ReconcileCheckpoint {
+  id: string
+  /** Last account (document id) processed in cyclic id order; null = start of the collection. */
+  cursor: string | null
+  /** Accounts whose reconcile failed; processed FIRST by the next run. */
+  retryIds: string[]
+  leaseOwner: string | null
+  leaseUntil: number
+  lastRunAt: number | null
+  lastRun: { scanned: number; healed: number; errors: number; truncated: boolean; completedCycle: boolean } | null
+  updatedAt: number
+}
+
+const emptyCheckpoint = (): ReconcileCheckpoint => ({ id: RECONCILE_CHECKPOINT_ID, cursor: null, retryIds: [], leaseOwner: null, leaseUntil: 0, lastRunAt: null, lastRun: null, updatedAt: 0 })
+
+/** An account worth visiting: anything but a plain expired record (an expired one that still holds an intent or an unresolved retirement IS visited — O1). */
+function isSweepable(sub: Subscription): boolean {
+  return sub.status !== 'expired' || !!sub.replacementIntent || retirePendingIds(sub).length > 0
+}
+
+/** Take the singleton lease with a conditional write; null when another live run holds it. */
+async function acquireLease(store: DocumentStore, runId: string, clock: () => number, leaseMs: number): Promise<{ version: string; cp: ReconcileCheckpoint } | null> {
+  for (let i = 0; i < 3; i++) {
+    const cur = await store.getVersioned<ReconcileCheckpoint>(RECONCILE_CHECKPOINT_COLLECTION, RECONCILE_CHECKPOINT_ID)
+    const t = clock()
+    const cp: ReconcileCheckpoint = { ...emptyCheckpoint(), ...(cur?.data ?? {}) }
+    if (cp.leaseOwner && cp.leaseOwner !== runId && cp.leaseUntil > t) return null
+    const next: ReconcileCheckpoint = { ...cp, id: RECONCILE_CHECKPOINT_ID, leaseOwner: runId, leaseUntil: t + leaseMs, updatedAt: t }
+    const ok = await store.commitAtomic([{
+      collection: RECONCILE_CHECKPOINT_COLLECTION, id: RECONCILE_CHECKPOINT_ID, data: next as unknown as Record<string, unknown>,
+      precondition: cur ? { version: cur.version } : { exists: false },
+    }])
+    if (!ok) continue // another run wrote first: re-read
+    const fresh = await store.getVersioned<ReconcileCheckpoint>(RECONCILE_CHECKPOINT_COLLECTION, RECONCILE_CHECKPOINT_ID)
+    return fresh && fresh.data.leaseOwner === runId ? { version: fresh.version, cp: fresh.data } : null
+  }
+  return null
+}
 
 /**
- * Sweep reconcilable subscriptions and heal drift. Iterates per status (using the
- * ts_subscriptions (status, currentEnd) index) so each query is index-served, then
- * dedupes ids across statuses.
+ * Sweep accounts and heal drift — bounded, resumable and isolated:
+ *  • one run at a time: a lease on the singleton checkpoint (conditional writes); a run that
+ *    loses it stops before writing the cursor again;
+ *  • accounts that failed earlier are retried FIRST (checkpoint retry list);
+ *  • then a CYCLIC cursor over ts_subscriptions ordered by document id (`__name__` — no
+ *    composite index), resuming after the last processed id and wrapping once;
+ *  • a processing budget (45 s by default): no account is started after it; the cursor is
+ *    persisted so the next run continues where this one stopped;
+ *  • every account is isolated: an error is recorded, the account kept for retry, and the
+ *    sweep goes on (X2);
+ *  • an expired record that still holds an intent / unresolved retirement is visited (O1);
+ *  • Razorpay lookups are bounded by the run deadline (an unfinished lookup is 'incomplete',
+ *    which never clears an intent or creates anything).
  */
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number; resolvePlan?: PlanResolver; finder?: SubscriptionFinder; cancel?: SubscriptionCanceller } = {},
+  opts: {
+    now?: number; limit?: number; resolvePlan?: PlanResolver; finder?: SubscriptionFinder; cancel?: SubscriptionCanceller
+    budgetMs?: number; clock?: () => number; runId?: string; leaseMs?: number; checkpointEvery?: number
+  } = {},
 ): Promise<ReconcileSweep> {
-  const now = opts.now ?? Date.now()
-  const limit = opts.limit ?? 100
+  const clock = opts.clock ?? Date.now
+  const startedAt = clock()
+  const now = opts.now ?? startedAt
+  const page = opts.limit ?? 50
+  const budget = opts.budgetMs ?? RECONCILE_BUDGET_MS
+  const every = opts.checkpointEvery ?? 10
+  const runId = opts.runId ?? `run_${startedAt}_${Math.random().toString(36).slice(2, 10)}`
   const resolvePlan = opts.resolvePlan ?? envPlanResolver
-  const seen = new Set<string>()
-  const outcomes: ReconcileOutcome[] = []
+  const deadlineAt = startedAt + budget + 10_000
+  const userFinder = opts.finder
+  const ports: ReconcilePorts = { finder: userFinder ? (q) => userFinder({ ...q, deadlineAt }) : undefined, cancel: opts.cancel }
 
-  for (const status of SWEEP_STATUSES) {
+  const lease = await acquireLease(store, runId, clock, opts.leaseMs ?? RECONCILE_LEASE_MS)
+  if (!lease) return { scanned: 0, healed: 0, outcomes: [], errors: 0, truncated: false, locked: true, completedCycle: false, cursor: null }
+  let { version, cp } = lease
+
+  const outcomes: ReconcileOutcome[] = []
+  const seen = new Set<string>()
+  const failed = new Set<string>()
+  let errors = 0
+  let truncated = false
+  let lostLease = false
+  const overBudget = () => clock() - startedAt >= budget
+
+  const processOne = async (uid: string) => {
+    seen.add(uid)
+    try {
+      outcomes.push(await reconcileAccount(store, fetcher, uid, now, resolvePlan, {}, ports))
+    } catch (err) {
+      errors++
+      failed.add(uid)
+      outcomes.push({ uid, changed: false, healed: false, from: 'none', to: 'none', skipped: 'error', error: String((err as Error)?.message ?? err).slice(0, 200) })
+    }
+  }
+  const retryList = (carry: string[]) => [...new Set([...failed, ...carry])].slice(0, RETRY_CAP)
+  const save = async (patch: Partial<ReconcileCheckpoint>): Promise<boolean> => {
+    const next: ReconcileCheckpoint = { ...cp, ...patch, updatedAt: clock() }
+    const ok = await store.commitAtomic([{
+      collection: RECONCILE_CHECKPOINT_COLLECTION, id: RECONCILE_CHECKPOINT_ID, data: next as unknown as Record<string, unknown>, precondition: { version },
+    }])
+    if (!ok) { lostLease = true; return false } // someone else wrote the checkpoint: stop, never overwrite it
+    const fresh = await store.getVersioned<ReconcileCheckpoint>(RECONCILE_CHECKPOINT_COLLECTION, RECONCILE_CHECKPOINT_ID)
+    if (!fresh || fresh.data.leaseOwner !== runId) { lostLease = true; return false }
+    version = fresh.version
+    cp = fresh.data
+    return true
+  }
+
+  // 1. accounts that failed in earlier runs first
+  const retryIds = [...(cp.retryIds ?? [])]
+  for (const uid of retryIds) {
+    if (overBudget()) { truncated = true; break }
+    await processOne(uid)
+  }
+  const carry = () => retryIds.filter((id) => !seen.has(id))
+
+  // 2. cyclic cursor by document id
+  const startCursor = cp.cursor ?? null
+  let after: string | null = startCursor
+  let wrapped = startCursor === null
+  let cursorOut: string | null = startCursor
+  let completedCycle = false
+  let sinceSave = 0
+  outer: while (!truncated && !lostLease) {
     const rows = await store.query<Subscription>(SUBSCRIPTIONS, {
-      where: [{ field: 'status', op: '==', value: status }],
-      orderBy: { field: 'currentEnd', dir: 'asc' },
-      limit,
+      ...(after ? { where: [{ field: DOC_ID_FIELD, op: '>' as const, value: after }] } : {}),
+      orderBy: { field: DOC_ID_FIELD, dir: 'asc' },
+      limit: page,
     })
     for (const row of rows) {
-      if (seen.has(row.id)) continue
-      seen.add(row.id)
-      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, resolvePlan, {}, { finder: opts.finder, cancel: opts.cancel }))
+      if (wrapped && startCursor !== null && row.id > startCursor) { completedCycle = true; cursorOut = null; break outer }
+      if (overBudget()) { truncated = true; break outer }
+      after = row.id
+      if (!seen.has(row.id) && isSweepable(row.data)) await processOne(row.id)
+      cursorOut = row.id
+      if (++sinceSave >= every) {
+        sinceSave = 0
+        if (!(await save({ cursor: cursorOut, retryIds: retryList(carry()) }))) break outer
+      }
+    }
+    if (rows.length < page) {
+      if (!wrapped) { wrapped = true; after = null; continue }
+      completedCycle = true
+      cursorOut = null
+      break
     }
   }
 
-  return { scanned: seen.size, healed: outcomes.filter((o) => o.healed).length, outcomes }
+  const healed = outcomes.filter((o) => o.healed).length
+  if (!lostLease) {
+    await save({
+      cursor: cursorOut, retryIds: retryList(carry()), leaseOwner: null, leaseUntil: 0, lastRunAt: startedAt,
+      lastRun: { scanned: seen.size, healed, errors, truncated, completedCycle },
+    })
+  }
+  return { scanned: seen.size, healed, outcomes, errors, truncated, completedCycle, cursor: cursorOut }
 }

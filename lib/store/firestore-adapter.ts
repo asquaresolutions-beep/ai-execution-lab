@@ -20,6 +20,7 @@ import {
   type QueryOptions,
   applyQuery,
   genId,
+  DOC_ID_FIELD,
 } from './adapter'
 import { getAccessToken, hasVertexAuth } from '@/lib/ai/vertex-auth'
 import {
@@ -159,7 +160,10 @@ export class FirestoreStore implements DocumentStore {
             fieldFilter: {
               field: { fieldPath: w.field },
               op: FS_OP[w.op],
-              value: toFirestoreValue(w.value),
+              // `__name__` (document id) compares against a document REFERENCE
+              value: w.field === DOC_ID_FIELD
+                ? { referenceValue: `projects/${PROJECT}/databases/${DB}/documents/${collection}/${String(w.value)}` }
+                : toFirestoreValue(w.value),
             },
           })),
         },

@@ -41,7 +41,7 @@ export interface CheckoutPorts {
   persistPending(o: { id: string; customerId: string | null; expectPrevious: string | null }): Promise<unknown>
   fetchSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null>
   cancelSubscription(subscriptionId: string, atCycleEnd: boolean): Promise<boolean>
-  findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }): Promise<FindResult>
+  findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number; deadlineAt?: number }): Promise<FindResult>
   now(): number
   retry?: RetryOptions
 }

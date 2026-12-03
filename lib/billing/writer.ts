@@ -581,19 +581,25 @@ export async function processDeferredEvents(
   store: DocumentStore,
   subscriptionId: string,
   opts: { resolvePlan?: PlanResolver; now?: () => number; retry?: RetryOptions } = {},
-): Promise<{ reprocessed: number; applied: number; stillDeferred: number }> {
+): Promise<{ reprocessed: number; applied: number; stillDeferred: number; failed: number }> {
   const rows = await store.query<BillingEvent>(BILLING_EVENTS, { where: [{ field: 'subscriptionId', op: '==', value: subscriptionId }] })
   const pending = rows
     .map((r) => r.data)
     .filter((e) => e.processed !== true && e.status === 'deferred' && e.normalized && typeof e.normalized === 'object')
     .sort((a, b) => Number((a.normalized as { createdAt?: number }).createdAt ?? 0) - Number((b.normalized as { createdAt?: number }).createdAt ?? 0))
-  let applied = 0, stillDeferred = 0
+  let applied = 0, stillDeferred = 0, failed = 0
   for (const row of pending) {
-    const r = await processSubscriptionEvent(store, row.normalized as unknown as NormalizedSubEvent, row.payloadDigest, opts)
-    if (r.applied) applied++
-    if (r.deferred) stillDeferred++
+    // CodeRabbit I14: one failing row never stops the rest; it stays 'deferred' (unprocessed)
+    // and is retried by the next reconcile run (which replays the stored subscription's rows).
+    try {
+      const r = await processSubscriptionEvent(store, row.normalized as unknown as NormalizedSubEvent, row.payloadDigest, opts)
+      if (r.applied) applied++
+      if (r.deferred) stillDeferred++
+    } catch {
+      failed++
+    }
   }
-  return { reprocessed: pending.length, applied, stillDeferred }
+  return { reprocessed: pending.length, applied, stillDeferred, failed }
 }
 
 /**

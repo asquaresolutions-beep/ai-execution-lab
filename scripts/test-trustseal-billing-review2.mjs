@@ -8,7 +8,7 @@ import { makeFakeStore, yieldTicks, barrier } from './lib/billing-test-store.mjs
 import { parseRazorpayEvent, isReviewDecision, REPLACEMENT_TTL_MS } from '../lib/billing/webhook.ts'
 import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription, beginReplacementIntent, setCancelScheduled } from '../lib/billing/writer.ts'
 import { RetryableStoreError } from '../lib/store/conditional-commit.ts'
-import { reconcileAccount } from '../lib/billing/reconcile.ts'
+import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
 import { runReactivation } from '../lib/billing/reactivation.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
 import { retireUnpaidCheckout } from '../lib/billing/retirement.ts'
@@ -443,6 +443,125 @@ const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interv
   rz.set('sub_syn_new_1', { status: 'pending' }) // a GENUINE failed charge
   const real = await ingest(s, evt('subscription.pending', 'i12_real_pending', { sub: 'sub_syn_new_1', at: T + 33 * DAY, op }), { confirm: rz.fetchSnapshot })
   ok('I12: a genuine downgrade confirmed by Razorpay IS applied (past_due)', real.decision === 'apply' && (await getSub(s)).status === 'past_due')
+}
+
+// ═══════════ C6 · cron: checkpoint, lease, 45 s budget, isolation, retry, replay (I1, X2, O1, I14) ═══════════
+const CPC = 'ts_billing_cron', CPID = 'reconcile'
+const getCp = async (s) => (await s.get(CPC, CPID))?.data ?? null
+const activeSnap = (uidOf) => async (id) => ({ subscriptionId: id, status: 'active', uid: uidOf(id), planId: PLAN, currentStart: MS(T), currentEnd: MS(T + 30 * DAY), cancelAtCycleEnd: false, operationId: null, paidCount: 1 })
+async function seedAccounts(s, n, prefix = 'user_syn_s') {
+  const ids = []
+  for (let i = 0; i < n; i++) {
+    const uid = `${prefix}${String(i).padStart(2, '0')}`
+    await createPendingSubscription(s, { uid, interval: 'monthly', razorpaySubscriptionId: `sub_${uid}`, razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+    await ingest(s, evt('subscription.activated', `act_${uid}`, { uid, sub: `sub_${uid}`, at: T + 1, current_end: T + 30 * DAY }))
+    ids.push(uid)
+  }
+  return ids
+}
+const uidOfSub = (id) => id.replace(/^sub_/, '')
+{
+  // X2: one account's store error is isolated; the others are processed; the failure is retried first next run
+  const s = makeFakeStore(); const ids = await seedAccounts(s, 4)
+  let failOnce = true
+  s.hooks.failCommit = (ws) => (failOnce && ws.some((w) => w.collection === SUBSCRIPTIONS && w.id === ids[1]) ? new Error('PERMISSION_DENIED (synthetic)') : null)
+  const drift = async (id) => ({ ...(await activeSnap(uidOfSub)(id)), currentEnd: MS(T + 60 * DAY) }) // every account drifts → a write per account
+  const r1 = await reconcileDue(s, drift, { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_x2_1' })
+  ok('X2: one failing account does not abort the sweep (all 4 visited, 3 healed, 1 error)', r1.scanned === 4 && r1.healed === 3 && r1.errors === 1 && r1.outcomes.find((o) => o.uid === ids[1]).skipped === 'error')
+  ok('X2: the failed account is kept in the checkpoint retry list; lease released', (await getCp(s)).retryIds.join() === ids[1] && (await getCp(s)).leaseOwner === null)
+  failOnce = false; s.hooks.failCommit = null
+  const order = []; const tracked = async (id) => { order.push(uidOfSub(id)); return drift(id) }
+  const r2 = await reconcileDue(s, tracked, { now: MS(T + 2 * DAY), resolvePlan: RESOLVE, runId: 'run_x2_2' })
+  ok('X2: next run retries the failed account FIRST, heals it, and clears the retry list', order[0] === ids[1] && r2.outcomes.find((o) => o.uid === ids[1]).healed === true && (await getCp(s)).retryIds.length === 0)
+}
+{
+  // I1: a 45 s budget truncates; the cursor resumes; across runs every account is visited (wrapping)
+  const s = makeFakeStore(); const ids = await seedAccounts(s, 7)
+  let t = 0; const clock = () => t
+  const slow = async (id) => { t += 10_000; return activeSnap(uidOfSub)(id) } // each account costs 10 s
+  const visited = []
+  const tracked = async (id) => { visited.push(uidOfSub(id)); return slow(id) }
+  const r1 = await reconcileDue(s, tracked, { now: MS(T + DAY), resolvePlan: RESOLVE, clock, runId: 'run_i1_1' })
+  ok('I1: budget reached → truncated, no account started after 45 s', r1.truncated === true && r1.scanned === 5 && t === 50_000)
+  ok('I1: the cursor is persisted at the last processed account', (await getCp(s)).cursor === ids[4])
+  t = 100_000
+  const r2 = await reconcileDue(s, tracked, { now: MS(T + 2 * DAY), resolvePlan: RESOLVE, clock, runId: 'run_i1_2' })
+  ok('I1: the next run continues AFTER the cursor and wraps to the start', visited.slice(5, 7).join() === `${ids[5]},${ids[6]}` && visited[7] === ids[0] && r2.truncated === true)
+  ok('I1: over two runs every account was visited (none permanently skipped)', ids.every((u) => visited.includes(u)))
+  // a full cycle within budget resets the cursor
+  const s2 = makeFakeStore(); await seedAccounts(s2, 3, 'user_syn_f')
+  const r3 = await reconcileDue(s2, activeSnap(uidOfSub), { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_i1_3' })
+  ok('I1: a full cycle inside the budget → completedCycle, cursor reset', r3.completedCycle === true && r3.truncated === false && (await getCp(s2)).cursor === null && r3.scanned === 3)
+  // the run deadline is passed to the lookup
+  const s3 = await cancelScheduledAccount({ uid: 'user_syn_dl' })
+  await beginReplacementIntent(s3, 'user_syn_dl', { operationId: 'op_syn_dl', razorpayPlanId: PLAN, tier: 'pro', interval: 'monthly' }, MS(T + 3 * DAY), FAST)
+  let seenDeadline = null
+  await reconcileDue(s3, async () => null, { now: MS(T + 3 * DAY) + 31 * MIN, resolvePlan: RESOLVE, clock: () => 1_000, finder: async (q) => { seenDeadline = q.deadlineAt; return { status: 'incomplete' } }, runId: 'run_i1_4' })
+  ok('I1: Razorpay lookups are bounded by the run deadline (budget + 10 s, under maxDuration 60 s)', seenDeadline === 1_000 + 45_000 + 10_000)
+}
+{
+  // decision 3: concurrent runs cannot corrupt the cursor — one lease holder at a time
+  const s = makeFakeStore(); await seedAccounts(s, 3, 'user_syn_l')
+  s._set(CPC, CPID, { id: CPID, cursor: null, retryIds: [], leaseOwner: 'run_other', leaseUntil: Date.now() + 60_000, lastRunAt: null, lastRun: null, updatedAt: 0 })
+  const v0 = s.version(CPC, CPID)
+  const locked = await reconcileDue(s, activeSnap(uidOfSub), { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_l_1' })
+  ok('lease: a live lease held by another run → locked, nothing processed, checkpoint untouched', locked.locked === true && locked.scanned === 0 && s.version(CPC, CPID) === v0)
+  s._set(CPC, CPID, { ...(await getCp(s)), leaseUntil: Date.now() - 1 }) // the other run died: lease expired
+  const taken = await reconcileDue(s, activeSnap(uidOfSub), { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_l_2' })
+  ok('lease: an expired lease is taken over', !taken.locked && taken.scanned === 3)
+  const s2 = makeFakeStore(); await seedAccounts(s2, 3, 'user_syn_c')
+  const both = await Promise.all([reconcileDue(s2, activeSnap(uidOfSub), { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_c_1' }), reconcileDue(s2, activeSnap(uidOfSub), { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_c_2' })])
+  ok('lease: two concurrent runs → exactly one processes, the other is locked', both.filter((r) => r.locked).length === 1 && both.filter((r) => !r.locked && r.scanned === 3).length === 1)
+  // a run whose checkpoint is taken over mid-run stops and never overwrites it
+  const s3 = makeFakeStore(); await seedAccounts(s3, 12, 'user_syn_m')
+  let n = 0
+  const hijack = async (id) => { if (++n === 3) s3._set(CPC, CPID, { ...(await getCp(s3)), leaseOwner: 'run_thief', cursor: 'user_syn_m99' }); return activeSnap(uidOfSub)(id) }
+  const r = await reconcileDue(s3, hijack, { now: MS(T + DAY), resolvePlan: RESOLVE, runId: 'run_m_1', checkpointEvery: 5 })
+  ok('lease: lost lease mid-run → the run stops and does NOT overwrite the new owner’s cursor', (await getCp(s3)).leaseOwner === 'run_thief' && (await getCp(s3)).cursor === 'user_syn_m99' && r.scanned < 12)
+}
+{
+  // O1: an EXPIRED record that still holds an intent is swept (and its paid replacement adopted)
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  await ingest(s, evt('subscription.completed', 'o1_done', { at: T + 30 * DAY, current_end: T + 30 * DAY }))
+  rz.pay('sub_syn_new_1', T + 3 * DAY + 100)
+  await seedAccounts(s, 1, 'user_syn_plainexp')
+  await casMutateSubscription(s, 'user_syn_plainexp00', (c) => ({ next: { ...c, status: 'expired' }, result: null }), FAST)
+  const sweep = await reconcileDue(s, either(rz, oldSnap('completed', T + 30 * DAY, false)), { now: MS(T + 31 * DAY), finder: rz.findByOperation, cancel: rz.cancelSubscription, resolvePlan: RESOLVE, runId: 'run_o1' })
+  const d = await getSub(s)
+  ok('O1: expired + open intent → swept, paid replacement ADOPTED, entitled', sweep.outcomes.some((o) => o.uid === UID && o.replacement === 'adopted') && d.razorpaySubscriptionId === 'sub_syn_new_1' && entitled(d, MS(T + 31 * DAY)))
+  ok('O1: a plain expired record (no intent) is still skipped', !sweep.outcomes.some((o) => o.uid === 'user_syn_plainexp00'))
+}
+{
+  // I14: deferred rows of the current subscription are replayed EVERY run; a failing row is isolated and retried
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  rz.timeoutNextCreate = true
+  await runReactivation(s, UID, ports(rz, clock))
+  const e1 = await ingest(s, evt('subscription.updated', 'i14_d1', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 400, cancel_at_cycle_end: 1 }))
+  const e2 = await ingest(s, evt('subscription.updated', 'i14_d2', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 500 }))
+  rz.pay('sub_syn_new_1', T + 3 * DAY + 5)
+  let failed = 0
+  s.hooks.failCommit = (ws) => (ws.some((w) => w.collection === BILLING_EVENTS && w.id === 'i14_d1') && failed++ === 0 ? new Error('PERMISSION_DENIED (synthetic)') : null)
+  let threw = null, r1 = null
+  try { r1 = await reconcileAccount(s, either(rz, oldSnap('active', T + 30 * DAY)), UID, MS(T + 4 * DAY), RESOLVE, FAST, { finder: rz.findByOperation, cancel: rz.cancelSubscription }) } catch (e) { threw = e }
+  s.hooks.failCommit = null
+  ok('I14: a failing replay row no longer throws out of reconcile (adoption kept)', e1.deferred && e2.deferred && threw === null && r1.replacement === 'adopted' && (await getSub(s)).razorpaySubscriptionId === 'sub_syn_new_1')
+  ok('I14: the failing row stays deferred, the other row is replayed', (await getLed(s, 'i14_d1')).status === 'deferred' && (await getLed(s, 'i14_d2')).processed === true)
+  const r2 = await reconcileAccount(s, either(rz, oldSnap('active', T + 30 * DAY)), UID, MS(T + 5 * DAY), RESOLVE, FAST, { finder: rz.findByOperation, cancel: rz.cancelSubscription })
+  ok('I14: the NEXT reconcile run (no intent left) replays the remaining deferred row', (await getLed(s, 'i14_d1')).processed === true && (r2.deferredReplay?.reprocessed ?? 0) === 1)
+}
+{
+  // I4 + cron: an unresolved retirement is retried by reconcile until Razorpay confirms it
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const first = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  rz.subs.set('sub_syn_orphan', { id: 'sub_syn_orphan', plan_id: PLAN, status: 'created', paid_count: 0, notes: { uid: UID }, short_url: 'x', current_start: null, current_end: null })
+  await casMutateSubscription(s, UID, (c) => ({ next: { ...c, supersededSubscriptions: [{ razorpaySubscriptionId: 'sub_syn_orphan', kind: 'retire_pending', at: MS(T) }] }, result: null }), FAST)
+  rz.cancelFails = true
+  const r1 = await reconcileAccount(s, rz.fetchSnapshot, UID, MS(T + DAY), RESOLVE, FAST, { cancel: rz.cancelSubscription })
+  rz.cancelFails = false
+  const r2 = await reconcileAccount(s, rz.fetchSnapshot, UID, MS(T + 2 * DAY), RESOLVE, FAST, { cancel: rz.cancelSubscription })
+  const d = await getSub(s)
+  ok('I4/cron: retire_pending retried each run — unresolved while cancel fails, resolved once Razorpay confirms', first.status === 200 && r1.retirePending?.pending === 1 && r2.retirePending?.resolved === 1 && r2.retirePending?.pending === 0 && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === 'sub_syn_orphan' && x.kind === 'unpaid_checkout') && rz.subs.get('sub_syn_orphan').status === 'cancelled')
 }
 
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)

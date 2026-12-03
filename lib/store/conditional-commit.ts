@@ -83,6 +83,9 @@ export function classifyStoreFailure(httpStatus: number, body: string): CommitFa
   return 'fatal'
 }
 
+/** Field path addressing the DOCUMENT ID itself (Firestore's `__name__`) in queries. */
+export const DOC_ID_FIELD = '__name__'
+
 /** Top-level field names usable in an update mask without quoting. */
 export const SIMPLE_FIELD = /^[A-Za-z_][A-Za-z0-9_]*$/
 

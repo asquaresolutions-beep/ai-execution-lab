@@ -95,17 +95,21 @@ export const OPERATION_LOOKUP_MAX_PAGES = 5
  * cap → 'incomplete'. A response whose documented `count` (items returned) contradicts
  * its items, or that is not a well-formed collection → 'error'.
  */
-export async function findSubscriptionByOperation(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }): Promise<FindByOperationResult> {
+export async function findSubscriptionByOperation(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number; deadlineAt?: number }): Promise<FindByOperationResult> {
   const auth = authHeader()
   if (!auth || !q.planId || !q.uid || !q.operationId) return { status: 'error' }
   if (!Number.isFinite(q.sinceMs) || !Number.isFinite(q.untilMs) || q.untilMs < q.sinceMs) return { status: 'error' }
   const from = Math.max(0, Math.floor(q.sinceMs / 1000))
   const to = Math.ceil(q.untilMs / 1000)
   for (let page = 0; page < OPERATION_LOOKUP_MAX_PAGES; page++) {
+    // CodeRabbit I1: a caller deadline (the cron's run budget) bounds the whole lookup; running
+    // out of time is 'incomplete' — never 'not_found'.
+    const left = q.deadlineAt != null ? q.deadlineAt - Date.now() : Infinity
+    if (left <= 0) return { status: 'incomplete' }
     const url = `${API_BASE}/subscriptions?plan_id=${encodeURIComponent(q.planId)}&from=${from}&to=${to}&count=${OPERATION_LOOKUP_PAGE_SIZE}&skip=${page * OPERATION_LOOKUP_PAGE_SIZE}`
     let res: Response
     try {
-      res = await fetch(url, { headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS) })
+      res = await fetch(url, { headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(Math.max(1, Math.min(RAZORPAY_TIMEOUT_MS, left))) })
     } catch {
       return { status: 'error' } // network error / timeout
     }
