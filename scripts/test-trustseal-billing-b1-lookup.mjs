@@ -353,8 +353,8 @@ const reactPorts = (rz, clock) => {
   ok("static: findSubscriptionByOperation returns 'not_found' only on a short page", (fn.match(/status: 'not_found'/g) || []).length === 1 && /if \(items\.length < OPERATION_LOOKUP_PAGE_SIZE\) return \{ status: 'not_found' \}/.test(fn))
   ok("static: reaching the page cap returns 'incomplete'", /\n  return \{ status: 'incomplete' \}/.test(fn))
   const rec = read('lib/billing/reconcile.ts')
-  const nf = rec.indexOf("found?.status === 'not_found'"), clr = rec.indexOf('clearReplacementIntent(store'), inc = rec.indexOf("'lookup_incomplete'")
-  ok('static: reconcile clears a creating intent only inside the conclusive not_found branch', nf > 0 && clr > nf && inc > clr && (rec.match(/clearReplacementIntent\(store/g) || []).length === 1)
+  const nf = rec.indexOf("found?.status === 'not_found'"), clr = rec.indexOf('clearUnattachedIntent(store'), inc = rec.indexOf("'lookup_incomplete'")
+  ok('static: reconcile clears a creating intent only inside the conclusive not_found branch', nf > 0 && clr > nf && inc > clr && (rec.match(/clearUnattachedIntent\(store/g) || []).length === 1 && !/clearReplacementIntent\(store/.test(rec))
   ok('static: reactivation maps an unknown replacement to a retryable 503', /case 'unknown':[\s\S]{0,700}status: 503, body: \{ error: 'replacement_status_unknown', retryable: true \}/.test(read('lib/billing/reactivation.ts')))
 }
 

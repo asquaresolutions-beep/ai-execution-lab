@@ -80,14 +80,14 @@ const versionsSeen = (s) => { const seen = []; const prev = s.hooks.afterRead; s
   const upd = evt('subscription.charged', 'e_ren', { at: T + 30 * DAY, current_end: T + 60 * DAY })
   await Promise.all([
     processSubscriptionEvent(s, upd, 'r', { resolvePlan: RESOLVE, retry: FAST }), // renewal charge (no cancel flag in payload)
-    setCancelScheduled(s, 'user_X', true, FAST),                                    // user cancels at cycle end at the same moment
+    setCancelScheduled(s, 'user_X', 'sub_X', true, FAST),                                    // user cancels at cycle end at the same moment
   ])
   const d = await getSub(s)
   ok('#2 renewal + cancel-at-cycle-end race: NEITHER update lost', d.currentEnd === (T + 60 * DAY) * 1000 && (d.cancelAtCycleEnd === true || d.cancelAtCycleEnd === false))
   // Deterministic order variant: the cancel flag lands between the webhook's read and commit.
   const s2 = makeFakeStore(); await seed(s2)
   let injected = false
-  s2.hooks.beforeCommit = async (ws) => { if (!injected && ws.some((w) => w.collection === SUBSCRIPTIONS && !w.mask)) { injected = true; s2.hooks.beforeCommit = null; await setCancelScheduled(s2, 'user_X', true, FAST) } }
+  s2.hooks.beforeCommit = async (ws) => { if (!injected && ws.some((w) => w.collection === SUBSCRIPTIONS && !w.mask)) { injected = true; s2.hooks.beforeCommit = null; await setCancelScheduled(s2, 'user_X', 'sub_X', true, FAST) } }
   await processSubscriptionEvent(s2, evt('subscription.updated', 'e_u2', { at: T + 2 * DAY, current_end: T + 30 * DAY }), 'u', { resolvePlan: RESOLVE, retry: FAST })
   const d2 = await getSub(s2)
   ok('#2 flag written mid-flight survives the webhook commit (webhook re-read instead of overwriting)', injected && d2.cancelAtCycleEnd === true && d2.lastEventId === 'e_u2')
@@ -230,7 +230,7 @@ for (const order of ['old-first', 'new-first']) {
   const lost = !(d.currentEnd === (T + 60 * DAY) * 1000 && d.cancelAtCycleEnd === true)
   ok('SENSITIVITY: legacy read→set writer LOSES one of two concurrent updates (race is real)', lost)
   const s2 = makeFakeStore(); await seed(s2)
-  await Promise.all([processSubscriptionEvent(s2, evt('subscription.charged', 'A1', { at: T + 30 * DAY, current_end: T + 60 * DAY }), 'a', { resolvePlan: RESOLVE, retry: FAST }), (async () => { await yieldTicks(1); await setCancelScheduled(s2, 'user_X', true, FAST) })()])
+  await Promise.all([processSubscriptionEvent(s2, evt('subscription.charged', 'A1', { at: T + 30 * DAY, current_end: T + 60 * DAY }), 'a', { resolvePlan: RESOLVE, retry: FAST }), (async () => { await yieldTicks(1); await setCancelScheduled(s2, 'user_X', 'sub_X', true, FAST) })()])
   const d2 = await getSub(s2)
   ok('SENSITIVITY: conditional writer keeps BOTH updates under the same interleaving', d2.currentEnd === (T + 60 * DAY) * 1000 && d2.cancelAtCycleEnd === true)
 }

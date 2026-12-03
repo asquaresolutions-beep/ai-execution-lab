@@ -227,7 +227,7 @@ export async function resolveRetirePending(
 // ── Replacement intent (CR-2) ─────────────────────────────────────
 export type BeginIntentResult =
   | { ok: true; intent: ReplacementIntent }
-  | { ok: false; reason: 'no_subscription' | 'not_eligible' | 'not_cancel_scheduled' | 'intent_exists' | 'checkout_unresolved'; intent?: ReplacementIntent | null }
+  | { ok: false; reason: 'no_subscription' | 'not_eligible' | 'not_cancel_scheduled' | 'intent_exists' | 'checkout_unresolved' | 'plan_changed'; intent?: ReplacementIntent | null }
 
 /**
  * Persist the explicit replacement intent BEFORE the Razorpay subscription is created
@@ -245,7 +245,15 @@ export async function beginReplacementIntent(
   if (!isPaidTier(input.tier)) return { ok: false, reason: 'not_eligible' }
   const { result } = await casMutateSubscription<BeginIntentResult>(store, uid, (current) => {
     if (!current || !current.razorpaySubscriptionId) return { next: null, result: { ok: false, reason: 'no_subscription' } }
+    // CodeRabbit I15: this request's OWN intent (its commit landed but the response was lost and
+    // the write was retried) is success, not "intent exists" — operation ids are per request.
+    if (current.replacementIntent && current.replacementIntent.operationId === input.operationId) {
+      return { next: null, result: { ok: true, intent: current.replacementIntent } }
+    }
     if (!isPaidTier(current.plan)) return { next: null, result: { ok: false, reason: 'not_eligible' } }
+    // CodeRabbit I13: the caller chose tier + interval from an earlier read; if the record's plan
+    // changed since, refuse (the caller re-reads) — never reserve a replacement on a stale plan.
+    if (current.plan !== input.tier || current.interval !== input.interval) return { next: null, result: { ok: false, reason: 'plan_changed' } }
     if (!current.cancelAtCycleEnd) return { next: null, result: { ok: false, reason: 'not_cancel_scheduled' } }
     if (current.replacementIntent) return { next: null, result: { ok: false, reason: 'intent_exists', intent: current.replacementIntent } }
     // CodeRabbit I4: no new checkout while an unpaid one awaits confirmed cancellation at Razorpay
@@ -297,9 +305,31 @@ export async function attachReplacementSubscription(
 }
 
 /**
- * Clear intent `operationId` after a documented terminal outcome (abandoned, never
- * created, ended unpaid). Its subscription id (if any) is superseded so it can never
- * be adopted later. No-op if the record no longer holds that intent.
+ * Clear intent `operationId` ONLY while it is still unattached (no Razorpay subscription id).
+ * Used for the "never created" outcome (CodeRabbit I9): if a webhook or a late create
+ * response attached a subscription to the operation after the lookup sampled Razorpay, the
+ * intent is NOT cleared ('attached') and the caller continues with that subscription.
+ */
+export async function clearUnattachedIntent(
+  store: DocumentStore,
+  uid: string,
+  operationId: string,
+  now: number,
+  retry: RetryOptions = {},
+): Promise<'cleared' | 'attached' | 'gone'> {
+  const { result } = await casMutateSubscription<'cleared' | 'attached' | 'gone'>(store, uid, (current) => {
+    const intent = current?.replacementIntent
+    if (!current || !intent || intent.operationId !== operationId) return { next: null, result: 'gone' }
+    if (intent.razorpaySubscriptionId) return { next: null, result: 'attached' }
+    return { next: { ...current, replacementIntent: null }, result: 'cleared' }
+  }, retry)
+  return result
+}
+
+/**
+ * Clear intent `operationId` after a documented terminal outcome (abandoned, ended
+ * unpaid — verified at Razorpay). Its subscription id (if any) is superseded so it can
+ * never be adopted later. No-op if the record no longer holds that intent.
  */
 export async function clearReplacementIntent(
   store: DocumentStore,
@@ -544,11 +574,15 @@ export async function processDeferredEvents(
  * webhook + reconcile keep this flag in sync thereafter. No-op if no doc exists.
  * Conditional write (CR-3): computed from the fresh record, never a blind merge.
  */
-export async function setCancelScheduled(store: DocumentStore, uid: string, value: boolean, retry: RetryOptions = {}): Promise<void> {
-  await casMutateSubscription<null>(store, uid, (current) => {
-    if (!current || current.cancelAtCycleEnd === value) return { next: null, result: null }
-    return { next: { ...current, cancelAtCycleEnd: value, updatedAt: Date.now() }, result: null }
+export async function setCancelScheduled(store: DocumentStore, uid: string, subscriptionId: string, value: boolean, retry: RetryOptions = {}): Promise<'written' | 'unchanged' | 'subscription_changed'> {
+  const { result } = await casMutateSubscription<'written' | 'unchanged' | 'subscription_changed'>(store, uid, (current) => {
+    // CodeRabbit M16: the flag belongs to the subscription Razorpay confirmed the cancel for;
+    // if the record moved to another subscription meanwhile, it is left untouched.
+    if (!current || current.razorpaySubscriptionId !== subscriptionId) return { next: null, result: 'subscription_changed' }
+    if (current.cancelAtCycleEnd === value) return { next: null, result: 'unchanged' }
+    return { next: { ...current, cancelAtCycleEnd: value, updatedAt: Date.now() }, result: 'written' }
   }, retry)
+  return result
 }
 
 /**

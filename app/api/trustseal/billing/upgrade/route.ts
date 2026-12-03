@@ -11,6 +11,7 @@ import { getStore } from '@/lib/store/adapter'
 import { getEntitlement, getSubscription } from '@/lib/billing/entitlement'
 import { updateSubscriptionPlan } from '@/lib/billing/razorpay'
 import { casMutateSubscription } from '@/lib/billing/writer'
+import { reportError } from '@/lib/observability/errors'
 
 export const dynamic = 'force-dynamic'
 
@@ -29,6 +30,10 @@ export async function POST(req: Request) {
 
   const sub = await getSubscription(user.uid)
   if (!sub?.razorpaySubscriptionId) return NextResponse.json({ error: 'no_subscription' }, { status: 409 })
+  // Owner decision 5 (3 Dec 2026): no in-place upgrade while a reactivation is unresolved or a
+  // cancellation is scheduled — no Razorpay call, no entitlement change.
+  if (sub.replacementIntent) return NextResponse.json({ error: 'reactivation_pending' }, { status: 409 })
+  if (sub.cancelAtCycleEnd) return NextResponse.json({ error: 'cancel_scheduled' }, { status: 409 })
 
   const ok = await updateSubscriptionPlan(sub.razorpaySubscriptionId, businessPlanId)
   if (!ok) return NextResponse.json({ error: 'razorpay_error' }, { status: 502 })
@@ -41,12 +46,22 @@ export async function POST(req: Request) {
   // CR-3: a CONDITIONAL write on the fresh record — applied only if it still refers to
   // the subscription we just changed in Razorpay; otherwise nothing is written and the
   // subscription.updated webhook / reconcile bring the record in line.
+  let outcome: 'written' | 'target_changed' | 'pending' = 'pending'
   try {
-    await casMutateSubscription(getStore(), user.uid, (current) => {
-      if (!current || current.razorpaySubscriptionId !== sub.razorpaySubscriptionId) return { next: null, result: null }
-      return { next: { ...current, plan: 'business', interval: 'monthly', razorpayPlanId: businessPlanId, updatedAt: Date.now() }, result: null }
+    const { result } = await casMutateSubscription(getStore(), user.uid, (current) => {
+      if (!current || current.razorpaySubscriptionId !== sub.razorpaySubscriptionId) return { next: null, result: 'target_changed' as const }
+      return { next: { ...current, plan: 'business', interval: 'monthly', razorpayPlanId: businessPlanId, updatedAt: Date.now() }, result: 'written' as const }
     })
-  } catch { /* webhook will still reconcile from the Razorpay-side change */ }
+    outcome = result
+  } catch { /* retries exhausted / store error: Razorpay already changed the plan — the webhook / reconcile reconcile it */ }
 
+  // CodeRabbit I5: report what actually happened, never "business" when the write did not happen.
+  if (outcome === 'target_changed') {
+    await reportError('billing.upgrade.review', new Error('plan changed at Razorpay but the account moved to another subscription meanwhile'), {
+      severity: 'warning', meta: { uid: user.uid, subscriptionId: sub.razorpaySubscriptionId },
+    })
+    return NextResponse.json({ error: 'upgrade_target_changed' }, { status: 409 })
+  }
+  if (outcome === 'pending') return NextResponse.json({ ok: true, plan: 'business', pending: true }, { status: 202, headers: { 'cache-control': 'private, no-store' } })
   return NextResponse.json({ ok: true, plan: 'business' }, { headers: { 'cache-control': 'private, no-store' } })
 }

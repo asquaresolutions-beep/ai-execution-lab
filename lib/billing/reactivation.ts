@@ -86,6 +86,33 @@ async function resumeIntent(store: DocumentStore, uid: string, ports: Reactivati
   }
 }
 
+type Reservation =
+  | { kind: 'reserved'; planId: string; operationId: string; totalCount: number }
+  | { kind: 'plan_changed' }
+  | ReactivationResponse // refused: answer with this response
+
+/** Validate the record and persist the replacement intent for ITS current tier + interval. */
+async function reserve(store: DocumentStore, uid: string, sub: Subscription, ports: ReactivationPorts, now: number, env: Record<string, string | undefined>): Promise<Reservation> {
+  if (!sub.cancelAtCycleEnd) return { status: 409, body: { error: 'not_cancel_scheduled' } }
+  // Preserve the customer's paid tier (Pro stays Pro, Business stays Business). A
+  // record without a paid tier (free / unmapped / legacy) is never re-sold a guessed
+  // plan — it must go through normal checkout instead.
+  const tier = sub.plan === 'pro' || sub.plan === 'business' ? sub.plan : null
+  if (!tier) return { status: 409, body: { error: 'not_eligible', plan: sub.plan } }
+  const opt = sub.interval ? planOption(sub.interval, tier) : null
+  if (!opt) return { status: 400, body: { error: 'invalid_plan' } }
+  const planId = env[opt.envVar]
+  if (!planId) return { status: 503, body: { error: 'plan_not_configured' } }
+  const operationId = ports.newOperationId()
+  const begun = await beginReplacementIntent(store, uid, { operationId, razorpayPlanId: planId, tier, interval: opt.interval }, now, ports.retry)
+  if (begun.ok) return { kind: 'reserved', planId, operationId, totalCount: opt.totalCount }
+  if (begun.reason === 'plan_changed') return { kind: 'plan_changed' }
+  if (begun.reason === 'intent_exists') return { status: 409, body: { error: 'reactivation_in_progress', retryable: true } }
+  if (begun.reason === 'no_subscription') return { status: 404, body: { error: 'no_subscription' } }
+  if (begun.reason === 'checkout_unresolved') return { status: 409, body: { error: 'checkout_unresolved', retryable: true } }
+  return { status: 409, body: { error: begun.reason } }
+}
+
 export async function runReactivation(store: DocumentStore, uid: string, ports: ReactivationPorts): Promise<ReactivationResponse> {
   const now = ports.now()
   const env = ports.env ?? process.env
@@ -100,30 +127,23 @@ export async function runReactivation(store: DocumentStore, uid: string, ports: 
     if (!sub) return { status: 404, body: { error: 'no_subscription' } }
   }
 
-  if (!sub.cancelAtCycleEnd) return { status: 409, body: { error: 'not_cancel_scheduled' } }
-  // Preserve the customer's paid tier (Pro stays Pro, Business stays Business). A
-  // record without a paid tier (free / unmapped / legacy) is never re-sold a guessed
-  // plan — it must go through normal checkout instead.
-  const tier = sub.plan === 'pro' || sub.plan === 'business' ? sub.plan : null
-  if (!tier) return { status: 409, body: { error: 'not_eligible', plan: sub.plan } }
-  const opt = sub.interval ? planOption(sub.interval, tier) : null
-  if (!opt) return { status: 400, body: { error: 'invalid_plan' } }
-  const planId = env[opt.envVar]
-  if (!planId) return { status: 503, body: { error: 'plan_not_configured' } }
-
-  // 2. persist the explicit intent FIRST (conditional; a concurrent request loses here)
-  const operationId = ports.newOperationId()
-  const begun = await beginReplacementIntent(store, uid, { operationId, razorpayPlanId: planId, tier, interval: opt.interval }, now, ports.retry)
-  if (!begun.ok) {
-    if (begun.reason === 'intent_exists') return { status: 409, body: { error: 'reactivation_in_progress', retryable: true } }
-    if (begun.reason === 'no_subscription') return { status: 404, body: { error: 'no_subscription' } }
-    if (begun.reason === 'checkout_unresolved') return { status: 409, body: { error: 'checkout_unresolved', retryable: true } }
-    return { status: 409, body: { error: begun.reason } }
+  // 2. persist the explicit intent FIRST (conditional; a concurrent request loses here). The
+  //    tier + interval are re-derived if the record's plan changed between our read and the
+  //    reservation (CodeRabbit I13) — at most one re-read, never a stale plan.
+  let reserved = await reserve(store, uid, sub, ports, now, env)
+  if ('kind' in reserved && reserved.kind === 'plan_changed') {
+    sub = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
+    if (!sub) return { status: 404, body: { error: 'no_subscription' } }
+    reserved = await reserve(store, uid, sub, ports, now, env)
   }
+  if (!('kind' in reserved)) return reserved
+  if (reserved.kind !== 'reserved') return { status: 409, body: { error: 'plan_changed', retryable: true } }
+  const { planId, operationId } = reserved
+  const plan = reserved
 
   // 3. create the replacement in Razorpay, stamped with notes.op = operationId and a 48 h
   //    authorisation deadline (expire_by; CodeRabbit I8)
-  const created = await ports.createSubscription({ planId, uid, totalCount: opt.totalCount, operationId, expireBySec: checkoutExpireBy(now) })
+  const created = await ports.createSubscription({ planId, uid, totalCount: plan.totalCount, operationId, expireBySec: checkoutExpireBy(now) })
   if (!created) {
     // Outcome unknown (error / timeout): the intent stays 'creating'. A retry or the daily
     // reconcile FINDS it by operation id — never a blind second create.

@@ -1,0 +1,150 @@
+// eval/billing-routes.test.mjs   (billing-safety, CodeRabbit review of 8cd2e60)
+//
+// Route-level tests of the REAL /billing/upgrade, /billing/cancel and /billing/subscribe
+// handlers (via eval/hooks.mjs: "@/" alias), with:
+//   • `next/server` → eval/shims/next-server-shim.mjs (see that file for why),
+//   • `@/lib/trustseal/account` → eval/shims/trustseal-account-shim.mjs (uid from a header),
+//   • the store = an in-process MemoryStore (STORE_FILE unset),
+//   • fetch MOCKED as a synthetic Razorpay (no network; every call recorded).
+// Synthetic ids/keys only. Requires Node ≥ 22.15 (module.registerHooks).
+//
+// Run: node --test --import ./eval/hooks.mjs eval/billing-routes.test.mjs
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+import { registerHooks } from 'node:module'
+
+const SHIMS = {
+  'next/server': new URL('./shims/next-server-shim.mjs', import.meta.url).href,
+  '@/lib/trustseal/account': new URL('./shims/trustseal-account-shim.mjs', import.meta.url).href,
+}
+registerHooks({ resolve(specifier, context, nextResolve) { return SHIMS[specifier] ? { url: SHIMS[specifier], shortCircuit: true } : nextResolve(specifier, context) } })
+
+delete process.env.STORE_FILE
+for (const k of Object.keys(process.env)) if (/^FIREBASE_/.test(k)) delete process.env[k]
+process.env.RAZORPAY_KEY_ID = 'rzp_test_synthetic'
+process.env.RAZORPAY_KEY_SECRET = 'synthetic-secret'
+process.env.RAZORPAY_PLAN_PRO_MONTHLY = 'plan_syn_pro_m'
+process.env.RAZORPAY_PLAN_PRO_YEARLY = 'plan_syn_pro_y'
+process.env.RAZORPAY_PLAN_BUSINESS_MONTHLY = 'plan_syn_biz_m'
+
+const B = decodeURIComponent(new URL('../', import.meta.url).pathname).replace(/^\/(?=[A-Za-z]:)/, '')
+const imp = (p) => import(pathToFileURL(B + p).href)
+const { setStore } = await imp('lib/store/adapter.ts')
+const { MemoryStore } = await imp('lib/store/memory-store.ts')
+const { SUBSCRIPTIONS } = await imp('lib/billing/model.ts')
+const upgrade = await imp('app/api/trustseal/billing/upgrade/route.ts')
+const cancel = await imp('app/api/trustseal/billing/cancel/route.ts')
+const subscribe = await imp('app/api/trustseal/billing/subscribe/route.ts')
+
+const UID = 'user_syn_route'
+const DAY = 86400_000
+const NOW = Date.now()
+
+/** Synthetic Razorpay behind a mocked global fetch. */
+function razorpay() {
+  const subs = new Map(); let seq = 0
+  const rz = { subs, calls: [], onPatch: null, onCancel: null }
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(url); const method = init.method ?? 'GET'
+    rz.calls.push(`${method} ${u.pathname}`)
+    const m = u.pathname.match(/^\/v1\/subscriptions(?:\/([^/]+))?(\/cancel)?$/)
+    if (!m) return new Response('{}', { status: 404 })
+    const [, id, isCancel] = m
+    if (method === 'POST' && !id) {
+      const body = JSON.parse(init.body); const sid = `sub_syn_route_${++seq}`
+      subs.set(sid, { id: sid, plan_id: body.plan_id, status: 'created', paid_count: 0, notes: body.notes, short_url: `https://checkout.example.test/${sid}`, expire_by: body.expire_by })
+      return Response.json(subs.get(sid))
+    }
+    const r = subs.get(id)
+    if (!r) return new Response('{}', { status: 404 })
+    if (method === 'GET') return Response.json(r)
+    if (method === 'PATCH') { if (rz.onPatch) await rz.onPatch(id); r.plan_id = JSON.parse(init.body).plan_id; return Response.json(r) }
+    if (method === 'POST' && isCancel) {
+      if (rz.onCancel) await rz.onCancel(id)
+      if (JSON.parse(init.body).cancel_at_cycle_end === 0 && r.status === 'created' && r.paid_count === 0) r.status = 'cancelled'
+      return Response.json(r)
+    }
+    return new Response('{}', { status: 400 })
+  }
+  return rz
+}
+
+const req = (body) => new Request('http://local.test/x', { method: 'POST', headers: { 'x-test-uid': UID, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+const activePro = (over = {}) => ({ id: UID, accountId: UID, plan: 'pro', interval: 'monthly', status: 'active', razorpayCustomerId: null, razorpaySubscriptionId: 'sub_syn_A', razorpayPlanId: 'plan_syn_pro_m', currentStart: NOW - DAY, currentEnd: NOW + 29 * DAY, cancelAtCycleEnd: false, scheduledChange: null, lastEventId: null, lastEventAt: null, updatedAt: NOW, ...over })
+async function freshStore(record) { const s = new MemoryStore(); setStore(s); if (record) await s.set(SUBSCRIPTIONS, UID, record); return s }
+const getSub = async (s) => (await s.get(SUBSCRIPTIONS, UID))?.data ?? null
+
+test('upgrade (decision 5): unresolved reactivation → 409, NO Razorpay call, record untouched', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true, replacementIntent: { operationId: 'op_syn', state: 'creating', razorpaySubscriptionId: null, shortUrl: null, razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', replacesSubscriptionId: 'sub_syn_A', createdAt: NOW, updatedAt: NOW } }))
+  const rz = razorpay(); const before = JSON.stringify(await getSub(s))
+  const res = await upgrade.POST(req())
+  assert.equal(res.status, 409); assert.equal((await res.json()).error, 'reactivation_pending')
+  assert.equal(rz.calls.length, 0); assert.equal(JSON.stringify(await getSub(s)), before)
+})
+
+test('upgrade (decision 5): cancellation scheduled → 409, NO Razorpay call, record untouched', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  const rz = razorpay(); const before = JSON.stringify(await getSub(s))
+  const res = await upgrade.POST(req())
+  assert.equal(res.status, 409); assert.equal((await res.json()).error, 'cancel_scheduled')
+  assert.equal(rz.calls.length, 0); assert.equal(JSON.stringify(await getSub(s)), before)
+})
+
+test('upgrade: normal path → PATCH once, record becomes Business monthly', async () => {
+  const s = await freshStore(activePro())
+  const rz = razorpay(); rz.subs.set('sub_syn_A', { id: 'sub_syn_A', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } })
+  const res = await upgrade.POST(req())
+  assert.equal(res.status, 200); assert.deepEqual(await res.json(), { ok: true, plan: 'business' })
+  assert.deepEqual(rz.calls, ['PATCH /v1/subscriptions/sub_syn_A'])
+  const d = await getSub(s); assert.equal(d.plan, 'business'); assert.equal(d.razorpayPlanId, 'plan_syn_biz_m')
+})
+
+test('upgrade (I5): record moves to another subscription during the PATCH → 409, never "business"', async () => {
+  const s = await freshStore(activePro())
+  const rz = razorpay(); rz.subs.set('sub_syn_A', { id: 'sub_syn_A', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } })
+  rz.onPatch = async () => { await s.set(SUBSCRIPTIONS, UID, activePro({ razorpaySubscriptionId: 'sub_syn_B' })) }
+  const res = await upgrade.POST(req())
+  assert.equal(res.status, 409); assert.equal((await res.json()).error, 'upgrade_target_changed')
+  const d = await getSub(s); assert.equal(d.razorpaySubscriptionId, 'sub_syn_B'); assert.equal(d.plan, 'pro')
+})
+
+test('cancel (M16): record moves to another subscription during the cancel → 409, the other one is NOT flagged', async () => {
+  const s = await freshStore(activePro())
+  const rz = razorpay(); rz.subs.set('sub_syn_A', { id: 'sub_syn_A', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } })
+  rz.onCancel = async () => { await s.set(SUBSCRIPTIONS, UID, activePro({ razorpaySubscriptionId: 'sub_syn_B' })) }
+  const res = await cancel.POST(req())
+  assert.equal(res.status, 409); assert.equal((await res.json()).error, 'subscription_changed')
+  const d = await getSub(s); assert.equal(d.razorpaySubscriptionId, 'sub_syn_B'); assert.equal(d.cancelAtCycleEnd, false)
+})
+
+test('cancel: normal path → flag set on the confirmed subscription', async () => {
+  const s = await freshStore(activePro())
+  const rz = razorpay(); rz.subs.set('sub_syn_A', { id: 'sub_syn_A', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } })
+  const res = await cancel.POST(req())
+  assert.equal(res.status, 200)
+  assert.equal((await getSub(s)).cancelAtCycleEnd, true)
+})
+
+test('subscribe (I4): concurrent double submit → exactly one checkout URL; the loser is cancelled at Razorpay', async () => {
+  const s = await freshStore(null)
+  const rz = razorpay()
+  const [a, b] = await Promise.all([subscribe.POST(req({ interval: 'monthly', plan: 'pro' })), subscribe.POST(req({ interval: 'monthly', plan: 'pro' }))])
+  const bodies = [await a.json(), await b.json()]
+  const ok = bodies.filter((x) => x.shortUrl)
+  assert.equal(ok.length, 1, `exactly one URL returned: ${JSON.stringify(bodies)}`)
+  const d = await getSub(s)
+  assert.equal(d.razorpaySubscriptionId, ok[0].subscriptionId)
+  for (const [id, r] of rz.subs) if (id !== d.razorpaySubscriptionId) assert.equal(r.status, 'cancelled')
+  for (const r of rz.subs.values()) assert.ok(r.expire_by > Math.floor(NOW / 1000) + 47 * 3600, 'expire_by ≈ now + 48 h')
+})
+
+test('subscribe (I4): repeat for the same plan reuses the pending checkout (no second create)', async () => {
+  const s = await freshStore(null)
+  const rz = razorpay()
+  const first = await (await subscribe.POST(req({ interval: 'monthly', plan: 'pro' }))).json()
+  const again = await (await subscribe.POST(req({ interval: 'monthly', plan: 'pro' }))).json()
+  assert.equal(again.subscriptionId, first.subscriptionId); assert.equal(again.reused, true)
+  assert.equal(rz.calls.filter((c) => c === 'POST /v1/subscriptions').length, 1)
+  assert.ok(await getSub(s))
+})

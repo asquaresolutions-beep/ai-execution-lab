@@ -21,7 +21,7 @@ import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus, ReplacementIntent } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
-import { withConditionalRetry, attachReplacementSubscription, clearReplacementIntent, processDeferredEvents } from './writer.ts'
+import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, processDeferredEvents } from './writer.ts'
 import type { RetryOptions } from './writer.ts'
 import { AtomicStoreRequiredError } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
@@ -124,23 +124,29 @@ async function reconcileIntent(
     }
     if (found?.status === 'not_found') {
       // conclusive: the bounded set was exhausted without a match
-      if (now - intent0.createdAt >= REPLACEMENT_CREATE_ABANDON_MS) {
-        await clearReplacementIntent(store, uid, intent0.operationId, now, retry)
-        return { outcome: 'abandoned', blockOldHeal: false, reason: 'never_created' }
+      if (now - intent0.createdAt < REPLACEMENT_CREATE_ABANDON_MS) return { outcome: 'in_flight', blockOldHeal: false }
+      // CodeRabbit I9: clear ONLY if still unattached at commit time — a webhook / late create
+      // response may have attached a subscription after the lookup sampled Razorpay.
+      const c = await clearUnattachedIntent(store, uid, intent0.operationId, now, retry)
+      if (c === 'cleared') return { outcome: 'abandoned', blockOldHeal: false, reason: 'never_created' }
+      if (c === 'gone') return { outcome: 'gone', blockOldHeal: false }
+      const fresh = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data?.replacementIntent
+      if (!fresh || fresh.operationId !== intent0.operationId || !fresh.razorpaySubscriptionId) return { outcome: 'gone', blockOldHeal: false }
+      intentId = fresh.razorpaySubscriptionId // continue on the attached-subscription path
+    } else {
+      if (found?.status !== 'found' || typeof found.subscriptionId !== 'string' || !found.subscriptionId) {
+        // inconclusive (incomplete search, lookup error, or a malformed finder result):
+        // keep the intent, never create, leave the old subscription untouched this run
+        return { outcome: 'unknown', blockOldHeal: true, reason: found?.status === 'incomplete' ? 'lookup_incomplete' : 'lookup_error' }
       }
-      return { outcome: 'in_flight', blockOldHeal: false }
+      const a = await attachReplacementSubscription(store, uid, intent0.operationId, { razorpaySubscriptionId: found.subscriptionId, shortUrl: found.shortUrl ?? null }, now, retry)
+      if (a === 'adopted') return { outcome: 'adopted_elsewhere', blockOldHeal: false, replacementId: found.subscriptionId }
+      if (a === 'gone') return { outcome: 'gone', blockOldHeal: false }
+      if (a === 'mismatch') return { outcome: 'mismatch', blockOldHeal: false, reason: 'attached_id_differs' }
+      intentId = found.subscriptionId
     }
-    if (found?.status !== 'found' || typeof found.subscriptionId !== 'string' || !found.subscriptionId) {
-      // inconclusive (incomplete search, lookup error, or a malformed finder result):
-      // keep the intent, never create, leave the old subscription untouched this run
-      return { outcome: 'unknown', blockOldHeal: true, reason: found?.status === 'incomplete' ? 'lookup_incomplete' : 'lookup_error' }
-    }
-    const a = await attachReplacementSubscription(store, uid, intent0.operationId, { razorpaySubscriptionId: found.subscriptionId, shortUrl: found.shortUrl ?? null }, now, retry)
-    if (a === 'adopted') return { outcome: 'adopted_elsewhere', blockOldHeal: false, replacementId: found.subscriptionId }
-    if (a === 'gone') return { outcome: 'gone', blockOldHeal: false }
-    if (a === 'mismatch') return { outcome: 'mismatch', blockOldHeal: false, reason: 'attached_id_differs' }
-    intentId = found.subscriptionId
   }
+  if (!intentId) return { outcome: 'gone', blockOldHeal: false }
   const expectedId = intentId
 
   return withConditionalRetry<IntentResult>(`replacement ${uid}`, async () => {

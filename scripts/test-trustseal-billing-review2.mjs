@@ -6,7 +6,8 @@
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-review2.mjs
 import { makeFakeStore, yieldTicks, barrier } from './lib/billing-test-store.mjs'
 import { parseRazorpayEvent, isReviewDecision, REPLACEMENT_TTL_MS } from '../lib/billing/webhook.ts'
-import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription, beginReplacementIntent } from '../lib/billing/writer.ts'
+import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription, beginReplacementIntent, setCancelScheduled } from '../lib/billing/writer.ts'
+import { RetryableStoreError } from '../lib/store/conditional-commit.ts'
 import { reconcileAccount } from '../lib/billing/reconcile.ts'
 import { runReactivation } from '../lib/billing/reactivation.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
@@ -353,6 +354,57 @@ const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interv
   ok('I3: open replacement on the same plan → its checkout is reused (no second subscription)', same.status === 200 && same.body.reused === true && same.body.subscriptionId === 'sub_syn_new_1' && rz.calls.create === 1)
   const other = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
   ok('I3: another plan → the unpaid replacement is cancelled at Razorpay, then the new checkout is created', other.status === 200 && rz.subs.get('sub_syn_new_1').status === 'cancelled' && (await getSub(s)).plan === 'business' && rz.calls.create === 2)
+}
+
+// ═══════════ C4 · identity checks in conditional writes (I13, I15, M16, I9) ═══════════
+{
+  // I13: the plan changes to Business between /reactivate's read and the reservation
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  let fired = false
+  s.hooks.afterRead = async ({ collection }) => { if (!fired && collection === SUBSCRIPTIONS) { fired = true; s.hooks.afterRead = null; await casMutateSubscription(s, UID, (c) => ({ next: { ...c, plan: 'business', interval: 'monthly', razorpayPlanId: BIZ }, result: null }), FAST) } }
+  const res = await runReactivation(s, UID, ports(rz, clock))
+  const d = await getSub(s)
+  const created = rz.subs.get(res.body.subscriptionId)
+  ok('I13: plan changed before the reservation → intent + Razorpay replacement on the CURRENT (Business) plan, never stale Pro', res.status === 200 && d.replacementIntent?.tier === 'business' && d.replacementIntent?.razorpayPlanId === BIZ && created?.plan_id === BIZ && rz.calls.create === 1)
+  const r2 = await beginReplacementIntent(await cancelScheduledAccount(), UID, { operationId: 'op_syn_i13', razorpayPlanId: BIZ, tier: 'business', interval: 'monthly' }, MS(T + 3 * DAY), FAST)
+  ok('I13: a reservation whose tier differs from the record is refused (plan_changed), nothing stored', r2.ok === false && r2.reason === 'plan_changed')
+}
+{
+  // I15: the intent commit landed but its response was lost → the retry is OUR intent → create proceeds once
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  const orig = s.commitAtomic; let lost = false
+  s.commitAtomic = async (ws) => { const okc = await orig(ws); if (!lost && okc && ws.some((w) => w.collection === SUBSCRIPTIONS && w.data.replacementIntent)) { lost = true; throw new RetryableStoreError('commit response lost (synthetic)') } return okc }
+  const res = await runReactivation(s, UID, ports(rz, clock))
+  s.commitAtomic = orig
+  ok('I15: lost commit response for our own intent → 200 with the checkout, exactly ONE Razorpay create', res.status === 200 && !!res.body.shortUrl && rz.calls.create === 1 && (await getSub(s)).replacementIntent?.razorpaySubscriptionId === res.body.subscriptionId)
+  const other = await beginReplacementIntent(s, UID, { operationId: 'op_syn_other', razorpayPlanId: PLAN, tier: 'pro', interval: 'monthly' }, clock.now, FAST)
+  ok('I15: a DIFFERENT operation still gets intent_exists', other.ok === false && other.reason === 'intent_exists')
+}
+{
+  // M16 (writer level): the cancel flag is bound to the confirmed subscription
+  const s = makeFakeStore()
+  await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_A', razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+  await ingest(s, evt('subscription.activated', 'm16_act', { sub: 'sub_syn_A', at: T + 1, current_end: T + 30 * DAY }))
+  await casMutateSubscription(s, UID, (c) => ({ next: { ...c, razorpaySubscriptionId: 'sub_syn_B' }, result: null }), FAST)
+  const r = await setCancelScheduled(s, UID, 'sub_syn_A', true, FAST)
+  const rz = fakeRazorpay()
+  const react = await runReactivation(s, UID, ports(rz, { now: MS(T + 2 * DAY) }))
+  ok('M16: cancel confirmed for A while the record is on B → B untouched; /reactivate creates nothing', r === 'subscription_changed' && (await getSub(s)).cancelAtCycleEnd === false && react.status === 409 && react.body.error === 'not_cancel_scheduled' && rz.calls.create === 0)
+  const r2 = await setCancelScheduled(s, UID, 'sub_syn_B', true, FAST)
+  ok('M16: the matching subscription is flagged', r2 === 'written' && (await getSub(s)).cancelAtCycleEnd === true)
+}
+{
+  // I9: a webhook attaches the replacement while a (conclusive) not_found lookup is in flight
+  const s = await cancelScheduledAccount()
+  await beginReplacementIntent(s, UID, { operationId: 'op_syn_race', razorpayPlanId: PLAN, tier: 'pro', interval: 'monthly' }, MS(T + 3 * DAY), FAST)
+  const finder = async () => { await ingest(s, evt('subscription.authenticated', 'i9_corr', { sub: 'sub_syn_LATE', at: T + 3 * DAY + 100, op: 'op_syn_race' })); return { status: 'not_found' } }
+  const late = { sub_syn_LATE: { subscriptionId: 'sub_syn_LATE', status: 'created', uid: UID, planId: PLAN, currentStart: null, currentEnd: null, cancelAtCycleEnd: false, operationId: 'op_syn_race', paidCount: 0, shortUrl: 'https://checkout.example.test/late' } }
+  const fetcher = async (id) => (id === 'sub_OLD' ? oldSnap('active', T + 30 * DAY)(id) : late[id] ?? null)
+  const r = await reconcileAccount(s, fetcher, UID, MS(T + 3 * DAY) + 31 * MIN, RESOLVE, FAST, { finder })
+  const d = await getSub(s)
+  ok('I9: an intent attached during the lookup is NOT cleared as never_created; reconcile continues on that subscription', r.replacement === 'waiting' && d.replacementIntent?.razorpaySubscriptionId === 'sub_syn_LATE' && !(d.supersededSubscriptions ?? []).some((x) => x.razorpaySubscriptionId === 'sub_syn_LATE'))
+  const act = await ingest(s, evt('subscription.activated', 'i9_act', { sub: 'sub_syn_LATE', at: T + 3 * DAY + 200, op: 'op_syn_race', current_end: T + 33 * DAY }))
+  ok('I9: its activation is then ADOPTED (not refused as stale)', act.decision === 'adopt_replacement' && (await getSub(s)).razorpaySubscriptionId === 'sub_syn_LATE')
 }
 
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)
