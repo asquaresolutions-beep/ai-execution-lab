@@ -163,7 +163,7 @@ export class FirestoreStore implements DocumentStore {
               op: FS_OP[w.op],
               // `__name__` (document id) compares against a document REFERENCE
               value: w.field === DOC_ID_FIELD
-                ? { referenceValue: `projects/${PROJECT}/databases/${DB}/documents/${collection}/${String(w.value)}` }
+                ? docIdValue(collection, w.op, w.value)
                 : toFirestoreValue(w.value),
             },
           })),
@@ -242,6 +242,12 @@ async function readBody(res: Response, what: string): Promise<string> {
   } catch (e) {
     throw new RetryableStoreError(`Firestore ${what} body read interrupted: ${(e as Error)?.message ?? e}`)
   }
+}
+
+/** A `__name__` comparison value: a document reference, or an ARRAY of references for `in` (R2-14). */
+function docIdValue(collection: string, op: string, value: unknown): FirestoreValue {
+  const ref = (id: unknown) => ({ referenceValue: `projects/${PROJECT}/databases/${DB}/documents/${collection}/${String(id)}` })
+  return op === 'in' && Array.isArray(value) ? { arrayValue: { values: value.map(ref) } } : ref(value)
 }
 
 // ── Firestore typed-value (de)serialisation ────────────────────────

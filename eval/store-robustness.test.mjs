@@ -133,3 +133,16 @@ test('M7: a commit whose file write fails is NOT visible (never acknowledged as 
     assert.deepEqual(r, { rejected: true, visible: false, version: null })
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('R2-14: a document-id `in` filter is sent as an ARRAY of references (one per id)', async () => {
+  const fsx = new FirestoreStore()
+  const real = globalThis.fetch
+  let body = null
+  globalThis.fetch = async (url, init) => { body = JSON.parse(init.body); return new Response('[]', { status: 200 }) }
+  try { await fsx.query('c', { where: [{ field: '__name__', op: 'in', value: ['a', 'b'] }] }) } finally { globalThis.fetch = real }
+  const v = body.structuredQuery.where.compositeFilter.filters[0].fieldFilter.value
+  assert.ok(Array.isArray(v.arrayValue?.values) && v.arrayValue.values.length === 2, JSON.stringify(v))
+  assert.ok(v.arrayValue.values.every((x, i) => x.referenceValue.endsWith(`/documents/c/${['a', 'b'][i]}`)))
+  const ms = new MemoryStore(); await ms.set('c', 'a', { n: 1 }); await ms.set('c', 'b', { n: 2 }); await ms.set('c', 'z', { n: 3 })
+  assert.deepEqual((await ms.query('c', { where: [{ field: '__name__', op: 'in', value: ['a', 'b'] }] })).map((r) => r.id).sort(), ['a', 'b'])
+})

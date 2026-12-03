@@ -167,3 +167,13 @@ test('cron (R2-8): many review warnings cost ONE bounded report write, not one p
   assert.equal(reports[0].meta.warnings.length, 5)
   assert.ok(reports[0].meta.warnings.every((w) => w.skipped === 'identity_mismatch'))
 })
+
+test('R2-11: a review warning keyed by event id is written ONCE, however many deliveries report it', async () => {
+  const s = await freshStore(null)
+  const { reportError } = await imp('lib/observability/errors.ts')
+  await Promise.all([1, 2, 3].map(() => reportError('webhook.razorpay.review', new Error('unmapped_plan (reported on redelivery)'), { severity: 'warning', dedupeKey: 'review:evt_syn_dup' })))
+  const rows = (await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review')
+  assert.equal(rows.length, 1)
+  const route = (await import('node:fs')).readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
+  assert.equal((route.match(/dedupeKey: `review:\$\{event\.eventId\}`/g) || []).length, 2, 'both review paths use the event-id key')
+})

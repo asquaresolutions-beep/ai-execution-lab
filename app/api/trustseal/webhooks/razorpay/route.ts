@@ -7,8 +7,10 @@
 //   • raw-body HMAC verification (req.text() BEFORE JSON.parse)
 //   • timingSafeEqual signature check (in verifyRazorpaySignature)
 //   • invalid signature → 401 (no state change); missing secret → 503
-//   • fail-closed: a processing error → 500 (Razorpay retries; the event row stays
-//     processed=false so the retry re-runs), never a silent success
+//   • fail-closed: a processing error → 500 so Razorpay retries; redelivery RESUMES FROM THE
+//     DURABLE LEDGER (the event row may hold only a receipt, or — if a commit landed but its
+//     response was lost — the completed transition, which is then a duplicate), never a
+//     silent success
 //   • unsupported events → ACK 200 with NO mutation
 //   • replayed (already-processed) events → ACK 200 no-op
 //   • CR-3: the subscription transition and the ledger row (processed=true) commit
@@ -77,6 +79,8 @@ export async function POST(req: Request) {
       await reportError('webhook.razorpay.review', new Error(`${pendingReview} (reported on redelivery)`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, review: pendingReview },
+        // R2-11: idempotent by event id — concurrent redeliveries create ONE warning
+        dedupeKey: `review:${event.eventId}`,
       })
       try { await markReviewReported(store, event.eventId) } catch { /* reported again next redelivery at worst */ }
     }
@@ -91,6 +95,7 @@ export async function POST(req: Request) {
       await reportError('webhook.razorpay.review', new Error(unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, deferred: deferred === true },
+        dedupeKey: `review:${event.eventId}`,
       })
       if (!deferred) { try { await markReviewReported(store, event.eventId) } catch { /* at worst reported again on a redelivery */ } }
     }
@@ -111,9 +116,10 @@ export async function POST(req: Request) {
     }
     return NextResponse.json({ ok: true, applied, status: nextStatus })
   } catch (err) {
-    // Fail-closed: surface a 5xx so Razorpay retries; the event row remains
-    // processed=false (nothing was committed), so the retry re-processes it.
-    // Includes ConcurrencyExhaustedError (bounded conditional-write retries used up).
+    // Fail-closed: surface a 5xx so Razorpay retries. Redelivery resumes from the durable
+    // ledger: a receipt-only row is processed again; a transition whose commit landed (response
+    // lost) is found processed and acknowledged as a duplicate (CodeRabbit R2-12).
+    // Includes ConcurrencyExhaustedError and ProviderConfirmationError (nothing written by them).
     await reportError('webhook.razorpay', err, { severity: 'error' })
     return NextResponse.json({ error: 'processing_failed' }, { status: 500 })
   }
