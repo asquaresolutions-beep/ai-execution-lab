@@ -7,7 +7,7 @@
 import fs from 'node:fs'
 import { createHmac } from 'node:crypto'
 import { verifyRazorpaySignature, parseRazorpayEvent, applyTransition, classifyEvent, reconcileSubscription, resolvePlanIdentity, pendingSubscription, isPaidTier, InvalidPlanTierError } from '../lib/billing/webhook.ts'
-import { persistEventOnce, applyAndUpsert, markProcessed, createPendingSubscription, beginReplacementIntent, attachReplacementSubscription } from '../lib/billing/writer.ts'
+import { persistEventOnce, applyAndUpsert, markProcessed, processSubscriptionEvent, processDeferredEvents, createPendingSubscription, beginReplacementIntent, attachReplacementSubscription } from '../lib/billing/writer.ts'
 import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
 import { planIdentityForRazorpayPlanId, planTierForRazorpayPlanId, planOption, PLAN_OPTIONS } from '../lib/billing/plans.ts'
 import { deriveEntitlement, SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
@@ -46,13 +46,13 @@ const evt = (event, eventId, { sub = 'sub_OLD', plan = 'plan_pro_m', uid = 'user
 const ent = (doc, atSec) => deriveEntitlement(doc, atSec * 1000)
 const getDoc = async (s, uid = 'user_R') => (await s.get(SUBSCRIPTIONS, uid))?.data ?? null
 
-// Mirrors the webhook route's ingest order (signature → parse → persist → apply → mark).
+// CodeRabbit 8cd2e60 N1: runs the PRODUCTION webhook writer (processSubscriptionEvent — durable
+// receipt + fresh decision + ONE atomic commit of the transition and the ledger row; events of
+// unknown subscriptions are kept 'deferred', unprocessed), not the legacy three-step helpers.
+const FAST_RETRY = { sleep: () => new Promise((r) => setImmediate(r)), random: () => 0.5 }
 async function ingest(store, event, resolvePlan = RESOLVE) {
-  const { firstSeen } = await persistEventOnce(store, event, 'digest')
-  if (!firstSeen) return { duplicate: true }
-  const r = await applyAndUpsert(store, event, resolvePlan)
-  await markProcessed(store, event.eventId, r.applied ? `applied:${r.nextStatus}` : `noop:${r.decision}`)
-  return { duplicate: false, ...r }
+  const r = await processSubscriptionEvent(store, event, 'digest', { resolvePlan, retry: FAST_RETRY })
+  return r.duplicate ? { duplicate: true } : r
 }
 
 // ══ 1 + 4. OLD cancelled event after a NEW active subscription (Pro reactivation) ══
@@ -190,7 +190,24 @@ async function ingest(store, event, resolvePlan = RESOLVE) {
   const r = await ingest(s, evt('subscription.activated', 'k2', { uid: 'user_K', sub: 'sub_B', at: T + 2 }))
   const d = await getDoc(s, 'user_K')
   ok('concurrent: second sub activation while first renews → refused', r.applied === false && r.decision === 'concurrent_subscription' && d.razorpaySubscriptionId === 'sub_A')
-  ok('concurrent: event row marks noop:concurrent_subscription', (await s.get(BILLING_EVENTS, 'k2')).data.result === 'noop:concurrent_subscription')
+  // N1: with the production writer the refused event is kept DURABLY for review (deferred,
+  // unprocessed) — the row still records why.
+  const row = (await s.get(BILLING_EVENTS, 'k2')).data
+  ok('concurrent: event row records deferred:concurrent_subscription (kept unprocessed, never lost)', row.result === 'deferred:concurrent_subscription' && row.processed === false && row.status === 'deferred')
+}
+
+// ══ N1 (CodeRabbit 8cd2e60): an UNKNOWN event stays unprocessed, then applies once correlated ══
+{
+  const s = fakeStore()
+  await createPendingSubscription(s, { uid: 'user_N', interval: 'monthly', razorpaySubscriptionId: 'sub_N_old', razorpayPlanId: 'plan_pro_m', plan: 'pro' }, T * 1000)
+  await ingest(s, evt('subscription.activated', 'n1_old', { uid: 'user_N', sub: 'sub_N_old', at: T + 1 }))
+  await ingest(s, evt('subscription.updated', 'n1_cancel', { uid: 'user_N', sub: 'sub_N_old', at: T + 2, cancel_at_cycle_end: 1 }))
+  await beginReplacementIntent(s, 'user_N', { operationId: 'op_N', razorpayPlanId: 'plan_pro_m', tier: 'pro', interval: 'monthly' }, (T + 3) * 1000)
+  const unk = await ingest(s, evt('subscription.activated', 'n1_unknown', { uid: 'user_N', sub: 'sub_N_new', at: T + 10 })) // no notes.op → cannot be correlated yet
+  ok('N1: unknown subscription event stays UNPROCESSED (deferred), nothing applied', unk.deferred === true && (await s.get(BILLING_EVENTS, 'n1_unknown')).data.processed === false && (await getDoc(s, 'user_N')).razorpaySubscriptionId === 'sub_N_old')
+  await attachReplacementSubscription(s, 'user_N', 'op_N', { razorpaySubscriptionId: 'sub_N_new', shortUrl: null }, (T + 11) * 1000)
+  const re = await processDeferredEvents(s, 'sub_N_new', { resolvePlan: RESOLVE, retry: FAST_RETRY })
+  ok('N1: once correlated, the deferred event is applied (replacement adopted, row processed)', re.applied === 1 && (await getDoc(s, 'user_N')).razorpaySubscriptionId === 'sub_N_new' && (await s.get(BILLING_EVENTS, 'n1_unknown')).data.processed === true)
 }
 
 // ══ 8. UNKNOWN Razorpay plan id — fail safe, never grants a tier ══

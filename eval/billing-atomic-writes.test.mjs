@@ -8,6 +8,7 @@
 //   3. The REAL Razorpay webhook route — signature, atomic processing, concurrent deliveries.
 // Synthetic ids/secrets only.
 //
+// Requires Node >= 22.15 (module.registerHooks, used by eval/hooks.mjs and below).
 // Run: node --test --import ./eval/hooks.mjs eval/billing-atomic-writes.test.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -20,6 +21,8 @@ import { registerHooks } from 'node:module'
 const SHIM = new URL('./shims/next-server-shim.mjs', import.meta.url).href
 registerHooks({ resolve(specifier, context, nextResolve) { return specifier === 'next/server' ? { url: SHIM, shortCircuit: true } : nextResolve(specifier, context) } })
 
+// CodeRabbit 8cd2e60 M1: never read or write a developer's STORE_FILE from this suite.
+delete process.env.STORE_FILE
 process.env.FIREBASE_PROJECT_ID = 'synthetic-project'
 process.env.FIREBASE_API_KEY = 'synthetic-api-key'
 process.env.FIREBASE_ACCESS_TOKEN = 'synthetic-access-token'

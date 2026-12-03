@@ -4,6 +4,7 @@
 // to, count ≤ 100, skip; response { entity: 'collection', count, items }), and plugs it
 // into the REAL reconcile + reactivation services on the concurrency-capable fake store.
 // Synthetic identifiers and synthetic keys only. No network, no Firestore, no Razorpay.
+// Requires Node >= 22.6 (--experimental-strip-types).
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-b1-lookup.mjs
 import fs from 'node:fs'
 import { makeFakeStore, yieldTicks } from './lib/billing-test-store.mjs'
@@ -359,5 +360,14 @@ const reactPorts = (rz, clock) => {
 }
 
 globalThis.fetch = realFetch
+// ══ CodeRabbit 8cd2e60 N2: fetch receives EXACTLY the signal AbortSignal.timeout returned, for 10 s ══
+{
+  const origTimeout = AbortSignal.timeout; const made = []
+  AbortSignal.timeout = (ms) => { const sig = origTimeout.call(AbortSignal, ms); made.push({ ms, sig }); return sig }
+  const srv = listServer([target(W0 + 1)]); install(srv)
+  try { await findSubscriptionByOperation(Q) } finally { AbortSignal.timeout = origTimeout; globalThis.fetch = realFetch }
+  ok('N2: the lookup passes the timeout factory\'s own signal (10 s) to fetch — not a substitute', made.length === 1 && made[0].ms === 10_000 && srv.calls[0].init.signal === made[0].sig)
+}
+
 console.log(`\nBilling SAFETY B1 (bounded operation lookup) tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

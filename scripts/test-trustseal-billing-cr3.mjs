@@ -6,6 +6,7 @@
 // proves the harness really produces the race: the legacy read→set writer LOSES an
 // update under the identical interleaving, the conditional writer does not.
 // Synthetic ids only. No network, no Firestore, no Razorpay.
+// Requires Node >= 22.6 (--experimental-strip-types).
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-cr3.mjs
 import fs from 'node:fs'
 import { makeFakeStore, barrier, yieldTicks } from './lib/billing-test-store.mjs'
@@ -287,6 +288,42 @@ for (const order of ['old-first', 'new-first']) {
   const rec = read('lib/billing/reconcile.ts')
   ok('static: reconcile re-fetches the snapshot INSIDE each conditional attempt', /withConditionalRetry<ReconcileOutcome>/.test(rec) && rec.indexOf('fetcher(local.razorpaySubscriptionId)') > rec.indexOf('withConditionalRetry<ReconcileOutcome>'))
   ok('static: upgrade route writes via casMutateSubscription only', /casMutateSubscription\(getStore\(\), user\.uid/.test(read('app/api/trustseal/billing/upgrade/route.ts')) && !/getStore\(\)\.update/.test(read('app/api/trustseal/billing/upgrade/route.ts')))
+}
+
+// ══ CodeRabbit 8cd2e60 M3 / M5 / M6: stricter variants (the original assertions above are kept) ══
+{
+  // M3: a period-changing `updated` (carries NO cancel flag, so it must not clear it) races the
+  // cancel flag with both requests reading the SAME version: BOTH changes must survive.
+  const s = makeFakeStore(); await seed(s)
+  forceSameRead(s, 2); const seen = versionsSeen(s)
+  await Promise.all([
+    processSubscriptionEvent(s, evt('subscription.updated', 'm3_upd', { at: T + 3 * DAY, current_end: T + 62 * DAY }), 'r', { resolvePlan: RESOLVE, retry: FAST }),
+    setCancelScheduled(s, 'user_X', 'sub_X', true, FAST),
+  ])
+  const d = await getSub(s)
+  ok('M3 strict: same-version race of a period update and the cancel flag → new period AND cancelAtCycleEnd === true', seen.length >= 2 && seen[0] === seen[1] && d.currentEnd === (T + 62 * DAY) * 1000 && d.cancelAtCycleEnd === true)
+}
+{
+  // M5: the SAME forced schedule for both implementations (both read before either writes)
+  const upd = (id) => evt('subscription.updated', id, { at: T + 3 * DAY, current_end: T + 62 * DAY })
+  const s = makeFakeStore(); await seed(s)
+  const b = barrier(2)
+  const legacyApply = async (e) => { const cur = (await s.get(SUBSCRIPTIONS, e.uid))?.data ?? null; await b(); const next = applyTransition(cur, e, RESOLVE); if (next && next !== cur) await s.set(SUBSCRIPTIONS, e.uid, next) }
+  const legacyFlag = async () => { const cur = (await s.get(SUBSCRIPTIONS, 'user_X')).data; await b(); await s.set(SUBSCRIPTIONS, 'user_X', { ...cur, cancelAtCycleEnd: true }) }
+  await Promise.all([legacyApply(upd('m5_legacy')), legacyFlag()])
+  const d = await getSub(s)
+  ok('M5 strict: legacy read→set under the forced same-read schedule LOSES one of the two updates', !(d.currentEnd === (T + 62 * DAY) * 1000 && d.cancelAtCycleEnd === true))
+  const s2 = makeFakeStore(); await seed(s2)
+  forceSameRead(s2, 2); const seen = versionsSeen(s2)
+  await Promise.all([processSubscriptionEvent(s2, upd('m5_cond'), 'c', { resolvePlan: RESOLVE, retry: FAST }), setCancelScheduled(s2, 'user_X', 'sub_X', true, FAST)])
+  const d2 = await getSub(s2)
+  ok('M5 strict: conditional writer under the SAME schedule (same version read) keeps BOTH updates', seen[0] === seen[1] && d2.currentEnd === (T + 62 * DAY) * 1000 && d2.cancelAtCycleEnd === true)
+}
+{
+  // M6: exact backoff sequence with a cap the waits actually reach
+  const sleeps = []
+  await withConditionalRetry('x', async () => ({ done: false }), { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 60, sleep: async (ms) => { sleeps.push(ms) }, random: () => 0.999 }).catch(() => {})
+  ok('M6 strict: backoff = floor(0.999·min(cap, 25·2^n)) → exactly [24,49,59,59] (cap reached; 4 waits for 5 attempts)', JSON.stringify(sleeps) === '[24,49,59,59]')
 }
 
 console.log(`\nBilling SAFETY CR-3 (atomic writes) tests: ${pass} passed, ${fail} failed`)

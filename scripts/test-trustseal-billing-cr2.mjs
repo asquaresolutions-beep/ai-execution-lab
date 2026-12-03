@@ -3,6 +3,7 @@
 // and reconcile against the concurrency-capable fake store and a SYNTHETIC in-memory
 // "Razorpay" (subscriptions with notes, paid_count, short_url; create can be made to time
 // out after succeeding server-side). No network, no Firestore, no real Razorpay.
+// Requires Node >= 22.6 (--experimental-strip-types).
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-cr2.mjs
 import fs from 'node:fs'
 import { makeFakeStore, barrier, yieldTicks } from './lib/billing-test-store.mjs'
