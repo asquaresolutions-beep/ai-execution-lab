@@ -451,6 +451,32 @@ export function adoptReplacement(
   }
 }
 
+// ── Provider confirmation of ambiguous events (CodeRabbit 8cd2e60 I6 / I12) ──
+// Razorpay documents no webhook delivery order, and a locally written plan change (/upgrade)
+// or a snapshot-based adoption carries no provider event time. Two kinds of 'apply' events
+// are therefore confirmed against Razorpay's CURRENT state before they change the record:
+//   • a PLAN CHANGE of the stored subscription (event plan id ≠ stored plan id);
+//   • a DOWNGRADE of an active record to past_due / halted (subscription.pending / .halted).
+// If Razorpay currently shows otherwise (another plan / still active) the event is stale:
+// acknowledged, recorded, and not applied ('stale_vs_provider').
+
+/** PURE: does this 'apply' event need confirmation against the provider before it is applied? */
+export function needsProviderConfirmation(current: Subscription | null, event: NormalizedSubEvent): boolean {
+  if (!current) return false
+  const planChange = event.planId != null && current.razorpayPlanId != null && event.planId !== current.razorpayPlanId
+  const downgrade = (event.type === 'subscription.pending' || event.type === 'subscription.halted') && current.status === 'active'
+  return planChange || downgrade
+}
+
+/** PURE: does Razorpay's current snapshot contradict the event (→ the event is stale)? */
+export function contradictsProvider(current: Subscription, event: NormalizedSubEvent, snap: RazorpaySnapshot): boolean {
+  const planChange = event.planId != null && current.razorpayPlanId != null && event.planId !== current.razorpayPlanId
+  if (planChange && snap.planId !== event.planId) return true
+  const downgrade = (event.type === 'subscription.pending' || event.type === 'subscription.halted') && current.status === 'active'
+  if (downgrade && mapRazorpayStatus(snap.status) === 'active') return true
+  return false
+}
+
 // Paid states an `authenticated` event (the very first step of a subscription) must
 // never move a record back from.
 const PAID_OR_LATER: ReadonlySet<SubscriptionStatus> = new Set(['active', 'past_due', 'halted', 'cancelled', 'expired'])

@@ -17,13 +17,15 @@
 //     bounded retries are exhausted NOTHING is written, the row stays unprocessed
 //     and we answer 500 so Razorpay redelivers.
 //
-// Writes happen ONLY via lib/billing/writer.ts. No Razorpay API calls here.
+// Writes happen ONLY via lib/billing/writer.ts. The only Razorpay call is a read-only
+// GET to confirm an ambiguous event (plan change / downgrade) against the provider.
 // ─────────────────────────────────────────────────────────────────
 import { NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { getStore } from '@/lib/store/adapter'
 import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor, isReviewDecision } from '@/lib/billing/webhook'
 import { processSubscriptionEvent } from '@/lib/billing/writer'
+import { fetchSubscriptionSnapshot } from '@/lib/billing/razorpay'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
 
@@ -66,7 +68,9 @@ export async function POST(req: Request) {
     // Durable receipt + fresh-state decision + ONE atomic commit of the subscription
     // change and the ledger row (result records WHY a refused event was a no-op,
     // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
-    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred } = await processSubscriptionEvent(store, event, digest)
+    // CodeRabbit I6/I12: a plan change or an active → past_due/halted downgrade is confirmed
+    // against Razorpay's current state first (read-only GET); stale events are not applied.
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot })
     if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
     // Cases a human must look at (CR-2): a second subscription charging while the stored

@@ -407,5 +407,43 @@ const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interv
   ok('I9: its activation is then ADOPTED (not refused as stale)', act.decision === 'adopt_replacement' && (await getSub(s)).razorpaySubscriptionId === 'sub_syn_LATE')
 }
 
+// ═══════════ C5 · provider-confirmed plan changes and downgrades (I6, I12) ═══════════
+{
+  // I6: a delayed Pro event (older than the upgrade, newer than lastEventAt) must not undo Business
+  const s = makeFakeStore(); const rz = fakeRazorpay()
+  await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_A', razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+  await ingest(s, evt('subscription.activated', 'i6_act', { sub: 'sub_syn_A', at: T + 100, current_end: T + 30 * DAY }))
+  rz.subs.set('sub_syn_A', { id: 'sub_syn_A', plan_id: BIZ, status: 'active', paid_count: 1, notes: { uid: UID }, short_url: null, current_start: MS(T + 100), current_end: MS(T + 30 * DAY) })
+  await casMutateSubscription(s, UID, (c) => ({ next: { ...c, plan: 'business', interval: 'monthly', razorpayPlanId: BIZ }, result: null }), FAST) // /upgrade local write
+  const late = await ingest(s, evt('subscription.updated', 'i6_late_pro', { sub: 'sub_syn_A', at: T + 110, plan: PLAN }), { confirm: rz.fetchSnapshot })
+  const d = await getSub(s)
+  ok('I6: delayed Pro event contradicted by Razorpay (plan is Business) → stale_vs_provider, plan stays Business', late.decision === 'stale_vs_provider' && late.applied === false && d.plan === 'business' && d.razorpayPlanId === BIZ)
+  ok('I6: the stale event is recorded (processed, noop:stale_vs_provider) — acknowledged, not lost', (await getLed(s, 'i6_late_pro')).processed === true && (await getLed(s, 'i6_late_pro')).result === 'noop:stale_vs_provider')
+  rz.set('sub_syn_A', { plan_id: PLAN }) // a GENUINE later change back to Pro at Razorpay
+  const real = await ingest(s, evt('subscription.updated', 'i6_real_pro', { sub: 'sub_syn_A', at: T + 200, plan: PLAN }), { confirm: rz.fetchSnapshot })
+  ok('I6: a genuine plan change confirmed by Razorpay IS applied', real.decision === 'apply' && real.applied === true && (await getSub(s)).plan === 'pro')
+  // Razorpay unreachable → nothing written, receipt unprocessed → Razorpay redelivers
+  await casMutateSubscription(s, UID, (c) => ({ next: { ...c, plan: 'business', razorpayPlanId: BIZ }, result: null }), FAST)
+  const before = JSON.stringify(await getSub(s))
+  rz.fetchFails = true
+  let err = null
+  try { await ingest(s, evt('subscription.updated', 'i6_unconfirmed', { sub: 'sub_syn_A', at: T + 300, plan: PLAN }), { confirm: rz.fetchSnapshot }) } catch (e) { err = e }
+  rz.fetchFails = false
+  ok('I6: plan change that cannot be confirmed → ProviderConfirmationError, nothing written, receipt unprocessed', err?.name === 'ProviderConfirmationError' && JSON.stringify(await getSub(s)) === before && (await getLed(s, 'i6_unconfirmed')).processed === false)
+}
+{
+  // I12: after a snapshot adoption, a delayed pending (recovered at Razorpay) must not regress status
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  const op = (await getSub(s)).replacementIntent.operationId
+  rz.pay('sub_syn_new_1', T + 3 * DAY + 100)
+  const r = await reconcileAccount(s, either(rz, oldSnap('active', T + 30 * DAY)), UID, MS(T + 5 * DAY), RESOLVE, FAST, { finder: rz.findByOperation, cancel: rz.cancelSubscription })
+  const late = await ingest(s, evt('subscription.pending', 'i12_late_pending', { sub: 'sub_syn_new_1', at: T + 4 * DAY, op }), { confirm: rz.fetchSnapshot })
+  ok('I12: delayed pending after snapshot adoption, Razorpay says active → stale_vs_provider, status stays active', r.replacement === 'adopted' && late.decision === 'stale_vs_provider' && (await getSub(s)).status === 'active')
+  rz.set('sub_syn_new_1', { status: 'pending' }) // a GENUINE failed charge
+  const real = await ingest(s, evt('subscription.pending', 'i12_real_pending', { sub: 'sub_syn_new_1', at: T + 33 * DAY, op }), { confirm: rz.fetchSnapshot })
+  ok('I12: a genuine downgrade confirmed by Razorpay IS applied (past_due)', real.decision === 'apply' && (await getSub(s)).status === 'past_due')
+}
+
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

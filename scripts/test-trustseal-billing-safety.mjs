@@ -416,7 +416,7 @@ ok('planOption refuses an unknown tier', planOption('monthly', 'basic') === null
   ok('route: missing secret → 503 (never unsigned processing)', /if \(!secret\) return NextResponse\.json\(\{ error: 'webhook_not_configured' \}, \{ status: 503 \}\)/.test(route))
   ok('route: idempotency key still required (400 without event id)', /missing_event_id/.test(route))
   // CR-3: the decision is recorded by the writer in the SAME atomic commit as the transition.
-  ok('route: refused events recorded with their decision', /noop:\$\{d\.decision\}/.test(read('lib/billing/writer.ts')) && /processSubscriptionEvent\(store, event, digest\)/.test(route))
+  ok('route: refused events recorded with their decision', /noop:\$\{d\.decision\}/.test(read('lib/billing/writer.ts')) && /processSubscriptionEvent\(store, event, digest[,)]/.test(route))
   // CR-2: review covers concurrent + unexpected subscriptions and replacement mismatches.
   ok('route: concurrent subscription / unmapped plan reported for review', /\(decision && isReviewDecision\(decision\)\) \|\| unmappedPlan/.test(route) && /reportError\('webhook\.razorpay\.review'/.test(route) && /return d === 'concurrent_subscription' \|\| d === 'unexpected_subscription' \|\| d === 'replacement_mismatch'/.test(read('lib/billing/webhook.ts')))
 }

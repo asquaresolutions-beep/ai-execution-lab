@@ -128,7 +128,7 @@ ok('route: unsupported event → ACK, no mutation', /parseRazorpayEvent/.test(ro
 // decides on fresh state and commits the transition + ledger row in ONE atomic commit
 // (runtime-proven in scripts/test-trustseal-billing-cr3.mjs).
 ok('route: dedupe → ACK no-op on replay', /processSubscriptionEvent\(/.test(route) && /if \(duplicate\) return NextResponse\.json\(\{ ok: true, duplicate: true \}\)/.test(route))
-ok('route: applies + marks processed (atomically, one commit)', /processSubscriptionEvent\(store, event, digest\)/.test(route) && !/markProcessed|applyAndUpsert/.test(route))
+ok('route: applies + marks processed (atomically, one commit)', /processSubscriptionEvent\(store, event, digest[,)]/.test(route) && !/markProcessed|applyAndUpsert/.test(route))
 ok('route: audits via auditActionFor', /auditActionFor\(previousStatus, nextStatus\)/.test(route) && /actor: 'public:razorpay'/.test(route))
 ok('route: fail-closed → 500 on processing error', /catch \(err\)/.test(route) && /status: 500/.test(route) && /reportError\('webhook\.razorpay'/.test(route))
 ok('route: writes go ONLY through writer (no direct store.set of subscriptions)', !/getStore\(\)\.set/.test(route))
@@ -142,7 +142,12 @@ for (const a of ['billing.activate', 'billing.renew', 'billing.past_due', 'billi
 // ── scope guard: B2.2's deliverable stays focused ─────────────────
 // Durable: the webhook route ingests events only — it never schedules/reconciles
 // or calls the Razorpay API (those land in B2.3's cron + client elsewhere).
-ok('scope: webhook route does not reconcile / schedule / call Razorpay', !/reconcile|isAuthorizedCron|fetchSubscriptionSnapshot|from ['"]razorpay['"]/.test(route))
+// Owner decision 6 (3 Dec 2026, CodeRabbit 8cd2e60 I6/I12): the route may READ Razorpay's current
+// snapshot to confirm an ambiguous event before applying it — passed only as the `confirm` port.
+// It still never reconciles, schedules, or changes anything at Razorpay.
+ok('scope: webhook route does not reconcile / schedule', !/reconcile|isAuthorizedCron/.test(route))
+ok('scope: webhook route never mutates at Razorpay (create / cancel / update)', !/createSubscription|cancelSubscription|updateSubscriptionPlan/.test(route))
+ok('scope: webhook route reads Razorpay only as the read-only confirm port', (route.match(/fetchSubscriptionSnapshot/g) || []).length === 2 && /confirm: fetchSubscriptionSnapshot/.test(route))
 
 console.log(`\nBilling B2.2 ingestion tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

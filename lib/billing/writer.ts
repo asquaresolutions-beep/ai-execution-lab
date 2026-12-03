@@ -22,11 +22,11 @@
 // ─────────────────────────────────────────────────────────────────
 import {
   applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, supersede,
-  retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS,
+  retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS, needsProviderConfirmation, contradictsProvider,
 } from './webhook.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
 import type { RetirementPorts } from './retirement.ts'
-import type { NormalizedSubEvent, PlanResolver, EventDecision } from './webhook.ts'
+import type { NormalizedSubEvent, PlanResolver, EventDecision, RazorpaySnapshot } from './webhook.ts'
 import type { ReplacementIntent } from './model.ts'
 import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from './model.ts'
@@ -55,6 +55,19 @@ export class ConcurrencyExhaustedError extends Error {
   constructor(what: string, attempts: number) {
     super(`${what}: gave up after ${attempts} conditional-write attempts (nothing written)`)
     this.name = 'ConcurrencyExhaustedError'
+  }
+}
+
+/**
+ * An event needed confirmation against Razorpay (plan change / downgrade, CodeRabbit I6/I12)
+ * and the provider could not be read. NOT retried in-process: nothing is written, the
+ * webhook answers 5xx and Razorpay redelivers (the receipt stays unprocessed).
+ */
+export class ProviderConfirmationError extends Error {
+  readonly code = 'provider_confirmation_unavailable'
+  constructor(eventId: string) {
+    super(`event ${eventId}: could not confirm against Razorpay (nothing written)`)
+    this.name = 'ProviderConfirmationError'
   }
 }
 
@@ -493,7 +506,13 @@ export async function processSubscriptionEvent(
   store: DocumentStore,
   event: NormalizedSubEvent,
   payloadDigest: string,
-  opts: { resolvePlan?: PlanResolver; now?: () => number; retry?: RetryOptions } = {},
+  opts: {
+    resolvePlan?: PlanResolver
+    now?: () => number
+    retry?: RetryOptions
+    /** Read Razorpay's current snapshot to confirm a plan change / downgrade (CodeRabbit I6/I12). */
+    confirm?: (subscriptionId: string) => Promise<RazorpaySnapshot | null>
+  } = {},
 ): Promise<ProcessResult> {
   requireAtomic(store)
   const resolvePlan = opts.resolvePlan ?? envPlanResolver
@@ -513,7 +532,17 @@ export async function processSubscriptionEvent(
     }
     const current = sub?.data ?? null
     // No notes.uid → no account to change (decision 'no_account'): ledger-only commit.
-    const d = decide(current, event, resolvePlan)
+    let d = decide(current, event, resolvePlan)
+    // CodeRabbit I6/I12: an ambiguous 'apply' (plan change, active → past_due/halted) is
+    // confirmed against Razorpay's CURRENT state before it may change the record.
+    if (opts.confirm && current && d.decision === 'apply' && needsProviderConfirmation(current, event)) {
+      let snap: RazorpaySnapshot | null = null
+      try { snap = await opts.confirm(event.subscriptionId) } catch { snap = null }
+      if (!snap || snap.subscriptionId !== event.subscriptionId) throw new ProviderConfirmationError(event.eventId)
+      if (contradictsProvider(current, event, snap)) {
+        d = { decision: 'stale_vs_provider', next: null, result: { applied: false, previousStatus: current.status, nextStatus: current.status, decision: 'stale_vs_provider' } }
+      }
+    }
 
     const writes: AtomicWrite[] = []
     if (uid && d.next) {
