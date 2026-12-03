@@ -164,6 +164,11 @@ export async function createPendingSubscription(
 ): Promise<Subscription> {
   const sub = pendingSubscription(opts.uid, opts, now)
   const { result } = await casMutateSubscription<{ refused: string | null; written: Subscription | null }>(store, opts.uid, (current) => {
+    // CodeRabbit R2-10: THIS request's own pending write already landed (its response was lost and
+    // the write was retried) — that is success, never "another request won".
+    if (current && current.status === 'created' && current.razorpaySubscriptionId === sub.razorpaySubscriptionId) {
+      return { next: null, result: { refused: null, written: current } }
+    }
     if (current && deriveEntitlement(current, now).active) return { next: null, result: { refused: 'already_subscribed', written: null } }
     // CR-2 / CodeRabbit I3: an open reactivation (explicit replacement intent) owns this
     // account's next subscription — WHATEVER its age. It is resolved against Razorpay first
@@ -198,13 +203,23 @@ export async function createPendingSubscription(
  * (kind 'retire_pending'): it blocks new checkouts and is retried by the cron. Its events
  * are those of a superseded subscription (a payment of it is kept + flagged, never adopted).
  */
-export async function markRetirePending(store: DocumentStore, uid: string, subscriptionId: string, now: number, retry: RetryOptions = {}): Promise<boolean> {
-  const { written } = await casMutateSubscription<null>(store, uid, (current) => {
-    if (!current || current.razorpaySubscriptionId === subscriptionId) return { next: null, result: null }
-    if (retirePendingIds(current).includes(subscriptionId)) return { next: null, result: null }
-    return { next: { ...current, supersededSubscriptions: supersede(current.supersededSubscriptions, subscriptionId, 'retire_pending', now) }, result: null }
+export async function markRetirePending(store: DocumentStore, uid: string, subscriptionId: string, now: number, retry: RetryOptions = {}): Promise<'recorded' | 'already_pending' | 'is_current'> {
+  const { result } = await casMutateSubscription<'recorded' | 'already_pending' | 'is_current'>(store, uid, (current) => {
+    if (current?.razorpaySubscriptionId === subscriptionId) return { next: null, result: 'is_current' }
+    if (retirePendingIds(current).includes(subscriptionId)) return { next: null, result: 'already_pending' }
+    // CodeRabbit R2-3: no record yet (the pending write failed before its first write) → the
+    // obligation is still recorded, on a MINIMAL record with existing fields only: no paid tier,
+    // no subscription, status 'none'. A concurrent winner's record is never overwritten (the
+    // conditional write is `exists: false` when none was read, else version-guarded).
+    const base: Subscription = current ?? {
+      id: uid, accountId: uid, plan: 'free', interval: null, status: 'none',
+      razorpayCustomerId: null, razorpaySubscriptionId: null, razorpayPlanId: null,
+      currentStart: null, currentEnd: null, cancelAtCycleEnd: false,
+      scheduledChange: null, lastEventId: null, lastEventAt: null, updatedAt: now,
+    }
+    return { next: { ...base, supersededSubscriptions: supersede(base.supersededSubscriptions, subscriptionId, 'retire_pending', now) }, result: 'recorded' }
   }, retry)
-  return written
+  return result
 }
 
 /**

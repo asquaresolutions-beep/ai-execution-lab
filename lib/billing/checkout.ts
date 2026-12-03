@@ -139,14 +139,24 @@ export async function runCheckout(store: DocumentStore, req: CheckoutRequest, po
   try {
     await ports.persistPending({ id: created.id, customerId: created.customerId ?? null, expectPrevious })
   } catch (err) {
+    // CodeRabbit R2-10: if the record already holds THIS checkout, the write landed (its response
+    // was lost): it is published — never cancel it; this request is the winner.
+    let stored: Subscription | null = null
+    try { stored = await readThrowing(store, req.uid) } catch { stored = null }
+    if (stored?.razorpaySubscriptionId === created.id) {
+      return { status: 200, body: { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl } }
+    }
     // Loser (or a failed write): this request's checkout URL is NEVER returned. Retire the
     // subscription it just created at Razorpay; if that cannot be confirmed, record it as
-    // 'retire_pending' (blocks new checkouts; the cron retries).
+    // 'retire_pending' (blocks new checkouts; the cron retries) — even when no record exists yet.
     const ret = await retireUnpaidCheckout(created.id, retirement, req.uid)
     let review: string | undefined
     if (ret.status !== 'retired') {
       review = ret.status === 'paid' ? `losing checkout ${created.id} was paid` : `losing checkout ${created.id} not confirmed cancelled (${ret.reason})`
-      try { await markRetirePending(store, req.uid, created.id, now, ports.retry) } catch { review += '; retire_pending not recorded' }
+      try {
+        const m = await markRetirePending(store, req.uid, created.id, now, ports.retry)
+        if (m === 'is_current') review += '; it is the stored subscription'
+      } catch { review += '; retire_pending NOT recorded (store unavailable) — its events are those of an unknown subscription (deferred + flagged)' }
     }
     if (err instanceof SubscriptionConflictError) return { ...retryable(409, err.code), ...(review ? { review } : {}) }
     if (review) (err as { review?: string }).review = review
