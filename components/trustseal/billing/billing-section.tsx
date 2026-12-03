@@ -100,15 +100,16 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
     setBusy(true)
     try {
       const r = await fetch('/api/trustseal/billing/reactivate', { method: 'POST', headers: { Authorization: `Bearer ${user.idToken}` } })
-      const data = (await r.json()) as { shortUrl?: string; error?: string }
+      const data = (await r.json()) as { shortUrl?: string; error?: string; ok?: boolean; reactivated?: boolean }
       if (data.shortUrl) { window.location.href = data.shortUrl; return } // re-checkout
+      if (data.ok && data.reactivated) { await load(); return } // already reactivated: refresh the status
       setError(data.error || 'reactivate failed')
     } catch {
       setError('reactivate failed')
     } finally {
       setBusy(false)
     }
-  }, [user?.idToken, busy])
+  }, [user?.idToken, busy, load])
 
   if (!user) return null
 

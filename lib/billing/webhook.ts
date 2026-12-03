@@ -557,6 +557,8 @@ export interface RazorpaySnapshot {
   operationId?: string | null
   /** Razorpay `paid_count` — number of successful charges; null/undefined when unknown. */
   paidCount?: number | null
+  /** Razorpay `short_url` (hosted authorisation/checkout link); null/undefined when absent. */
+  shortUrl?: string | null
 }
 
 // Razorpay subscription status → our SubscriptionStatus. Unknown → null (skip,
@@ -651,7 +653,13 @@ export function reconcileSubscription(
 export type ReplacementDecision =
   | { kind: 'adopt'; next: Subscription }
   | { kind: 'wait'; reason: 'not_paid_yet' | 'charge_pending' | 'unknown_status' | 'halted_unpaid' }
-  | { kind: 'abandon'; next: Subscription; reason: 'ended_unpaid' | 'expired_unpaid' }
+  /** Ended at Razorpay (cancelled/expired/completed) and unpaid: provider-confirmed, retire locally. */
+  | { kind: 'abandon'; next: Subscription; reason: 'ended_unpaid' }
+  /**
+   * Past the local TTL but still OPEN at Razorpay: it must first be retired AT RAZORPAY
+   * (verified unpaid, cancelled, re-read) — the caller commits `next` only after that.
+   */
+  | { kind: 'retire'; next: Subscription; reason: 'expired_unpaid' }
   | { kind: 'mismatch'; reason: 'subscription' | 'account' | 'operation' | 'plan' | 'no_intent' }
 
 /** Razorpay statuses that END a subscription for good (halted is NOT one: it can return to active). */
@@ -696,17 +704,15 @@ export function reconcileReplacement(local: Subscription, snap: RazorpaySnapshot
       }),
     }
   }
-  const abandon = (reason: 'ended_unpaid' | 'expired_unpaid'): ReplacementDecision => ({
-    kind: 'abandon',
-    reason,
-    next: {
-      ...local,
-      replacementIntent: null,
-      supersededSubscriptions: supersede(local.supersededSubscriptions, intent.razorpaySubscriptionId, 'abandoned_replacement', now),
-    },
-  })
-  if (RZ_ENDED.has(snap.status)) return abandon('ended_unpaid')
+  const cleared: Subscription = {
+    ...local,
+    replacementIntent: null,
+    supersededSubscriptions: supersede(local.supersededSubscriptions, intent.razorpaySubscriptionId, 'abandoned_replacement', now),
+  }
+  // An unpaid status without a reliable paid_count is never treated as "ended unpaid".
+  if (typeof snap.paidCount !== 'number' && snap.status !== 'created') return { kind: 'wait', reason: 'unknown_status' }
+  if (RZ_ENDED.has(snap.status)) return { kind: 'abandon', reason: 'ended_unpaid', next: cleared }
   if (snap.status === 'halted') return { kind: 'wait', reason: 'halted_unpaid' } // may still recover to active
-  if (now - intent.createdAt >= REPLACEMENT_TTL_MS) return abandon('expired_unpaid')
+  if (now - intent.createdAt >= REPLACEMENT_TTL_MS) return { kind: 'retire', reason: 'expired_unpaid', next: cleared }
   return { kind: 'wait', reason: snap.status === 'pending' ? 'charge_pending' : 'not_paid_yet' }
 }

@@ -159,8 +159,13 @@ ok('vercel: billing-reconcile cron scheduled', vercel.crons.some((c) => c.path =
 // Durable: the reconcile path is READ-ONLY — the service + cron never create or
 // cancel subscriptions (B3 owns those writes, elsewhere).
 const reconcileSrc = read('lib/billing/reconcile.ts')
-ok('scope: reconcile service never creates/cancels subscriptions', !/createSubscription|cancelSubscription/.test(reconcileSrc))
-ok('scope: reconcile cron never creates/cancels subscriptions', !/createSubscription|cancelSubscription/.test(cron))
+// Owner decision 3 Dec 2026 (CodeRabbit 8cd2e60 I8): reconcile may retire an UNPAID checkout at
+// Razorpay — but only through lib/billing/retirement.ts (verified unpaid + unauthenticated,
+// cancelled, re-read). It still never CREATES a subscription and never calls cancel directly.
+ok('scope: reconcile service never creates subscriptions', !/createSubscription/.test(reconcileSrc))
+ok('scope: reconcile service never cancels directly — only via the verified retirement helper', !/cancelSubscription\(|\.cancel\(/.test(reconcileSrc) && /retireUnpaidCheckout\(/.test(reconcileSrc))
+ok('scope: reconcile cron never creates subscriptions', !/createSubscription/.test(cron))
+ok('scope: reconcile cron never calls cancel itself (passes it to the retirement port only)', !/cancelSubscription\(/.test(cron) && /cancel: cancelSubscription/.test(cron))
 
 console.log(`\nBilling B2.3 reconciliation tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

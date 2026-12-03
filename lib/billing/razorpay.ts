@@ -53,6 +53,7 @@ export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise
     cancelAtCycleEnd: typeof cace === 'boolean' ? cace : cace === 1 ? true : cace === 0 ? false : null,
     operationId: notes ? str(notes.op) : null,
     paidCount: typeof j.paid_count === 'number' ? j.paid_count : null,
+    shortUrl: str(j.short_url), // documented on GET /subscriptions/:id
   }
 }
 
@@ -160,6 +161,13 @@ function authHeader(): string | null {
   return 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64')
 }
 
+/** Authorisation window for every new checkout (owner decision 3 Dec 2026: 48 hours). */
+export const CHECKOUT_AUTH_WINDOW_SEC = 48 * 60 * 60
+/** `expire_by` (UNIX seconds) for a checkout created at server time `nowMs`. */
+export function checkoutExpireBy(nowMs: number): number {
+  return Math.floor(nowMs / 1000) + CHECKOUT_AUTH_WINDOW_SEC
+}
+
 export interface CreatedSubscription {
   id: string
   status: string
@@ -174,17 +182,21 @@ export interface CreatedSubscription {
  * Returns null on missing config / non-OK / error (caller maps to 5xx). Does NOT
  * grant entitlement — that happens only when the activation webhook lands.
  */
-export async function createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId?: string }): Promise<CreatedSubscription | null> {
+export async function createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId?: string; expireBySec?: number }): Promise<CreatedSubscription | null> {
   const auth = authHeader()
   if (!auth || !opts.planId || !opts.uid) return null
   // CR-2: Razorpay documents no idempotency key for subscription creation, so the
   // reactivation flow stamps its own operation id into notes.op (≤15 notes allowed):
   // webhooks then carry it (correlation before the id is stored locally) and a create
   // whose response was lost can be FOUND by listing instead of creating a duplicate.
+  // CodeRabbit 8cd2e60 I8: every checkout gets a documented authorisation deadline
+  // (`expire_by`, UNIX seconds) of CHECKOUT_AUTH_WINDOW_SEC — a forgotten link does not stay
+  // payable indefinitely. (Retirement never relies on it alone: see lib/billing/retirement.ts.)
   const body = JSON.stringify({
     plan_id: opts.planId,
     total_count: opts.totalCount,
     customer_notify: 1,
+    expire_by: opts.expireBySec ?? checkoutExpireBy(Date.now()),
     notes: opts.operationId ? { uid: opts.uid, op: opts.operationId } : { uid: opts.uid },
   })
   let res: Response
@@ -223,6 +235,7 @@ export async function updateSubscriptionPlan(subscriptionId: string, planId: str
       headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ plan_id: planId, schedule_change_at: 'now', customer_notify: 1 }),
       cache: 'no-store',
+      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
     })
     return res.ok
   } catch {
@@ -234,6 +247,8 @@ export async function updateSubscriptionPlan(subscriptionId: string, planId: str
  * POST /subscriptions/:id/cancel — request cancellation (default: at cycle end).
  * Server-authoritative: the local state changes only when the resulting
  * subscription.cancelled webhook is processed. Returns false on any failure.
+ * NOTE: `true` from here is never treated as proof of cancellation by the retirement
+ * flow — it always re-reads the subscription (lib/billing/retirement.ts).
  */
 export async function cancelSubscription(subscriptionId: string, atCycleEnd = true): Promise<boolean> {
   const auth = authHeader()
@@ -244,6 +259,7 @@ export async function cancelSubscription(subscriptionId: string, atCycleEnd = tr
       headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ cancel_at_cycle_end: atCycleEnd ? 1 : 0 }),
       cache: 'no-store',
+      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
     })
     return res.ok
   } catch {

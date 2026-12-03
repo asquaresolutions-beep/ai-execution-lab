@@ -19,7 +19,7 @@ import { NextResponse } from 'next/server'
 import { randomUUID } from 'node:crypto'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
-import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation } from '@/lib/billing/razorpay'
+import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
 import { isRazorpayConfigured } from '@/lib/billing/plans'
 import { runReactivation } from '@/lib/billing/reactivation'
 
@@ -36,6 +36,8 @@ export async function POST(req: Request) {
     createSubscription,
     fetchSnapshot: fetchSubscriptionSnapshot,
     findByOperation: findSubscriptionByOperation,
+    // used only to retire a replacement verified unpaid + unauthenticated (lib/billing/retirement.ts)
+    cancelSubscription,
     newOperationId: () => randomUUID(),
     now: () => Date.now(),
   })

@@ -10,6 +10,8 @@ import { processSubscriptionEvent, createPendingSubscription, casMutateSubscript
 import { reconcileAccount } from '../lib/billing/reconcile.ts'
 import { runReactivation } from '../lib/billing/reactivation.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
+import { retireUnpaidCheckout } from '../lib/billing/retirement.ts'
+import { createSubscription, checkoutExpireBy, CHECKOUT_AUTH_WINDOW_SEC } from '../lib/billing/razorpay.ts'
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -38,10 +40,10 @@ function fakeRazorpay() {
   const subs = new Map(); let seq = 0
   const rz = {
     subs, calls: { create: 0, fetch: 0, find: 0, cancel: 0 }, timeoutNextCreate: false, fetchFails: false, cancelFails: false, onCancel: null,
-    async createSubscription({ planId, uid, totalCount, operationId, expireBy }) {
+    async createSubscription({ planId, uid, totalCount, operationId, expireBySec }) {
       rz.calls.create++; await yieldTicks(1)
       const id = `sub_syn_new_${++seq}`
-      subs.set(id, { id, plan_id: planId, status: 'created', paid_count: 0, total_count: totalCount, notes: operationId ? { uid, op: operationId } : { uid }, short_url: `https://checkout.example.test/${id}`, current_start: null, current_end: null, expire_by: expireBy ?? null })
+      subs.set(id, { id, plan_id: planId, status: 'created', paid_count: 0, total_count: totalCount, notes: operationId ? { uid, op: operationId } : { uid }, short_url: `https://checkout.example.test/${id}`, current_start: null, current_end: null, expire_by: expireBySec ?? null })
       if (rz.timeoutNextCreate) { rz.timeoutNextCreate = false; return null }
       return { id, shortUrl: subs.get(id).short_url, planId, status: 'created', customerId: null }
     },
@@ -129,6 +131,100 @@ const either = (rz, old) => async (id) => (id === 'sub_OLD' ? old(id) : rz.fetch
   rz2.set('sub_syn_new_1', { status: 'halted', paid_count: 1, current_start: MS(T + 4 * DAY), current_end: MS(T + 34 * DAY) })
   const r2 = await reconcileAccount(s2, either(rz2, oldSnap('active', T + 30 * DAY)), UID, MS(T + 7 * DAY), RESOLVE, FAST, { finder: rz2.findByOperation })
   ok('I11: reconcile on a halted + PAID snapshot → adopted', r2.replacement === 'adopted' && (await getSub(s2)).razorpaySubscriptionId === 'sub_syn_new_1')
+}
+
+// ═══════════ C2 · retire unpaid checkouts only after provider verification (I8, I2, M13) ═══════════
+{
+  // retireUnpaidCheckout: every branch
+  const rz = fakeRazorpay()
+  const mk = (patch) => { const id = `sub_syn_ret_${rz.subs.size + 1}`; rz.subs.set(id, { id, plan_id: PLAN, status: 'created', paid_count: 0, notes: { uid: UID }, short_url: null, current_start: null, current_end: null, ...patch }); return id }
+  const P = { fetchSnapshot: rz.fetchSnapshot, cancelSubscription: (id, cae) => { rz.lastCae = cae; return rz.cancelSubscription(id) } }
+  const a = mk({}); const ra = await retireUnpaidCheckout(a, P, UID)
+  ok('I8 retire: created + unpaid → cancelled at Razorpay with cancel_at_cycle_end=false, re-read → retired', ra.status === 'retired' && ra.cancelledNow === true && rz.lastCae === false && rz.subs.get(a).status === 'cancelled')
+  const c0 = rz.calls.cancel
+  const b = mk({ status: 'authenticated' }); const rb = await retireUnpaidCheckout(b, P, UID)
+  ok('I8 retire: authenticated (customer mid-authorisation) → unresolved, NOT cancelled', rb.status === 'unresolved' && rb.reason === 'authenticated' && rz.calls.cancel === c0)
+  const c = mk({ status: 'active', paid_count: 1 }); const rc = await retireUnpaidCheckout(c, P, UID)
+  ok('I8 retire: paid → "paid" (never retired, never cancelled)', rc.status === 'paid' && rz.calls.cancel === c0 && rz.subs.get(c).status === 'active')
+  const d = mk({ status: 'cancelled' }); const rd = await retireUnpaidCheckout(d, P, UID)
+  ok('I8 retire: already ended + unpaid → retired without a cancel call', rd.status === 'retired' && rd.cancelledNow === false && rz.calls.cancel === c0)
+  const e = mk({ status: 'cancelled', paid_count: undefined }); const re = await retireUnpaidCheckout(e, P, UID)
+  ok('I8 retire: ended with paid_count unknown → unresolved (potentially paid)', re.status === 'unresolved' && re.reason === 'paid_count_unknown')
+  const f = mk({}); rz.cancelFails = true; const rf = await retireUnpaidCheckout(f, P, UID); rz.cancelFails = false
+  ok('I8 retire: cancel fails → unresolved (cancel_failed), still open', rf.status === 'unresolved' && rf.reason === 'cancel_failed' && rz.subs.get(f).status === 'created')
+  const g = mk({}); rz.onCancel = async (id) => { rz.pay(id, T + 5) } // a payment races the cancellation
+  const rg = await retireUnpaidCheckout(g, P, UID); rz.onCancel = null
+  ok('I8 retire: payment races the cancel → "paid" (the payment is never discarded)', rg.status === 'paid' && rg.snapshot.paidCount === 1)
+  const h = mk({}); const okNoEnd = { fetchSnapshot: rz.fetchSnapshot, cancelSubscription: async () => true } // claims success, nothing changes
+  const rh = await retireUnpaidCheckout(h, okNoEnd, UID)
+  ok('I8 retire: cancel "succeeds" but the re-read is not ended → unresolved (response alone never trusted)', rh.status === 'unresolved' && rh.reason === 'not_ended_after_cancel')
+  rz.fetchFails = true; const ri = await retireUnpaidCheckout(mk({}), P, UID); rz.fetchFails = false
+  ok('I8 retire: read fails → unresolved, nothing cancelled', ri.status === 'unresolved' && ri.reason === 'fetch_failed')
+  const j = mk({ notes: { uid: 'user_syn_OTHER' } }); const rj = await retireUnpaidCheckout(j, P, UID)
+  ok("I8 retire: another account's subscription → unresolved (identity), never cancelled", rj.status === 'unresolved' && rj.reason === 'identity_mismatch' && rz.subs.get(j).status === 'created')
+}
+{
+  // expire_by: 48 h authorisation window on every create (real client, mocked fetch)
+  process.env.RAZORPAY_KEY_ID = 'synthetic_key_id_r2'; process.env.RAZORPAY_KEY_SECRET = 'synthetic_secret_r2'
+  const real = globalThis.fetch; const bodies = []
+  globalThis.fetch = async (url, init) => { bodies.push(JSON.parse(init.body)); return new Response(JSON.stringify({ id: 'sub_syn_x', status: 'created', short_url: 'https://checkout.example.test/x' }), { status: 200 }) }
+  const t0 = Date.now()
+  await createSubscription({ planId: PLAN, uid: UID, totalCount: 12 })
+  await createSubscription({ planId: PLAN, uid: UID, totalCount: 12, operationId: 'op_syn_e', expireBySec: checkoutExpireBy(MS(T)) })
+  globalThis.fetch = real
+  ok('I8 expire_by: default = now + 48 h (UNIX seconds)', CHECKOUT_AUTH_WINDOW_SEC === 172800 && Math.abs(bodies[0].expire_by - (Math.floor(t0 / 1000) + 172800)) <= 5)
+  ok('I8 expire_by: explicit value is sent verbatim', bodies[1].expire_by === T + 172800)
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay()
+  await runReactivation(s, UID, ports(rz, { now: MS(T + 3 * DAY) }))
+  ok('I8 expire_by: /reactivate creates with expire_by = intent time + 48 h', rz.subs.get('sub_syn_new_1').expire_by === T + 3 * DAY + 172800)
+}
+{
+  // reconcile TTL retirement: cancel failure keeps the intent (flagged); a racing payment is adopted
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  const atTtl = MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + MIN
+  rz.cancelFails = true
+  const r1 = await reconcileAccount(s, either(rz, oldSnap('cancelled', T + 30 * DAY, false)), UID, atTtl, RESOLVE, FAST, { finder: rz.findByOperation, cancel: rz.cancelSubscription })
+  const d1 = await getSub(s)
+  ok('I8 reconcile: TTL + cancel failure → retire_unresolved, intent kept, old subscription NOT healed', r1.replacement === 'retire_unresolved' && r1.skipped === 'replacement_unknown' && d1.replacementIntent?.razorpaySubscriptionId === 'sub_syn_new_1' && d1.status === 'active')
+  rz.cancelFails = false
+  rz.onCancel = async (id) => { rz.pay(id, T + 10 * DAY) }
+  const r2 = await reconcileAccount(s, either(rz, oldSnap('cancelled', T + 30 * DAY, false)), UID, atTtl + MIN, RESOLVE, FAST, { finder: rz.findByOperation, cancel: rz.cancelSubscription })
+  rz.onCancel = null
+  const d2 = await getSub(s)
+  ok('I8 reconcile: a payment racing the TTL cancellation is ADOPTED (never discarded)', r2.replacement === 'adopted' && d2.razorpaySubscriptionId === 'sub_syn_new_1' && entitled(d2, MS(T + 31 * DAY)))
+  // /reactivate on an expired replacement whose retirement is unresolved → 503, no create
+  const s3 = await cancelScheduledAccount(); const rz3 = fakeRazorpay(); const c3 = { now: MS(T + 3 * DAY) }
+  await runReactivation(s3, UID, ports(rz3, c3))
+  c3.now += REPLACEMENT_TTL_MS + MIN; rz3.cancelFails = true
+  const res = await runReactivation(s3, UID, ports(rz3, c3))
+  ok('I8 /reactivate: expired replacement not retirable yet → 503 retryable, no second create', res.status === 503 && res.body.retryable === true && rz3.calls.create === 1)
+}
+{
+  // I2: replacement id known (correlated) but no stored link → the snapshot's short_url is returned
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  rz.timeoutNextCreate = true
+  await runReactivation(s, UID, ports(rz, clock))
+  const op = (await getSub(s)).replacementIntent.operationId
+  await ingest(s, evt('subscription.authenticated', 'i2_auth', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 30, op }))
+  clock.now += 3 * MIN
+  const r = await runReactivation(s, UID, ports(rz, clock))
+  ok('I2: waiting replacement with no stored link → its Razorpay short_url is returned', r.status === 200 && r.body.pending === true && r.body.shortUrl === 'https://checkout.example.test/sub_syn_new_1' && rz.calls.create === 1)
+  rz.set('sub_syn_new_1', { short_url: null })
+  const r2 = await runReactivation(s, UID, ports(rz, clock))
+  ok('I2: no link anywhere → 409 checkout_unavailable (retryable), never ok:true with a null link', r2.status === 409 && r2.body.error === 'checkout_unavailable' && r2.body.retryable === true)
+}
+{
+  // M13: the replacement is adopted between the reconcile check and the response
+  const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  const op = (await getSub(s)).replacementIntent.operationId
+  const origGet = s.get.bind(s); let n = 0
+  s.get = async (c, id) => { if (c === SUBSCRIPTIONS && ++n === 2) await ingest(s, evt('subscription.activated', 'm13_act', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 60, op, current_end: T + 33 * DAY })); return origGet(c, id) }
+  clock.now += MIN
+  const r = await runReactivation(s, UID, ports(rz, clock))
+  s.get = origGet
+  ok('M13: adopted meanwhile → reactivated:true with the adopted id (not pending/null)', r.status === 200 && r.body.reactivated === true && r.body.subscriptionId === 'sub_syn_new_1')
 }
 
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)

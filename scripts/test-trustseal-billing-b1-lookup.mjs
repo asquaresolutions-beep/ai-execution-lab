@@ -355,7 +355,7 @@ const reactPorts = (rz, clock) => {
   const rec = read('lib/billing/reconcile.ts')
   const nf = rec.indexOf("found?.status === 'not_found'"), clr = rec.indexOf('clearReplacementIntent(store'), inc = rec.indexOf("'lookup_incomplete'")
   ok('static: reconcile clears a creating intent only inside the conclusive not_found branch', nf > 0 && clr > nf && inc > clr && (rec.match(/clearReplacementIntent\(store/g) || []).length === 1)
-  ok('static: reactivation maps an unknown replacement to a retryable 503', /case 'unknown':[\s\S]{0,300}status: 503, body: \{ error: 'replacement_status_unknown', retryable: true \}/.test(read('lib/billing/reactivation.ts')))
+  ok('static: reactivation maps an unknown replacement to a retryable 503', /case 'unknown':[\s\S]{0,700}status: 503, body: \{ error: 'replacement_status_unknown', retryable: true \}/.test(read('lib/billing/reactivation.ts')))
 }
 
 globalThis.fetch = realFetch

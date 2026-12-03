@@ -61,6 +61,8 @@ function fakeRazorpay() {
     },
     pay(id, startSec) { const r = subs.get(id); r.status = 'active'; r.paid_count = 1; r.current_start = MS(startSec); r.current_end = MS(startSec + 30 * DAY) },
     set(id, patch) { Object.assign(subs.get(id), patch) },
+    // cancel at Razorpay: only an unpaid 'created' subscription ends (synthetic)
+    async cancelSubscription(id) { rz.calls.cancel = (rz.calls.cancel ?? 0) + 1; const r = subs.get(id); if (r && r.status === 'created' && r.paid_count === 0) { r.status = 'cancelled'; return true } return false },
   }
   return rz
 }
@@ -310,8 +312,12 @@ async function cancelScheduledAccount(tier = 'pro', plan = 'plan_syn_pro_m') {
   ok('an abandoned replacement can never be adopted later (its payment is kept + flagged, X1)', lateAct.decision === 'superseded_payment' && lateAct.deferred === true && isReviewDecision(lateAct.decision) && (await getSub(s)).razorpaySubscriptionId === 'sub_OLD')
   const s2 = await cancelScheduledAccount(); const rz2 = fakeRazorpay(); const c2 = { now: MS(T + 3 * DAY) }
   await runReactivation(s2, UID, ports(rz2, c2))
-  const r = await reconcileAccount(s2, rz2.fetchSnapshot, UID, MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + 1000, RESOLVE, FAST, { finder: rz2.findByOperation })
-  ok('reconcile: unpaid replacement past its TTL → abandoned (documented terminal outcome)', r.replacement === 'abandoned' && (await getSub(s2)).replacementIntent === null)
+  // CodeRabbit 8cd2e60 I8 (owner decision 3 Dec): an OPEN replacement past its TTL is retired at
+  // Razorpay first (verified unpaid, cancelled, re-read) — never just forgotten locally.
+  const r0 = await reconcileAccount(s2, rz2.fetchSnapshot, UID, MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + 1000, RESOLVE, FAST, { finder: rz2.findByOperation })
+  ok('reconcile: past TTL WITHOUT a cancel port → retire_unresolved, intent kept, still payable checkout never forgotten', r0.replacement === 'retire_unresolved' && (await getSub(s2)).replacementIntent?.razorpaySubscriptionId === 'sub_syn_new_1')
+  const r = await reconcileAccount(s2, rz2.fetchSnapshot, UID, MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + 1000, RESOLVE, FAST, { finder: rz2.findByOperation, cancel: rz2.cancelSubscription })
+  ok('reconcile: unpaid replacement past its TTL → cancelled at Razorpay, then abandoned (documented terminal outcome)', r.replacement === 'abandoned' && (await getSub(s2)).replacementIntent === null && rz2.subs.get('sub_syn_new_1').status === 'cancelled')
 }
 
 // ══ CR-3 #11: replacement-intent persistence races a webhook for the old subscription ══

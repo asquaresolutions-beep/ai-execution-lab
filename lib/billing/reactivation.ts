@@ -28,13 +28,16 @@ import type { RazorpaySnapshot } from './webhook.ts'
 import { beginReplacementIntent, attachReplacementSubscription, processDeferredEvents } from './writer.ts'
 import type { RetryOptions } from './writer.ts'
 import { reconcileReplacementIntent } from './reconcile.ts'
+import { checkoutExpireBy } from './razorpay.ts'
 import type { FindResult } from './reconcile.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 
 export interface ReactivationPorts {
-  createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId: string }): Promise<{ id: string; shortUrl: string | null } | null>
+  createSubscription(opts: { planId: string; uid: string; totalCount: number; operationId: string; expireBySec?: number }): Promise<{ id: string; shortUrl: string | null } | null>
   fetchSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null>
   findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number }): Promise<FindResult>
+  /** Cancel at Razorpay (used only to retire a verified-unpaid replacement past its TTL). */
+  cancelSubscription?(subscriptionId: string, atCycleEnd: boolean): Promise<boolean>
   newOperationId(): string
   now(): number
   env?: Record<string, string | undefined>
@@ -48,21 +51,32 @@ export interface ReactivationResponse {
 
 /** Resolve an EXISTING intent. Returns a response, or null when it ended and a new one may be created. */
 async function resumeIntent(store: DocumentStore, uid: string, ports: ReactivationPorts, now: number): Promise<ReactivationResponse | null> {
-  const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, uid, now, ports.findByOperation, ports.retry)
+  const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription }, ports.retry)
   switch (r.outcome) {
     case 'adopted':
     case 'adopted_elsewhere':
       return { status: 200, body: { ok: true, reactivated: true, subscriptionId: r.replacementId ?? null } }
     case 'waiting': {
       // Same subscription, still unpaid: hand back ITS checkout (no second subscription).
-      const intent = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data?.replacementIntent ?? null
-      return { status: 200, body: { ok: true, pending: true, subscriptionId: intent?.razorpaySubscriptionId ?? null, shortUrl: intent?.shortUrl ?? null } }
+      // Re-read (CodeRabbit M13): a webhook may have adopted it meanwhile, or another intent
+      // may own the account now. Never answer ok with no usable link (CodeRabbit I2).
+      const cur = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
+      if (r.replacementId && cur?.razorpaySubscriptionId === r.replacementId) {
+        return { status: 200, body: { ok: true, reactivated: true, subscriptionId: r.replacementId } }
+      }
+      const intent = cur?.replacementIntent ?? null
+      if (!intent || intent.razorpaySubscriptionId !== r.replacementId) return { status: 409, body: { error: 'reactivation_changed', retryable: true } }
+      const shortUrl = intent.shortUrl ?? r.checkoutUrl ?? null
+      if (!shortUrl) return { status: 409, body: { error: 'checkout_unavailable', retryable: true } }
+      return { status: 200, body: { ok: true, pending: true, subscriptionId: intent.razorpaySubscriptionId, shortUrl } }
     }
     case 'in_flight':
       return { status: 409, body: { error: 'reactivation_in_progress', retryable: true } }
     case 'unknown':
-      // lookup inconclusive (incomplete search, Razorpay error/timeout, malformed response)
-      // or replacement fetch failed: retry later — never create another subscription (B1)
+    case 'retire_unresolved':
+      // lookup inconclusive (incomplete search, Razorpay error/timeout, malformed response),
+      // replacement fetch failed, or an expired replacement could not be retired at Razorpay
+      // yet: retry later — never create another subscription (B1, CodeRabbit I8)
       return { status: 503, body: { error: 'replacement_status_unknown', retryable: true } }
     case 'mismatch':
       return { status: 409, body: { error: 'reactivation_review', reason: r.reason ?? null } }
@@ -106,8 +120,9 @@ export async function runReactivation(store: DocumentStore, uid: string, ports: 
     return { status: 409, body: { error: begun.reason } }
   }
 
-  // 3. create the replacement in Razorpay, stamped with notes.op = operationId
-  const created = await ports.createSubscription({ planId, uid, totalCount: opt.totalCount, operationId })
+  // 3. create the replacement in Razorpay, stamped with notes.op = operationId and a 48 h
+  //    authorisation deadline (expire_by; CodeRabbit I8)
+  const created = await ports.createSubscription({ planId, uid, totalCount: opt.totalCount, operationId, expireBySec: checkoutExpireBy(now) })
   if (!created) {
     // Outcome unknown (error / timeout): the intent stays 'creating'. A retry or the daily
     // reconcile FINDS it by operation id — never a blind second create.
