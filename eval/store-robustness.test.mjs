@@ -116,6 +116,15 @@ test('O3: concurrent cold loads never drop a committed write (file mode, 20 runs
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('O3 (deterministic): the store file is loaded exactly ONCE for all callers', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-store-o3b-'))
+  try {
+    const file = path.join(dir, 's.json')
+    fs.writeFileSync(file, JSON.stringify({ c: { seed: { id: 'seed', v: 0 } } }))
+    assert.deepEqual(runFileMode('single-load', file), { fileReads: 1, visible: true })
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('M7: a commit whose file write fails is NOT visible (never acknowledged as a duplicate later)', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-store-m7-'))
   try {
