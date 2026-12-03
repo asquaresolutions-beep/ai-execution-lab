@@ -271,7 +271,11 @@ export const REPLACEMENT_LOOKUP_BEFORE_MS = 10 * 60 * 1000
 export const REPLACEMENT_LOOKUP_AFTER_MS = 15 * 60 * 1000
 
 // ── Superseded subscriptions (CR-2) ───────────────────────────────
-/** PURE: add `id` to a superseded list (deduped, newest last, capped). */
+/**
+ * PURE: add `id` to a superseded list (deduped, newest last). The cap applies to RESOLVED
+ * entries only: a 'retire_pending' entry (unpaid checkout not yet confirmed cancelled at
+ * Razorpay) is never dropped — it blocks new checkouts until it is resolved.
+ */
 export function supersede(
   list: SupersededSubscription[] | undefined,
   id: string | null,
@@ -280,7 +284,14 @@ export function supersede(
 ): SupersededSubscription[] {
   const base = (list ?? []).filter((x) => x.razorpaySubscriptionId !== id)
   if (!id) return list ?? []
-  return [...base, { razorpaySubscriptionId: id, kind, at }].slice(-SUPERSEDED_CAP)
+  const next = [...base, { razorpaySubscriptionId: id, kind, at }]
+  const keep = new Set(next.filter((x) => x.kind !== 'retire_pending').slice(-SUPERSEDED_CAP))
+  return next.filter((x) => x.kind === 'retire_pending' || keep.has(x))
+}
+
+/** PURE: unpaid checkouts of this account whose retirement at Razorpay is not yet confirmed. */
+export function retirePendingIds(current: Subscription | null | undefined): string[] {
+  return (current?.supersededSubscriptions ?? []).filter((x) => x.kind === 'retire_pending').map((x) => x.razorpaySubscriptionId)
 }
 
 /** PURE: has this account explicitly moved away from subscription `id`? */

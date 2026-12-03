@@ -80,7 +80,13 @@ export interface ReplacementIntent {
   updatedAt: number
 }
 
-export type SupersededKind = 'unpaid_checkout' | 'ended' | 'replaced' | 'abandoned_replacement'
+/**
+ * 'retire_pending' (CodeRabbit 8cd2e60 I4): an UNPAID checkout this account moved away from
+ * whose cancellation at Razorpay is not yet confirmed. It blocks new checkouts, is retried by
+ * the reconcile cron, is never dropped by the cap, and becomes 'unpaid_checkout' once
+ * Razorpay confirms it ended unpaid.
+ */
+export type SupersededKind = 'unpaid_checkout' | 'ended' | 'replaced' | 'abandoned_replacement' | 'retire_pending'
 export interface SupersededSubscription {
   razorpaySubscriptionId: string
   kind: SupersededKind

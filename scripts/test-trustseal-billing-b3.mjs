@@ -88,7 +88,8 @@ ok('subscribe: requires configured Razorpay key (live OR test), else 503', /isRa
 ok('subscribe: stamps notes.uid (createSubscription with uid)', /createSubscription\(\{ planId, uid: user\.uid/.test(sub))
 ok('subscribe: stores subscription reference', /createPendingSubscription\(/.test(sub))
 ok('subscribe: server-authoritative (blocks double-subscribe when entitled)', /getEntitlement\(user\.uid\)/.test(sub) && /already_subscribed/.test(sub))
-ok('subscribe: returns hosted-checkout short_url', /shortUrl: created\.shortUrl/.test(sub))
+// CodeRabbit 8cd2e60: the winner's short_url is produced by lib/billing/checkout.ts and passed through by the route
+ok('subscribe: returns hosted-checkout short_url', /shortUrl: created\.shortUrl/.test(read('lib/billing/checkout.ts')) && /result\.body\.shortUrl/.test(sub))
 ok('subscribe: does NOT grant entitlement locally (no status active write)', !/status: 'active'/.test(sub))
 
 // ── /status + /cancel routes ──────────────────────────────────────

@@ -295,7 +295,14 @@ async function cancelScheduledAccount(tier = 'pro', plan = 'plan_syn_pro_m') {
   let code = null
   try { await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_dup', razorpayPlanId: 'plan_syn_pro_m', plan: 'pro' }, MS(T + 3 * DAY) + 1000) } catch (e) { code = e instanceof SubscriptionConflictError ? e.code : 'other' }
   ok('subscribe: second checkout refused while a fresh reactivation intent exists', code === 'reactivation_pending')
-  ok('subscribe route: refuses before creating anything in Razorpay', /hasFreshReplacementIntent\(await getSubscription\(user\.uid\), Date\.now\(\)\)/.test(read('app/api/trustseal/billing/subscribe/route.ts')) && read('app/api/trustseal/billing/subscribe/route.ts').indexOf('reactivation_pending') < read('app/api/trustseal/billing/subscribe/route.ts').indexOf('createSubscription('))
+  // CodeRabbit 8cd2e60 I3/I4: the decision logic moved to lib/billing/checkout.ts (runCheckout);
+  // the route delegates to it and binds the Razorpay create to the signed-in account.
+  {
+    const route = read('app/api/trustseal/billing/subscribe/route.ts'), co = read('lib/billing/checkout.ts')
+    const iIntent = co.indexOf('if (cur?.replacementIntent) {'), iRefuse = co.indexOf("retryable(409, 'reactivation_pending')"), iCreate = co.indexOf('ports.createSubscription(')
+    ok('subscribe: an open reactivation is resolved (and refused) BEFORE anything is created in Razorpay', iIntent > 0 && iRefuse > iIntent && iCreate > iRefuse)
+    ok('subscribe route: Razorpay create only through runCheckout (bound to the signed-in uid)', route.indexOf('runCheckout(') > 0 && route.indexOf('runCheckout(') < route.indexOf('createSubscription({ planId, uid: user.uid'))
+  }
 }
 
 // ══ replacement ends unpaid · TTL abandonment ══

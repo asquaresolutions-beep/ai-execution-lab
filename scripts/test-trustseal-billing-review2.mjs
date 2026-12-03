@@ -4,7 +4,7 @@
 // Synthetic ids only; fake store + synthetic Razorpay; no network, no Firestore, no Razorpay.
 // Requires Node ≥ 22.6 (--experimental-strip-types).
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-review2.mjs
-import { makeFakeStore, yieldTicks } from './lib/billing-test-store.mjs'
+import { makeFakeStore, yieldTicks, barrier } from './lib/billing-test-store.mjs'
 import { parseRazorpayEvent, isReviewDecision, REPLACEMENT_TTL_MS } from '../lib/billing/webhook.ts'
 import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription, beginReplacementIntent } from '../lib/billing/writer.ts'
 import { reconcileAccount } from '../lib/billing/reconcile.ts'
@@ -12,6 +12,7 @@ import { runReactivation } from '../lib/billing/reactivation.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
 import { retireUnpaidCheckout } from '../lib/billing/retirement.ts'
 import { createSubscription, checkoutExpireBy, CHECKOUT_AUTH_WINDOW_SEC } from '../lib/billing/razorpay.ts'
+import { runCheckout } from '../lib/billing/checkout.ts'
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -225,6 +226,133 @@ const either = (rz, old) => async (id) => (id === 'sub_OLD' ? old(id) : rz.fetch
   const r = await runReactivation(s, UID, ports(rz, clock))
   s.get = origGet
   ok('M13: adopted meanwhile → reactivated:true with the adopted id (not pending/null)', r.status === 200 && r.body.reactivated === true && r.body.subscriptionId === 'sub_syn_new_1')
+}
+
+// ═══════════ C3 · /subscribe: one winner, reuse, no unverified retirement (I3, I4, M12) ═══════════
+const coPorts = (s, rz, clock, { planId = PLAN, tier = 'pro' } = {}) => ({
+  createSubscription: ({ expireBySec }) => rz.createSubscription({ planId, uid: UID, totalCount: 12, expireBySec }),
+  persistPending: ({ id, customerId, expectPrevious }) => createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: id, razorpayPlanId: planId, razorpayCustomerId: customerId, plan: tier }, clock.now, FAST, { expectPrevious }),
+  fetchSnapshot: rz.fetchSnapshot, cancelSubscription: rz.cancelSubscription, findByOperation: rz.findByOperation, now: () => clock.now, retry: FAST,
+})
+const coReq = (planId = PLAN, tier = 'pro') => ({ uid: UID, planId, tier, interval: 'monthly' })
+{
+  // I4: two concurrent requests, both read the same (empty) record → exactly ONE checkout returned
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const b = barrier(2); let n = 2
+  s.hooks.afterRead = async ({ collection }) => { if (collection === SUBSCRIPTIONS && n > 0) { n--; await b() } }
+  const rs = await Promise.all([runCheckout(s, coReq(), coPorts(s, rz, clock)), runCheckout(s, coReq(), coPorts(s, rz, clock))])
+  s.hooks.afterRead = null
+  const win = rs.filter((r) => r.status === 200), lose = rs.filter((r) => r.status === 409)
+  const d = await getSub(s)
+  const loserId = [...rz.subs.keys()].find((id) => id !== d.razorpaySubscriptionId)
+  ok('I4: concurrent double checkout → exactly one 200 with a URL, one 409 checkout_in_progress with NO url', win.length === 1 && lose.length === 1 && win[0].body.shortUrl && !lose[0].body.shortUrl && lose[0].body.error === 'checkout_in_progress')
+  ok('I4: the record holds the winner; the loser was cancelled at Razorpay (verified unpaid)', d.razorpaySubscriptionId === win[0].body.subscriptionId && rz.subs.size === 2 && rz.subs.get(loserId).status === 'cancelled')
+  // sequential: a second request for the same plan REUSES the pending checkout
+  const again = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  ok('I4: a repeated checkout for the same plan reuses the pending checkout (no new Razorpay subscription)', again.status === 200 && again.body.reused === true && again.body.subscriptionId === d.razorpaySubscriptionId && rz.calls.create === 2)
+}
+{
+  // I4: a different plan → the previous unpaid checkout is cancelled at Razorpay FIRST, then replaced
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const first = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  const biz = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
+  const d = await getSub(s)
+  ok('I4: plan switch → previous checkout cancelled at Razorpay, new one returned, old one superseded', biz.status === 200 && rz.subs.get(first.body.subscriptionId).status === 'cancelled' && d.razorpaySubscriptionId === biz.body.subscriptionId && d.plan === 'business' && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === first.body.subscriptionId && x.kind === 'unpaid_checkout'))
+  // previous checkout mid-authorisation → never cancelled, nothing new created
+  rz.set(biz.body.subscriptionId, { status: 'authenticated' })
+  const c0 = rz.calls.create
+  const blocked = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  ok('I4: previous checkout authenticated (customer mid-payment) → 409 checkout_unresolved, not cancelled, nothing created', blocked.status === 409 && blocked.body.error === 'checkout_unresolved' && rz.subs.get(biz.body.subscriptionId).status === 'authenticated' && rz.calls.create === c0)
+  // previous checkout PAID (webhook not in yet) → never replaced
+  rz.set(biz.body.subscriptionId, { status: 'active', paid_count: 1 })
+  const paid = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  ok('I4: previous checkout already paid → 409 checkout_completed, nothing created or cancelled', paid.status === 409 && paid.body.error === 'checkout_completed' && rz.calls.create === c0)
+}
+{
+  // I4: the loser's cancellation cannot be confirmed → retire_pending recorded, new checkouts blocked, cron-style retry clears it
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const b = barrier(2); let n = 2
+  s.hooks.afterRead = async ({ collection }) => { if (collection === SUBSCRIPTIONS && n > 0) { n--; await b() } }
+  rz.cancelFails = true
+  const rs = await Promise.all([runCheckout(s, coReq(), coPorts(s, rz, clock)), runCheckout(s, coReq(), coPorts(s, rz, clock))])
+  s.hooks.afterRead = null
+  const lose = rs.find((r) => r.status === 409); const d = await getSub(s)
+  const loserId = [...rz.subs.keys()].find((id) => id !== d.razorpaySubscriptionId)
+  ok('I4: loser cancel failed → retire_pending recorded (flagged for review), loser URL never returned', !lose.body.shortUrl && typeof lose.review === 'string' && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === loserId && x.kind === 'retire_pending'))
+  const c0 = rz.calls.create
+  const blocked = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  ok('I4: while a retirement is unresolved → 409 checkout_unresolved, nothing created', blocked.status === 409 && blocked.body.error === 'checkout_unresolved' && rz.calls.create === c0)
+  const pay = await ingest(s, evt('subscription.activated', 'i4_loser_paid', { sub: loserId, at: T + 30 }))
+  ok('I4: a payment of the unresolved losing checkout → superseded_payment (kept + flagged, never adopted)', pay.decision === 'superseded_payment' && pay.deferred === true && (await getSub(s)).razorpaySubscriptionId === d.razorpaySubscriptionId)
+}
+{
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const b = barrier(2); let n = 2
+  s.hooks.afterRead = async ({ collection }) => { if (collection === SUBSCRIPTIONS && n > 0) { n--; await b() } }
+  rz.cancelFails = true
+  await Promise.all([runCheckout(s, coReq(), coPorts(s, rz, clock)), runCheckout(s, coReq(), coPorts(s, rz, clock))])
+  s.hooks.afterRead = null
+  rz.cancelFails = false // Razorpay reachable again
+  const r = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  const d = await getSub(s)
+  ok('I4: once Razorpay confirms the loser cancelled, retire_pending resolves and the pending checkout is reused', r.status === 200 && r.body.reused === true && !d.supersededSubscriptions.some((x) => x.kind === 'retire_pending') && d.supersededSubscriptions.some((x) => x.kind === 'unpaid_checkout'))
+}
+{
+  // I4: a payment races the loser's cancellation → never discarded (flagged + retire_pending)
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const b = barrier(2); let n = 2
+  s.hooks.afterRead = async ({ collection }) => { if (collection === SUBSCRIPTIONS && n > 0) { n--; await b() } }
+  rz.onCancel = async (id) => { rz.pay(id, T + 20) }
+  const rs = await Promise.all([runCheckout(s, coReq(), coPorts(s, rz, clock)), runCheckout(s, coReq(), coPorts(s, rz, clock))])
+  s.hooks.afterRead = null; rz.onCancel = null
+  const lose = rs.find((r) => r.status === 409)
+  ok('I4: payment raced the loser cancellation → reported for review, kept as retire_pending (not discarded)', /was paid/.test(lose.review ?? '') && (await getSub(s)).supersededSubscriptions.some((x) => x.kind === 'retire_pending'))
+}
+{
+  // M12: a store read failure is never mistaken for "no subscription"
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const gv = s.getVersioned; s.getVersioned = async () => { throw new Error('store unavailable (synthetic)') }
+  const r = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  s.getVersioned = gv
+  ok('M12: store read fails → 503 store_unavailable (retryable) BEFORE any Razorpay create', r.status === 503 && r.body.retryable === true && rz.calls.create === 0)
+}
+{
+  // I3: replacement paid before its TTL, webhook lost, old period over → /subscribe after the TTL ADOPTS it
+  const s = await cancelScheduledAccount({ endSec: T + 5 * DAY }); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  await ingest(s, evt('subscription.cancelled', 'i3_old_end', { at: T + 5 * DAY, current_end: T + 5 * DAY }))
+  rz.pay('sub_syn_new_1', T + 10 * DAY - 3600)
+  clock.now = MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + MIN
+  const c0 = rz.calls.create
+  const r = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  const d = await getSub(s)
+  ok('I3: past the TTL a PAID replacement is adopted (provider-checked), never retired; no new checkout', r.status === 409 && r.body.error === 'already_subscribed' && d.razorpaySubscriptionId === 'sub_syn_new_1' && entitled(d, MS(T + 11 * DAY)) && rz.calls.create === c0)
+}
+{
+  // I3: unpaid replacement past its TTL → retired at Razorpay first; if that fails nothing is created
+  const s = await cancelScheduledAccount({ endSec: T + 5 * DAY }); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  await ingest(s, evt('subscription.cancelled', 'i3b_old_end', { at: T + 5 * DAY, current_end: T + 5 * DAY }))
+  clock.now = MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + MIN
+  rz.cancelFails = true
+  const c0 = rz.calls.create
+  const r1 = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
+  ok('I3: expired replacement not retirable at Razorpay → 409 reactivation_pending, intent kept, nothing created', r1.status === 409 && r1.body.error === 'reactivation_pending' && (await getSub(s)).replacementIntent !== null && rz.calls.create === c0)
+  rz.cancelFails = false
+  const r2 = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
+  const d = await getSub(s)
+  ok('I3: once cancelled at Razorpay the replacement is retired and the new checkout proceeds', r2.status === 200 && rz.subs.get('sub_syn_new_1').status === 'cancelled' && d.replacementIntent == null && d.razorpaySubscriptionId === r2.body.subscriptionId && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === 'sub_syn_new_1' && x.kind === 'abandoned_replacement'))
+}
+{
+  // I3: an open (within TTL) replacement — same plan → reused; another plan → retired at Razorpay first
+  const s = await cancelScheduledAccount({ endSec: T + 5 * DAY }); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
+  await runReactivation(s, UID, ports(rz, clock))
+  await ingest(s, evt('subscription.cancelled', 'i3c_old_end', { at: T + 5 * DAY, current_end: T + 5 * DAY }))
+  clock.now = MS(T + 6 * DAY)
+  const same = await runCheckout(s, coReq(), coPorts(s, rz, clock))
+  ok('I3: open replacement on the same plan → its checkout is reused (no second subscription)', same.status === 200 && same.body.reused === true && same.body.subscriptionId === 'sub_syn_new_1' && rz.calls.create === 1)
+  const other = await runCheckout(s, coReq(BIZ, 'business'), coPorts(s, rz, clock, { planId: BIZ, tier: 'business' }))
+  ok('I3: another plan → the unpaid replacement is cancelled at Razorpay, then the new checkout is created', other.status === 200 && rz.subs.get('sub_syn_new_1').status === 'cancelled' && (await getSub(s)).plan === 'business' && rz.calls.create === 2)
 }
 
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)

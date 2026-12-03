@@ -22,8 +22,10 @@
 // ─────────────────────────────────────────────────────────────────
 import {
   applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, supersede,
-  hasFreshReplacementIntent, isPaidTier, REPLACEMENT_TTL_MS,
+  retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS,
 } from './webhook.ts'
+import { retireUnpaidCheckout } from './retirement.ts'
+import type { RetirementPorts } from './retirement.ts'
 import type { NormalizedSubEvent, PlanResolver, EventDecision } from './webhook.ts'
 import type { ReplacementIntent } from './model.ts'
 import { envPlanResolver } from './plans.ts'
@@ -145,22 +147,32 @@ export async function createPendingSubscription(
   opts: { uid: string; interval: BillingInterval; razorpaySubscriptionId: string; razorpayPlanId: string; razorpayCustomerId?: string | null; plan: Exclude<BillingPlan, 'free'> },
   now: number = Date.now(),
   retry: RetryOptions = {},
+  guard: { expectPrevious?: string | null } = {},
 ): Promise<Subscription> {
   const sub = pendingSubscription(opts.uid, opts, now)
   const { result } = await casMutateSubscription<{ refused: string | null; written: Subscription | null }>(store, opts.uid, (current) => {
     if (current && deriveEntitlement(current, now).active) return { next: null, result: { refused: 'already_subscribed', written: null } }
-    // CR-2: an open reactivation (explicit replacement intent) owns this account's next
-    // subscription — a second checkout must not race it (double purchase).
-    if (hasFreshReplacementIntent(current, now)) return { next: null, result: { refused: 'reactivation_pending', written: null } }
+    // CR-2 / CodeRabbit I3: an open reactivation (explicit replacement intent) owns this
+    // account's next subscription — WHATEVER its age. It is resolved against Razorpay first
+    // (lib/billing/checkout.ts); it is never retired here merely because it is old.
+    if (current?.replacementIntent) return { next: null, result: { refused: 'reactivation_pending', written: null } }
+    // CodeRabbit I4: an unpaid checkout whose cancellation at Razorpay is unconfirmed blocks
+    // any new checkout until the cron (or a later request) confirms it.
+    if (retirePendingIds(current).length > 0) return { next: null, result: { refused: 'checkout_unresolved', written: null } }
+    // CodeRabbit I4: ONE winner. The caller decided (reuse / retire / create) from the record
+    // it read; if another request changed it since, this write is refused (no overwrite of a
+    // checkout URL another request already returned).
+    if (guard.expectPrevious !== undefined && (current?.razorpaySubscriptionId ?? null) !== guard.expectPrevious) {
+      return { next: null, result: { refused: 'checkout_in_progress', written: null } }
+    }
     // CR-2: the subscription being replaced is superseded, so a delayed activation/charge
     // of it can never take this record over again (CodeRabbit CR-2). An unpaid previous
-    // checkout is 'unpaid_checkout'; anything else 'ended'.
+    // checkout is 'unpaid_checkout'; anything else 'ended'. (A payment of it is still kept
+    // and flagged — 'superseded_payment' — never silently discarded.)
     let superseded = current?.supersededSubscriptions ?? []
     if (current?.razorpaySubscriptionId && current.razorpaySubscriptionId !== sub.razorpaySubscriptionId) {
       superseded = supersede(superseded, current.razorpaySubscriptionId, current.status === 'created' ? 'unpaid_checkout' : 'ended', now)
     }
-    const stale = current?.replacementIntent?.razorpaySubscriptionId // an expired, never-paid replacement
-    if (stale) superseded = supersede(superseded, stale, 'abandoned_replacement', now)
     const next: Subscription = { ...sub, supersededSubscriptions: superseded }
     return { next, result: { refused: null, written: next } }
   }, retry)
@@ -168,10 +180,54 @@ export async function createPendingSubscription(
   return result.written ?? sub
 }
 
+/**
+ * Record an unpaid checkout whose cancellation at Razorpay could not be confirmed
+ * (kind 'retire_pending'): it blocks new checkouts and is retried by the cron. Its events
+ * are those of a superseded subscription (a payment of it is kept + flagged, never adopted).
+ */
+export async function markRetirePending(store: DocumentStore, uid: string, subscriptionId: string, now: number, retry: RetryOptions = {}): Promise<boolean> {
+  const { written } = await casMutateSubscription<null>(store, uid, (current) => {
+    if (!current || current.razorpaySubscriptionId === subscriptionId) return { next: null, result: null }
+    if (retirePendingIds(current).includes(subscriptionId)) return { next: null, result: null }
+    return { next: { ...current, supersededSubscriptions: supersede(current.supersededSubscriptions, subscriptionId, 'retire_pending', now) }, result: null }
+  }, retry)
+  return written
+}
+
+/**
+ * Retry every 'retire_pending' checkout of the account at Razorpay (verified retirement).
+ * Confirmed ended unpaid → the entry becomes 'unpaid_checkout'. Paid or unresolved → kept
+ * (blocking) and counted; a paid one needs a human (possible double charge).
+ */
+export async function resolveRetirePending(
+  store: DocumentStore,
+  uid: string,
+  ports: RetirementPorts,
+  now: number,
+  retry: RetryOptions = {},
+): Promise<{ resolved: number; pending: number; paid: string[] }> {
+  const ids = retirePendingIds((await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null)
+  let resolved = 0
+  const paid: string[] = []
+  for (const id of ids) {
+    const r = await retireUnpaidCheckout(id, ports, uid)
+    if (r.status === 'paid') { paid.push(id); continue }
+    if (r.status !== 'retired') continue
+    const { written } = await casMutateSubscription<null>(store, uid, (current) => {
+      const list = current?.supersededSubscriptions ?? []
+      if (!current || !list.some((x) => x.razorpaySubscriptionId === id && x.kind === 'retire_pending')) return { next: null, result: null }
+      return { next: { ...current, supersededSubscriptions: list.map((x) => (x.razorpaySubscriptionId === id && x.kind === 'retire_pending' ? { ...x, kind: 'unpaid_checkout' as const } : x)) }, result: null }
+    }, retry)
+    if (written) resolved++
+  }
+  const left = retirePendingIds((await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null).length
+  return { resolved, pending: left, paid }
+}
+
 // ── Replacement intent (CR-2) ─────────────────────────────────────
 export type BeginIntentResult =
   | { ok: true; intent: ReplacementIntent }
-  | { ok: false; reason: 'no_subscription' | 'not_eligible' | 'not_cancel_scheduled' | 'intent_exists'; intent?: ReplacementIntent | null }
+  | { ok: false; reason: 'no_subscription' | 'not_eligible' | 'not_cancel_scheduled' | 'intent_exists' | 'checkout_unresolved'; intent?: ReplacementIntent | null }
 
 /**
  * Persist the explicit replacement intent BEFORE the Razorpay subscription is created
@@ -192,6 +248,8 @@ export async function beginReplacementIntent(
     if (!isPaidTier(current.plan)) return { next: null, result: { ok: false, reason: 'not_eligible' } }
     if (!current.cancelAtCycleEnd) return { next: null, result: { ok: false, reason: 'not_cancel_scheduled' } }
     if (current.replacementIntent) return { next: null, result: { ok: false, reason: 'intent_exists', intent: current.replacementIntent } }
+    // CodeRabbit I4: no new checkout while an unpaid one awaits confirmed cancellation at Razorpay
+    if (retirePendingIds(current).length > 0) return { next: null, result: { ok: false, reason: 'checkout_unresolved' } }
     const intent: ReplacementIntent = {
       operationId: input.operationId,
       state: 'creating',

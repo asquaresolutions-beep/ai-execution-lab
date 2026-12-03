@@ -117,6 +117,7 @@ export async function runReactivation(store: DocumentStore, uid: string, ports: 
   if (!begun.ok) {
     if (begun.reason === 'intent_exists') return { status: 409, body: { error: 'reactivation_in_progress', retryable: true } }
     if (begun.reason === 'no_subscription') return { status: 404, body: { error: 'no_subscription' } }
+    if (begun.reason === 'checkout_unresolved') return { status: 409, body: { error: 'checkout_unresolved', retryable: true } }
     return { status: 409, body: { error: begun.reason } }
   }
 
