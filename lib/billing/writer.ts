@@ -21,7 +21,7 @@
 //     5xx so Razorpay redelivers; the ledger row stays unprocessed).
 // ─────────────────────────────────────────────────────────────────
 import {
-  applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, supersede,
+  applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, isReviewDecision, supersede,
   retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS, needsProviderConfirmation, contradictsProvider,
 } from './webhook.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
@@ -403,11 +403,11 @@ function receiptRecord(event: NormalizedSubEvent, payloadDigest: string, receive
  * An existing row is never overwritten. Returns whether the event is already fully
  * processed (→ a true replay the caller acknowledges as a duplicate).
  */
-async function ensureReceipt(store: DocumentStore, event: NormalizedSubEvent, payloadDigest: string, opts: RetryOptions = {}): Promise<{ processed: boolean }> {
+async function ensureReceipt(store: DocumentStore, event: NormalizedSubEvent, payloadDigest: string, opts: RetryOptions = {}): Promise<{ processed: boolean; result?: string }> {
   requireAtomic(store)
-  return withConditionalRetry<{ processed: boolean }>(`receipt ${event.eventId}`, async () => {
+  return withConditionalRetry<{ processed: boolean; result?: string }>(`receipt ${event.eventId}`, async () => {
     const existing = await store.getVersioned<BillingEvent>(BILLING_EVENTS, event.eventId)
-    if (existing) return { done: true, value: { processed: existing.data.processed === true } }
+    if (existing) return { done: true, value: { processed: existing.data.processed === true, result: existing.data.result } }
     const ok = await store.commitAtomic([{
       collection: BILLING_EVENTS, id: event.eventId,
       data: receiptRecord(event, payloadDigest, Date.now()) as unknown as Record<string, unknown>,
@@ -447,6 +447,32 @@ export interface ProcessResult extends ApplyResult {
   duplicate: boolean
   /** Kept durably (ledger 'deferred', not processed) for later correlation (CR-2). */
   deferred?: boolean
+  /**
+   * CodeRabbit M14: a review warning recorded with this event's commit but not yet marked as
+   * reported (e.g. the commit landed, its response was lost, and this is the retry / a
+   * redelivery). The caller reports it, then calls markReviewReported().
+   */
+  pendingReview?: string
+}
+
+/** The `;review=<reason>` marker of a ledger result, when it has not been reported yet. */
+export function pendingReviewOf(result: string | undefined | null): string | undefined {
+  if (!result || /;reported\b/.test(result)) return undefined
+  return /;review=([a-z_]+)/.exec(result)?.[1]
+}
+
+/**
+ * Mark the review warning of a processed event as reported (conditional on the row's
+ * version), so ordinary duplicates do not repeat a warning that was already sent.
+ */
+export async function markReviewReported(store: DocumentStore, eventId: string, retry: RetryOptions = {}): Promise<void> {
+  requireAtomic(store)
+  await withConditionalRetry<null>(`review ${eventId}`, async () => {
+    const led = await store.getVersioned<BillingEvent>(BILLING_EVENTS, eventId)
+    if (!led || !pendingReviewOf(led.data.result)) return { done: true, value: null }
+    const ok = await store.commitAtomic([{ collection: BILLING_EVENTS, id: eventId, data: { result: `${led.data.result};reported` }, mask: ['result'], precondition: { version: led.version } }])
+    return ok ? { done: true, value: null } : { done: false }
+  }, retry)
 }
 
 /** Shared pure step: decide an event against FRESH state. */
@@ -518,7 +544,10 @@ export async function processSubscriptionEvent(
   const resolvePlan = opts.resolvePlan ?? envPlanResolver
   const now = opts.now ?? Date.now
   const receipt = await ensureReceipt(store, event, payloadDigest, opts.retry)
-  if (receipt.processed) return { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate' }
+  if (receipt.processed) {
+    const pendingReview = pendingReviewOf(receipt.result)
+    return { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate', ...(pendingReview ? { pendingReview } : {}) }
+  }
 
   const uid = event.uid
   return withConditionalRetry<ProcessResult>(`event ${event.eventId}`, async () => {
@@ -528,7 +557,9 @@ export async function processSubscriptionEvent(
     ])
     if (!led) throw new RetryableStoreError(`ledger row ${event.eventId} missing after receipt`)
     if (led.data.processed === true) {
-      return { done: true, value: { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate' } }
+      // e.g. our own commit landed but its response was lost and the attempt was retried
+      const pendingReview = pendingReviewOf(led.data.result)
+      return { done: true, value: { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate', ...(pendingReview ? { pendingReview } : {}) } }
     }
     const current = sub?.data ?? null
     // No notes.uid → no account to change (decision 'no_account'): ledger-only commit.
@@ -554,12 +585,16 @@ export async function processSubscriptionEvent(
     // CR-2: an event of an UNKNOWN subscription is never applied and never discarded: it
     // is kept durably as 'deferred' (processed=false) and re-processed once correlated.
     const deferred = isDeferredDecision(d.decision)
+    // CodeRabbit M14: a warning a human must see is recorded WITH the commit (`;review=`), so a
+    // retried / redelivered duplicate can still report it if the first response was lost.
+    // (Deferred events are re-processed on redelivery and reported again anyway.)
+    const review = d.result.unmappedPlan ? 'unmapped_plan' : isReviewDecision(d.decision) ? d.decision : null
     const ledgerPatch = deferred
       ? { processed: false, status: 'deferred', result: `deferred:${d.decision}`, processedAt: null, attempts: (led.data.attempts ?? 0) + 1 }
       : {
         processed: true,
         status: 'processed',
-        result: d.result.applied ? `applied:${d.result.nextStatus}` : `noop:${d.decision}`,
+        result: (d.result.applied ? `applied:${d.result.nextStatus}` : `noop:${d.decision}`) + (review ? `;review=${review}` : ''),
         processedAt: now(),
         attempts: (led.data.attempts ?? 0) + 1,
       }

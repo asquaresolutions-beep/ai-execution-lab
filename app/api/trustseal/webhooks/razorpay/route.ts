@@ -24,7 +24,7 @@ import { NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { getStore } from '@/lib/store/adapter'
 import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor, isReviewDecision } from '@/lib/billing/webhook'
-import { processSubscriptionEvent } from '@/lib/billing/writer'
+import { processSubscriptionEvent, markReviewReported } from '@/lib/billing/writer'
 import { fetchSubscriptionSnapshot } from '@/lib/billing/razorpay'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
@@ -70,7 +70,16 @@ export async function POST(req: Request) {
     // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
     // CodeRabbit I6/I12: a plan change or an active → past_due/halted downgrade is confirmed
     // against Razorpay's current state first (read-only GET); stale events are not applied.
-    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot })
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred, pendingReview } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot })
+    // CodeRabbit M14: a warning recorded with the original commit but never reported (lost
+    // response → retry → duplicate) is reported now, exactly once.
+    if (duplicate && pendingReview) {
+      await reportError('webhook.razorpay.review', new Error(`${pendingReview} (reported on redelivery)`), {
+        severity: 'warning',
+        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, review: pendingReview },
+      })
+      try { await markReviewReported(store, event.eventId) } catch { /* reported again next redelivery at worst */ }
+    }
     if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
     // Cases a human must look at (CR-2): a second subscription charging while the stored
@@ -83,6 +92,7 @@ export async function POST(req: Request) {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, deferred: deferred === true },
       })
+      if (!deferred) { try { await markReviewReported(store, event.eventId) } catch { /* at worst reported again on a redelivery */ } }
     }
     // Kept durably for later correlation (not applied, not discarded) — acknowledged.
     if (deferred) return NextResponse.json({ ok: true, deferred: true, decision })

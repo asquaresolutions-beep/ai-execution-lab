@@ -6,7 +6,8 @@
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-review2.mjs
 import { makeFakeStore, yieldTicks, barrier } from './lib/billing-test-store.mjs'
 import { parseRazorpayEvent, isReviewDecision, REPLACEMENT_TTL_MS } from '../lib/billing/webhook.ts'
-import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription, beginReplacementIntent, setCancelScheduled } from '../lib/billing/writer.ts'
+import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription, beginReplacementIntent, setCancelScheduled, markReviewReported } from '../lib/billing/writer.ts'
+import fs from 'node:fs'
 import { RetryableStoreError } from '../lib/store/conditional-commit.ts'
 import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
 import { runReactivation } from '../lib/billing/reactivation.ts'
@@ -573,6 +574,29 @@ const uidOfSub = (id) => id.replace(/^sub_/, '')
   let inc = false
   try { await s.increment('c', 'w1', 'x', 1) } catch { inc = true }
   ok('A1: the fake refuses increment loudly instead of pretending it worked', inc)
+}
+
+// ═══════════ C8 · review warnings survive an uncertain commit (M14) ═══════════
+{
+  const s = makeFakeStore()
+  await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_A', razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+  const orig = s.commitAtomic; let n = 0
+  s.commitAtomic = async (ws) => { const okc = await orig(ws); if (okc && ws.some((w) => w.collection === BILLING_EVENTS && w.data.processed === true) && n++ === 0) throw new RetryableStoreError('commit response lost (synthetic)'); return okc }
+  const r = await processSubscriptionEvent(s, evt('subscription.activated', 'm14_unmapped', { sub: 'sub_syn_A', at: T + 1, plan: 'plan_syn_UNKNOWN' }), 'd', { resolvePlan: RESOLVE, retry: FAST })
+  s.commitAtomic = orig
+  ok('M14: lost commit response on an unmapped-plan downgrade → the retry still surfaces the warning (pendingReview)', r.duplicate === true && r.pendingReview === 'unmapped_plan' && (await getSub(s)).plan === 'free')
+  const again = await processSubscriptionEvent(s, evt('subscription.activated', 'm14_unmapped', { sub: 'sub_syn_A', at: T + 1, plan: 'plan_syn_UNKNOWN' }), 'd', { resolvePlan: RESOLVE, retry: FAST })
+  ok('M14: until it is marked reported, every redelivery keeps surfacing it', again.pendingReview === 'unmapped_plan')
+  await markReviewReported(s, 'm14_unmapped', FAST)
+  const after = await processSubscriptionEvent(s, evt('subscription.activated', 'm14_unmapped', { sub: 'sub_syn_A', at: T + 1, plan: 'plan_syn_UNKNOWN' }), 'd', { resolvePlan: RESOLVE, retry: FAST })
+  ok('M14: once reported, an ordinary duplicate does NOT repeat the warning', after.duplicate === true && after.pendingReview === undefined && /;review=unmapped_plan;reported$/.test((await getLed(s, 'm14_unmapped')).result))
+  const s2 = makeFakeStore()
+  await createPendingSubscription(s2, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_P', razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+  const plain = await processSubscriptionEvent(s2, evt('subscription.activated', 'm14_plain', { sub: 'sub_syn_P', at: T + 2 }), 'd', { resolvePlan: RESOLVE, retry: FAST })
+  const plainDup = await processSubscriptionEvent(s2, evt('subscription.activated', 'm14_plain', { sub: 'sub_syn_P', at: T + 2 }), 'd', { resolvePlan: RESOLVE, retry: FAST })
+  ok('M14: a duplicate of an event that needed no review carries no warning', plainDup.duplicate === true && plainDup.pendingReview === undefined && plain.duplicate === false)
+  const route = fs.readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
+  ok('M14: the webhook route reports a pending review on a duplicate and marks it reported', route.indexOf('if (duplicate && pendingReview)') > 0 && route.indexOf('if (duplicate && pendingReview)') < route.indexOf("if (duplicate) return NextResponse.json({ ok: true, duplicate: true })") && /markReviewReported\(store, event\.eventId\)/.test(route))
 }
 
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)
