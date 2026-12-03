@@ -294,6 +294,22 @@ export function retirePendingIds(current: Subscription | null | undefined): stri
   return (current?.supersededSubscriptions ?? []).filter((x) => x.kind === 'retire_pending').map((x) => x.razorpaySubscriptionId)
 }
 
+/** PURE: the recorded kind of a superseded subscription id (undefined when not superseded). */
+export function supersededKindOf(current: Subscription | null, id: string): SupersededKind | undefined {
+  return current?.supersededSubscriptions?.find((x) => x.razorpaySubscriptionId === id)?.kind
+}
+/** Superseded kinds that were NEVER paid as far as this account knows: any payment of them is unexpected. */
+const NEVER_PAID_KINDS: ReadonlySet<SupersededKind> = new Set(['unpaid_checkout', 'abandoned_replacement', 'retire_pending'])
+
+/**
+ * PURE: does the payload carry explicit evidence that NO payment has been made yet?
+ * Razorpay can deliver `subscription.activated` with `paid_count: 0` (CodeRabbit R2-5): such an
+ * event never grants paid entitlement. A payload WITHOUT paid_count (legacy) is unchanged.
+ */
+export function explicitlyUnpaid(event: NormalizedSubEvent): boolean {
+  return event.paidCount === 0
+}
+
 /** PURE: has this account explicitly moved away from subscription `id`? */
 export function isSuperseded(current: Subscription | null, id: string): boolean {
   return !!current?.supersededSubscriptions?.some((x) => x.razorpaySubscriptionId === id)
@@ -391,8 +407,10 @@ export function classifyEvent(current: Subscription | null, event: NormalizedSub
     const operationOk = event.operationId == null ? byId : event.operationId === intent.operationId
     const planOk = event.planId != null && event.planId === intent.razorpayPlanId
     if (!accountOk || !operationOk || !planOk) return 'replacement_mismatch'
+    // Adopt ONLY on payment evidence (CodeRabbit R2-5): paid_count ≥ 1, or an activation/charge
+    // whose payload does not say otherwise. An explicit paid_count 0 keeps it correlated.
     const paid = typeof event.paidCount === 'number' && event.paidCount >= 1
-    if (ACTIVATION.has(event.type) || paid) return 'adopt_replacement'
+    if (paid || (ACTIVATION.has(event.type) && !explicitlyUnpaid(event))) return 'adopt_replacement'
     // Abandon only on a Razorpay-confirmed end that is confirmed UNPAID; an end with an
     // unknown paid_count waits for reconcile (which reads paid_count from the snapshot).
     if (ENDED.has(event.type) && event.paidCount === 0) return 'replacement_abandoned'
@@ -401,7 +419,16 @@ export function classifyEvent(current: Subscription | null, event: NormalizedSub
 
   // 3. a subscription this account already moved away from: never takes over. A PAYMENT of
   //    it is kept durably and flagged (never silently discarded); other events are no-ops.
-  if (isSuperseded(current, E)) return ACTIVATION.has(event.type) ? 'superseded_payment' : 'stale_subscription'
+  //    CodeRabbit R2-2: payment EVIDENCE (paid_count ≥ 1) in any event of a checkout this account
+  //    never paid (unpaid / abandoned / retirement pending) is flagged too — e.g. only its later
+  //    `cancelled` arrives because the charge webhook was lost. The end of a previously PAID
+  //    subscription (replaced / ended) legitimately carries paid_count ≥ 1 and stays a no-op.
+  if (isSuperseded(current, E)) {
+    if (ACTIVATION.has(event.type)) return 'superseded_payment'
+    const kind = supersededKindOf(current, E)
+    const paidEvidence = typeof event.paidCount === 'number' && event.paidCount >= 1
+    return paidEvidence && kind && NEVER_PAID_KINDS.has(kind) ? 'superseded_payment' : 'stale_subscription'
+  }
 
   // 4. an UNKNOWN subscription: never automatically adopted
   if (ACTIVATION.has(event.type)) {
@@ -549,7 +576,10 @@ export function applyTransition(
 
   const mapped = STATUS_BY_EVENT[event.type]
   const regress = event.type === 'subscription.authenticated' && current != null && PAID_OR_LATER.has(current.status)
-  if (mapped && !regress) next.status = mapped
+  // CodeRabbit R2-5: an activation/charge that explicitly reports paid_count 0 is no payment
+  // evidence — it never moves the record into a paid state (the confirmed charge will).
+  const noPaymentYet = ACTIVATION.has(event.type) && explicitlyUnpaid(event)
+  if (mapped && !regress && !noPaymentYet) next.status = mapped
 
   switch (event.type) {
     case 'subscription.activated':
@@ -669,7 +699,10 @@ export function reconcileSubscription(
   const resolved = resolvePlanIdentity(local, snap.subscriptionId, snap.planId, resolvePlan)
   next.plan = resolved.plan
   next.interval = resolved.interval
-  next.status = mapped
+  // CodeRabbit R2-5: a snapshot that explicitly reports paid_count 0 never PROMOTES the record
+  // into a paid state (active / past_due / halted); its status stays as it was.
+  const promotesUnpaid = snap.paidCount === 0 && (mapped === 'active' || mapped === 'past_due' || mapped === 'halted') && !(local && PAID_OR_LATER.has(local.status))
+  next.status = promotesUnpaid ? base.status : mapped
   next.razorpaySubscriptionId = snap.subscriptionId
   if (snap.planId) next.razorpayPlanId = snap.planId
   if (snap.currentStart != null) next.currentStart = snap.currentStart
