@@ -15,23 +15,41 @@ import { reportError } from '@/lib/observability/errors'
 
 export const dynamic = 'force-dynamic'
 
+/** No audit write is started after this point of the invocation (maxDuration is 60 s). */
+const REPORT_DEADLINE_MS = 55_000
+/** At most this many warning entries are written (the count of omitted ones is kept). */
+const MAX_WARNINGS = 50
+
 export async function GET(req: Request) {
   if (!isAuthorizedCron(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  const t0 = Date.now()
 
   try {
     // CR-2: the finder lets reconcile recover a reactivation whose create response was
     // lost (lookup by notes.op), so no second subscription is ever needed.
-    // CodeRabbit 8cd2e60 I1/X2/O1: the sweep is bounded (45 s budget inside maxDuration 60),
-    // resumable (singleton checkpoint with a cursor + retry list), single-run (lease), and
-    // isolates every account (one failure never aborts the sweep).
-    const { scanned, healed, outcomes, errors, truncated, locked, completedCycle } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 50, finder: findSubscriptionByOperation, cancel: cancelSubscription })
+    // CodeRabbit 8cd2e60 I1/X2/O1 + 5ddb5cc R2-6/R2-7: the sweep is bounded (45 s budget, one
+    // shared deadline for provider calls), resumable (singleton checkpoint with a cursor + retry
+    // list), single-run (lease), and isolates every account.
+    const { scanned, healed, outcomes, errors, truncated, locked, completedCycle, retryOverflow } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 50, finder: findSubscriptionByOperation, cancel: cancelSubscription })
     if (locked) return NextResponse.json({ ok: true, locked: true })
+
+    // CodeRabbit R2-8: reporting is BOUNDED. Audits of healed accounts are written while time
+    // remains; every review warning (and any heal not audited in time) goes into ONE coalesced
+    // report — a single store write however many accounts are affected. Warnings are derived
+    // from account state, so an unresolved one is raised again by the next run.
+    const reportDeadline = t0 + REPORT_DEADLINE_MS
+    const unaudited: string[] = []
+    const warnings: Array<Record<string, unknown>> = []
     for (const o of outcomes) {
       if (o.healed) {
-        await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}), ...(o.replacement ? { replacement: o.replacement } : {}) } })
+        if (Date.now() < reportDeadline) {
+          await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}), ...(o.replacement ? { replacement: o.replacement } : {}) } })
+        } else {
+          unaudited.push(o.uid)
+        }
       }
       // Identity guard refusals, unmapped plan ids, replacement problems, unresolved checkout
-      // retirements and per-account errors are never silent.
+      // retirements, failed replays and per-account errors are never silent.
       const retireIssue = !!o.retirePending && (o.retirePending.pending > 0 || o.retirePending.paid.length > 0)
       if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || (o.deferredReplay?.failed ?? 0) > 0) {
         const what = o.skipped === 'error' ? 'account reconcile failed (isolated; retried next run)'
@@ -42,14 +60,24 @@ export async function GET(req: Request) {
               : retireIssue ? 'unpaid checkout retirement unresolved / possibly paid (blocks new checkouts)'
                 : (o.deferredReplay?.failed ?? 0) > 0 ? 'deferred event replay failed (retried next run)'
                   : 'unmapped Razorpay plan id'
-        await reportError('cron.billing_reconcile.review', new Error(what), {
-          severity: 'warning',
-          meta: { uid: o.uid, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? null, retirePending: o.retirePending ?? null },
-        })
+        warnings.push({ uid: o.uid, what, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? null, retirePending: o.retirePending ?? null })
       }
     }
-    if (truncated) await reportError('cron.billing_reconcile.truncated', new Error('reconcile budget reached before a full cycle (continues next run)'), { severity: 'warning', meta: { scanned } })
-    return NextResponse.json({ ok: true, scanned, healed, errors, truncated, completedCycle })
+    if (warnings.length || unaudited.length || truncated || retryOverflow.length) {
+      await reportError('cron.billing_reconcile.review', new Error(`${warnings.length} account(s) need review${truncated ? '; budget reached before a full cycle (continues next run)' : ''}`), {
+        severity: 'warning',
+        meta: {
+          warnings: warnings.slice(0, MAX_WARNINGS),
+          omittedWarnings: Math.max(0, warnings.length - MAX_WARNINGS),
+          unaudited,
+          truncated,
+          scanned,
+          // R2-13: failures beyond the retry cap are NOT queued for priority retry
+          retryOverflow,
+        },
+      })
+    }
+    return NextResponse.json({ ok: true, scanned, healed, errors, truncated, completedCycle, ...(retryOverflow.length ? { retryOverflow: retryOverflow.length } : {}) })
   } catch (err) {
     await reportError('cron.billing_reconcile', err, { severity: 'error' })
     return NextResponse.json({ error: 'reconcile_failed' }, { status: 500 })

@@ -498,7 +498,8 @@ const uidOfSub = (id) => id.replace(/^sub_/, '')
   await beginReplacementIntent(s3, 'user_syn_dl', { operationId: 'op_syn_dl', razorpayPlanId: PLAN, tier: 'pro', interval: 'monthly' }, MS(T + 3 * DAY), FAST)
   let seenDeadline = null
   await reconcileDue(s3, async () => null, { now: MS(T + 3 * DAY) + 31 * MIN, resolvePlan: RESOLVE, clock: () => 1_000, finder: async (q) => { seenDeadline = q.deadlineAt; return { status: 'incomplete' } }, runId: 'run_i1_4' })
-  ok('I1: Razorpay lookups are bounded by the run deadline (budget + 10 s, under maxDuration 60 s)', seenDeadline === 1_000 + 45_000 + 10_000)
+  // R2-6 tightened the shared call deadline to budget + 5 s (time left for checkpoint + report)
+  ok('I1: Razorpay lookups are bounded by the run deadline (budget + 5 s, under maxDuration 60 s)', seenDeadline === 1_000 + 45_000 + 5_000)
 }
 {
   // decision 3: concurrent runs cannot corrupt the cursor — one lease holder at a time

@@ -27,6 +27,7 @@ process.env.RAZORPAY_KEY_SECRET = 'synthetic-secret'
 process.env.RAZORPAY_PLAN_PRO_MONTHLY = 'plan_syn_pro_m'
 process.env.RAZORPAY_PLAN_PRO_YEARLY = 'plan_syn_pro_y'
 process.env.RAZORPAY_PLAN_BUSINESS_MONTHLY = 'plan_syn_biz_m'
+process.env.CRON_SECRET = 'synthetic-cron-secret'
 
 const B = decodeURIComponent(new URL('../', import.meta.url).pathname).replace(/^\/(?=[A-Za-z]:)/, '')
 const imp = (p) => import(pathToFileURL(B + p).href)
@@ -36,6 +37,7 @@ const { SUBSCRIPTIONS } = await imp('lib/billing/model.ts')
 const upgrade = await imp('app/api/trustseal/billing/upgrade/route.ts')
 const cancel = await imp('app/api/trustseal/billing/cancel/route.ts')
 const subscribe = await imp('app/api/trustseal/billing/subscribe/route.ts')
+const cron = await imp('app/api/cron/billing-reconcile/route.ts')
 
 const UID = 'user_syn_route'
 const DAY = 86400_000
@@ -147,4 +149,21 @@ test('subscribe (I4): repeat for the same plan reuses the pending checkout (no s
   assert.equal(again.subscriptionId, first.subscriptionId); assert.equal(again.reused, true)
   assert.equal(rz.calls.filter((c) => c === 'POST /v1/subscriptions').length, 1)
   assert.ok(await getSub(s))
+})
+
+test('cron (R2-8): many review warnings cost ONE bounded report write, not one per account', async () => {
+  const s = await freshStore(null)
+  const rz = razorpay()
+  for (let i = 0; i < 5; i++) {
+    const uid = `user_syn_cron${i}`, sid = `sub_syn_cron${i}`
+    await s.set(SUBSCRIPTIONS, uid, activePro({ id: uid, accountId: uid, razorpaySubscriptionId: sid }))
+    rz.subs.set(sid, { id: sid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: 'user_syn_SOMEONE_ELSE' } }) // identity mismatch → review
+  }
+  const before = (await s.query('error_reports')).length
+  const res = await cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+  assert.equal(res.status, 200)
+  const reports = (await s.query('error_reports')).slice(before).map((r) => r.data).filter((r) => r.scope === 'cron.billing_reconcile.review')
+  assert.equal(reports.length, 1, `one coalesced report, got ${reports.length}`)
+  assert.equal(reports[0].meta.warnings.length, 5)
+  assert.ok(reports[0].meta.warnings.every((w) => w.skipped === 'identity_mismatch'))
 })

@@ -26,8 +26,9 @@ import type { RetryOptions } from './writer.ts'
 import { AtomicStoreRequiredError, DOC_ID_FIELD } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
 
-// Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
-export type SubscriptionFetcher = (subscriptionId: string) => Promise<RazorpaySnapshot | null>
+// Port: fetch the current Razorpay snapshot for a subscription id (null if absent). `deadlineAt`
+// (server ms) bounds the request when the caller runs under a time budget.
+export type SubscriptionFetcher = (subscriptionId: string, opts?: { deadlineAt?: number }) => Promise<RazorpaySnapshot | null>
 
 /**
  * Result of looking up a subscription by its creation operation id (notes.op). Only
@@ -48,7 +49,7 @@ export type ReplacementOutcome =
   | 'retire_unresolved'
 
 /** Port: cancel a Razorpay subscription (never trusted alone — retirement re-reads). */
-export type SubscriptionCanceller = (subscriptionId: string, atCycleEnd: boolean) => Promise<boolean>
+export type SubscriptionCanceller = (subscriptionId: string, atCycleEnd: boolean, opts?: { deadlineAt?: number }) => Promise<boolean>
 
 /** Optional reconcile ports. Without `cancel`, an open replacement past its TTL is never retired. */
 export interface ReconcilePorts {
@@ -328,6 +329,8 @@ export interface ReconcileSweep {
   /** Every account was visited in this run (cursor reset to the start). */
   completedCycle: boolean
   cursor: string | null
+  /** Failed accounts beyond the retry-list cap: NOT queued for priority retry — they wait for the cyclic scan (R2-13). */
+  retryOverflow: string[]
 }
 
 // ── Sweep checkpoint (CodeRabbit 8cd2e60 I1 / X2 / O1; owner decision 3) ──
@@ -338,7 +341,20 @@ export const RECONCILE_CHECKPOINT_ID = 'reconcile'
 export const RECONCILE_BUDGET_MS = 45_000
 /** Lease of one run on the checkpoint (longer than the platform limit). */
 export const RECONCILE_LEASE_MS = 70_000
+/** After the account budget, provider calls already under way may still start for this long (R2-6). */
+export const RECONCILE_CALL_GRACE_MS = 5_000
+/** Share of the budget the retry phase may use before the cursor scan gets the rest (R2-7). */
+export const RECONCILE_RETRY_SHARE = 0.4
 const RETRY_CAP = 50
+
+/** A Razorpay call was refused because the run's hard deadline passed (R2-6). */
+export class ReconcileDeadlineError extends Error {
+  readonly code = 'reconcile_deadline'
+  constructor() {
+    super('reconcile run deadline reached (account left unfinished, retried first next run)')
+    this.name = 'ReconcileDeadlineError'
+  }
+}
 
 export interface ReconcileCheckpoint {
   id: string
@@ -410,17 +426,27 @@ export async function reconcileDue(
   const every = opts.checkpointEvery ?? 10
   const runId = opts.runId ?? `run_${startedAt}_${Math.random().toString(36).slice(2, 10)}`
   const resolvePlan = opts.resolvePlan ?? envPlanResolver
-  const deadlineAt = startedAt + budget + 10_000
-  const userFinder = opts.finder
-  const ports: ReconcilePorts = { finder: userFinder ? (q) => userFinder({ ...q, deadlineAt }) : undefined, cancel: opts.cancel }
+  // CodeRabbit R2-6: ONE hard deadline for every Razorpay call of the run (no account is
+  // STARTED after `budget`; no provider call starts after `budget + RECONCILE_CALL_GRACE_MS`),
+  // leaving the rest of the route's 60 s for the checkpoint and the report.
+  const hardDeadline = startedAt + budget + RECONCILE_CALL_GRACE_MS
+  let deadlineHit = false
+  const beforeCall = () => { if (clock() >= hardDeadline) { deadlineHit = true; throw new ReconcileDeadlineError() } }
+  const timedFetcher: SubscriptionFetcher = async (id) => { beforeCall(); return fetcher(id, { deadlineAt: hardDeadline }) }
+  const userFinder = opts.finder, userCancel = opts.cancel
+  const ports: ReconcilePorts = {
+    finder: userFinder ? async (q) => { beforeCall(); return userFinder({ ...q, deadlineAt: hardDeadline }) } : undefined,
+    cancel: userCancel ? async (id, atCycleEnd) => { beforeCall(); return userCancel(id, atCycleEnd, { deadlineAt: hardDeadline }) } : undefined,
+  }
 
   const lease = await acquireLease(store, runId, clock, opts.leaseMs ?? RECONCILE_LEASE_MS)
-  if (!lease) return { scanned: 0, healed: 0, outcomes: [], errors: 0, truncated: false, locked: true, completedCycle: false, cursor: null }
+  if (!lease) return { scanned: 0, healed: 0, outcomes: [], errors: 0, truncated: false, locked: true, completedCycle: false, cursor: null, retryOverflow: [] }
   let { version, cp } = lease
 
   const outcomes: ReconcileOutcome[] = []
   const seen = new Set<string>()
   const failed = new Set<string>()
+  const unfinished = new Set<string>()
   let errors = 0
   let truncated = false
   let lostLease = false
@@ -428,15 +454,27 @@ export async function reconcileDue(
 
   const processOne = async (uid: string) => {
     seen.add(uid)
+    deadlineHit = false
     try {
-      outcomes.push(await reconcileAccount(store, fetcher, uid, now, resolvePlan, {}, ports))
+      const o = await reconcileAccount(store, timedFetcher, uid, now, resolvePlan, {}, ports)
+      outcomes.push(o)
+      // CodeRabbit R2-9: outstanding replay work keeps the account queued (even an expired one
+      // whose intent was cleared — the cyclic scan would skip it).
+      if ((o.deferredReplay?.failed ?? 0) > 0) failed.add(uid)
     } catch (err) {
-      errors++
-      failed.add(uid)
+      if (!deadlineHit) {
+        errors++
+        failed.add(uid)
+      }
       outcomes.push({ uid, changed: false, healed: false, from: 'none', to: 'none', skipped: 'error', error: String((err as Error)?.message ?? err).slice(0, 200) })
     }
+    // R2-6: an account interrupted by the deadline is UNFINISHED — first in line next run.
+    if (deadlineHit) { unfinished.add(uid); truncated = true }
   }
-  const retryList = (carry: string[]) => [...new Set([...failed, ...carry])].slice(0, RETRY_CAP)
+  // CodeRabbit R2-13: the retry list is capped; failures beyond it are REPORTED as awaiting the
+  // cyclic scan instead of being promised a priority retry.
+  const allRetry = (carry: string[]) => [...new Set([...unfinished, ...failed, ...carry])]
+  const retryList = (carry: string[]) => allRetry(carry).slice(0, RETRY_CAP)
   const save = async (patch: Partial<ReconcileCheckpoint>): Promise<boolean> => {
     const next: ReconcileCheckpoint = { ...cp, ...patch, updatedAt: clock() }
     const ok = await store.commitAtomic([{
@@ -450,15 +488,20 @@ export async function reconcileDue(
     return true
   }
 
-  // 1. accounts that failed in earlier runs first
+  // 1. accounts that failed in earlier runs first — but only within a SHARE of the budget, so
+  //    slow failures can never starve the cursor scan (CodeRabbit R2-7). Not reached → carried.
   const retryIds = [...(cp.retryIds ?? [])]
+  const retryQueued = new Set(retryIds)
+  const retryBudget = Math.floor(budget * RECONCILE_RETRY_SHARE)
   for (const uid of retryIds) {
     if (overBudget()) { truncated = true; break }
+    if (clock() - startedAt >= retryBudget) break
     await processOne(uid)
+    if (truncated) break
   }
   const carry = () => retryIds.filter((id) => !seen.has(id))
 
-  // 2. cyclic cursor by document id
+  // 2. cyclic cursor by document id (accounts queued for retry are left to the retry phase)
   const startCursor = cp.cursor ?? null
   let after: string | null = startCursor
   let wrapped = startCursor === null
@@ -475,8 +518,9 @@ export async function reconcileDue(
       if (wrapped && startCursor !== null && row.id > startCursor) { completedCycle = true; cursorOut = null; break outer }
       if (overBudget()) { truncated = true; break outer }
       after = row.id
-      if (!seen.has(row.id) && isSweepable(row.data)) await processOne(row.id)
+      if (!seen.has(row.id) && !retryQueued.has(row.id) && isSweepable(row.data)) await processOne(row.id)
       cursorOut = row.id
+      if (truncated) break outer
       if (++sinceSave >= every) {
         sinceSave = 0
         if (!(await save({ cursor: cursorOut, retryIds: retryList(carry()) }))) break outer
@@ -491,11 +535,12 @@ export async function reconcileDue(
   }
 
   const healed = outcomes.filter((o) => o.healed).length
+  const retryOverflow = allRetry(carry()).slice(RETRY_CAP)
   if (!lostLease) {
     await save({
       cursor: cursorOut, retryIds: retryList(carry()), leaseOwner: null, leaseUntil: 0, lastRunAt: startedAt,
       lastRun: { scanned: seen.size, healed, errors, truncated, completedCycle },
     })
   }
-  return { scanned: seen.size, healed, outcomes, errors, truncated, completedCycle, cursor: cursorOut }
+  return { scanned: seen.size, healed, outcomes, errors, truncated, completedCycle, cursor: cursorOut, retryOverflow }
 }

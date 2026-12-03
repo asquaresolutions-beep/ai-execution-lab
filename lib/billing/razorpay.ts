@@ -16,7 +16,13 @@ const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
 export const RAZORPAY_TIMEOUT_MS = 10_000
 
 /** GET /subscriptions/:id → normalized snapshot, or null on missing config / non-OK / error. */
-export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null> {
+/** Per-request timeout honouring a caller deadline (server ms): never longer than RAZORPAY_TIMEOUT_MS. */
+function requestTimeout(deadlineAt?: number): number {
+  if (deadlineAt == null) return RAZORPAY_TIMEOUT_MS
+  return Math.max(1, Math.min(RAZORPAY_TIMEOUT_MS, deadlineAt - Date.now()))
+}
+
+export async function fetchSubscriptionSnapshot(subscriptionId: string, opts: { deadlineAt?: number } = {}): Promise<RazorpaySnapshot | null> {
   const keyId = process.env.RAZORPAY_KEY_ID
   const keySecret = process.env.RAZORPAY_KEY_SECRET
   if (!keyId || !keySecret || !subscriptionId) return null
@@ -27,7 +33,7 @@ export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise
     res = await fetch(`${API_BASE}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
       headers: { Authorization: `Basic ${auth}` },
       cache: 'no-store',
-      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
+      signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
     })
   } catch {
     return null // network error / timeout → fail-closed (caller skips, keeps local state)
@@ -254,7 +260,7 @@ export async function updateSubscriptionPlan(subscriptionId: string, planId: str
  * NOTE: `true` from here is never treated as proof of cancellation by the retirement
  * flow — it always re-reads the subscription (lib/billing/retirement.ts).
  */
-export async function cancelSubscription(subscriptionId: string, atCycleEnd = true): Promise<boolean> {
+export async function cancelSubscription(subscriptionId: string, atCycleEnd = true, opts: { deadlineAt?: number } = {}): Promise<boolean> {
   const auth = authHeader()
   if (!auth || !subscriptionId) return false
   try {
@@ -263,7 +269,7 @@ export async function cancelSubscription(subscriptionId: string, atCycleEnd = tr
       headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ cancel_at_cycle_end: atCycleEnd ? 1 : 0 }),
       cache: 'no-store',
-      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
+      signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
     })
     return res.ok
   } catch {
