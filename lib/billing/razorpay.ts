@@ -116,8 +116,7 @@ export async function findSubscriptionByOperation(q: { planId: string; uid: stri
     for (const it of items) {
       const notes = it.notes && typeof it.notes === 'object' ? (it.notes as Record<string, unknown>) : null
       if (notes && notes.op === q.operationId && notes.uid === q.uid) {
-        if (typeof it.id !== 'string' || !it.id) return { status: 'error' }
-        return { status: 'found', subscriptionId: it.id, shortUrl: str(it.short_url) }
+        return { status: 'found', subscriptionId: it.id as string, shortUrl: str(it.short_url) }
       }
     }
     if (items.length < OPERATION_LOOKUP_PAGE_SIZE) return { status: 'not_found' } // conclusively exhausted
@@ -134,8 +133,24 @@ function wellFormedPage(j: unknown): Array<Record<string, unknown>> | null {
   if (o.items.length > OPERATION_LOOKUP_PAGE_SIZE) return null
   // documented: `count` = number of items returned. A contradiction means the page cannot be trusted.
   if (o.count !== undefined && o.count !== o.items.length) return null
-  if (!o.items.every((it) => !!it && typeof it === 'object' && !Array.isArray(it))) return null
+  if (!o.items.every(wellFormedItem)) return null
   return o.items as Array<Record<string, unknown>>
+}
+
+/**
+ * A subscription item the lookup can reason about: an object with a non-empty string `id`
+ * and `notes` that is absent, null, a plain object, or an EMPTY array (Razorpay serialises
+ * empty notes as `[]`). Anything else makes the whole page untrustworthy (B1/CodeRabbit I7):
+ * a malformed item must never be skipped into a "not found".
+ */
+function wellFormedItem(it: unknown): boolean {
+  if (!it || typeof it !== 'object' || Array.isArray(it)) return false
+  const o = it as Record<string, unknown>
+  if (typeof o.id !== 'string' || !o.id) return false
+  const n = o.notes
+  if (n === undefined || n === null) return true
+  if (Array.isArray(n)) return n.length === 0
+  return typeof n === 'object'
 }
 
 function authHeader(): string | null {

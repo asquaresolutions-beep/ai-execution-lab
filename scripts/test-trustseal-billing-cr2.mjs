@@ -276,7 +276,10 @@ async function cancelScheduledAccount(tier = 'pro', plan = 'plan_syn_pro_m') {
   const d0 = await getSub(s)
   ok('CR-2/subscribe: the earlier checkout is recorded as superseded (unpaid_checkout)', d0.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === 'sub_A' && x.kind === 'unpaid_checkout'))
   const lateA = await ingest(s, evt('subscription.activated', 'a_late', { sub: 'sub_A', at: T + 120, current_end: T + 30 * DAY }))
-  ok('CR-2/subscribe: delayed activation of the earlier subscription → stale_subscription, never adopted', lateA.decision === 'stale_subscription' && (await getSub(s)).razorpaySubscriptionId === 'sub_B' && (await getSub(s)).status === 'created')
+  // CodeRabbit 8cd2e60 X1: a PAYMENT of a superseded subscription is never adopted AND never
+  // silently discarded — it is kept durably (deferred) and flagged for review.
+  ok('CR-2/subscribe: delayed activation of the earlier subscription → superseded_payment, never adopted', lateA.decision === 'superseded_payment' && (await getSub(s)).razorpaySubscriptionId === 'sub_B' && (await getSub(s)).status === 'created')
+  ok('CR-2/subscribe: that paid event is kept (deferred, unprocessed) and flagged for review', lateA.deferred === true && isReviewDecision(lateA.decision) && (await getLed(s, 'a_late')).status === 'deferred' && (await getLed(s, 'a_late')).processed === false)
   const b = await ingest(s, evt('subscription.activated', 'b_act', { sub: 'sub_B', at: T + 130, current_end: T + 30 * DAY }))
   ok('CR-2/subscribe: the genuine new subscription then activates normally', b.decision === 'apply' && (await getSub(s)).status === 'active' && (await getSub(s)).razorpaySubscriptionId === 'sub_B')
 }
@@ -298,11 +301,13 @@ async function cancelScheduledAccount(tier = 'pro', plan = 'plan_syn_pro_m') {
   const s = await cancelScheduledAccount(); const rz = fakeRazorpay(); const clock = { now: MS(T + 3 * DAY) }
   await runReactivation(s, UID, ports(rz, clock))
   const op = (await getSub(s)).replacementIntent.operationId
-  const ab = await ingest(s, evt('subscription.cancelled', 'x_cancel', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 50, op }))
+  // CodeRabbit 8cd2e60 I11: abandonment requires a Razorpay-confirmed END with paid_count 0 in
+  // the payload (Razorpay webhook payloads carry paid_count).
+  const ab = await ingest(s, evt('subscription.cancelled', 'x_cancel', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 50, op, paid_count: 0 }))
   const d = await getSub(s)
   ok('abandoned replacement (cancelled before payment) → intent cleared, id superseded', ab.decision === 'replacement_abandoned' && d.replacementIntent === null && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === 'sub_syn_new_1' && x.kind === 'abandoned_replacement'))
   const lateAct = await ingest(s, evt('subscription.activated', 'x_late', { sub: 'sub_syn_new_1', at: T + 3 * DAY + 60, op }))
-  ok('an abandoned replacement can never be adopted later', lateAct.decision === 'stale_subscription' && (await getSub(s)).razorpaySubscriptionId === 'sub_OLD')
+  ok('an abandoned replacement can never be adopted later (its payment is kept + flagged, X1)', lateAct.decision === 'superseded_payment' && lateAct.deferred === true && isReviewDecision(lateAct.decision) && (await getSub(s)).razorpaySubscriptionId === 'sub_OLD')
   const s2 = await cancelScheduledAccount(); const rz2 = fakeRazorpay(); const c2 = { now: MS(T + 3 * DAY) }
   await runReactivation(s2, UID, ports(rz2, c2))
   const r = await reconcileAccount(s2, rz2.fetchSnapshot, UID, MS(T + 3 * DAY) + REPLACEMENT_TTL_MS + 1000, RESOLVE, FAST, { finder: rz2.findByOperation })

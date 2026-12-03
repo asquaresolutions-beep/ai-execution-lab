@@ -163,6 +163,11 @@ const skips = (srv) => srv.calls.map((c) => Number(c.url.searchParams.get('skip'
     ['more items than requested', () => json({ entity: 'collection', count: 101, items: noise(101, W0 + 1) })],
     ['null item', () => json({ entity: 'collection', count: 2, items: [null, noise(1, W0 + 1)[0]] })],
     ['matching item without an id', () => json({ entity: 'collection', count: 1, items: [{ ...target(W0 + 1), id: undefined }] })],
+    // CodeRabbit 8cd2e60 I7: a malformed NON-matching item must not be skipped into not_found
+    ['empty item object', () => json({ entity: 'collection', count: 1, items: [{}] })],
+    ['item with a numeric id', () => json({ entity: 'collection', count: 1, items: [{ ...noise(1, W0 + 1)[0], id: 42 }] })],
+    ['item with string notes', () => json({ entity: 'collection', count: 1, items: [{ ...noise(1, W0 + 1)[0], notes: 'garbage' }] })],
+    ['item with non-empty array notes', () => json({ entity: 'collection', count: 1, items: [{ ...noise(1, W0 + 1)[0], notes: ['x'] }] })],
   ]
   for (const [label, resp] of bad) {
     const srv = listServer([], { intercept: resp }); install(srv)
@@ -170,6 +175,9 @@ const skips = (srv) => srv.calls.map((c) => Number(c.url.searchParams.get('skip'
   }
   const srv2 = listServer(noise(150, W0 + 1), { intercept: (n) => (n === 2 ? json({}) : null) }); install(srv2)
   ok('#8 malformed page 2 after a full page 1 → error (not not_found)', (await findSubscriptionByOperation(Q)).status === 'error')
+  // Razorpay serialises empty notes as [] — such a (non-matching) item is valid
+  const srvE = listServer([], { intercept: () => json({ entity: 'collection', count: 1, items: [{ ...noise(1, W0 + 1)[0], notes: [] }] }) }); install(srvE)
+  ok('#8 a valid item with empty-array notes is NOT malformed → not_found', (await findSubscriptionByOperation(Q)).status === 'not_found')
   const srvQ = listServer([]); install(srvQ)
   const invalid = await Promise.all([
     findSubscriptionByOperation({ ...Q, uid: '' }), findSubscriptionByOperation({ ...Q, operationId: '' }), findSubscriptionByOperation({ ...Q, planId: '' }),

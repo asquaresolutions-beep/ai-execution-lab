@@ -90,6 +90,8 @@ export interface NormalizedSubEvent {
   cancelAtCycleEnd: boolean | null // Razorpay sub `cancel_at_cycle_end` (null if absent)
   /** subscription.notes.op — the server operation id stamped at /reactivate (CR-2); null if absent. */
   operationId: string | null
+  /** Razorpay `paid_count` of the subscription in this payload; null when absent (never guessed). */
+  paidCount?: number | null
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
@@ -136,6 +138,7 @@ export function parseRazorpayEvent(body: unknown, eventId: string): NormalizedSu
     currency: pay ? str(pay.currency) : null,
     cancelAtCycleEnd: bool(sub.cancel_at_cycle_end),
     operationId: notes ? str(notes.op) : null,
+    paidCount: typeof sub.paid_count === 'number' && Number.isFinite(sub.paid_count) ? sub.paid_count : null,
   }
 }
 
@@ -312,17 +315,22 @@ export function hasFreshReplacementIntent(current: Subscription | null | undefin
  *  - 'duplicate'  same event id as the last applied one
  *  - 'adopt_replacement'     activation/charge of the EXPLICITLY expected replacement
  *                 (replacementIntent: matched by subscription id, or by notes.op while the
- *                 id is not yet stored), with matching account, operation and plan id
+ *                 id is not yet stored), with matching account, operation and plan id — or
+ *                 ANY event of it whose payload reports paid_count ≥ 1 (it was paid, e.g. a
+ *                 halted/cancelled replacement whose activation webhook was lost)
  *  - 'correlate_replacement' another event of the expected replacement while its id is
  *                 not yet stored: records the id, changes nothing else
- *  - 'replacement_pending'   non-activation event of the expected replacement (authenticated,
- *                 pending, updated) — no state change
- *  - 'replacement_abandoned' the expected replacement ended before it was ever adopted
- *                 (cancelled/completed/halted): the intent is cleared, the id superseded
+ *  - 'replacement_pending'   non-paying event of the expected replacement (authenticated,
+ *                 pending, updated, HALTED — Razorpay can move a halted subscription back to
+ *                 active — or an end whose paid_count is unknown) — no state change
+ *  - 'replacement_abandoned' the expected replacement ENDED (cancelled/completed) with
+ *                 paid_count 0 confirmed in the payload: the intent is cleared, the id superseded
  *  - 'replacement_mismatch'  looks like the expected replacement but the operation id or
  *                 plan id does not match — never adopted, flagged for review
- *  - 'stale_subscription'    event of a subscription this account already moved away from
- *                 (supersededSubscriptions) — refused regardless of type or timestamp
+ *  - 'superseded_payment'    activation/charge of a subscription this account already moved
+ *                 away from: never adopted, but kept DURABLY (deferred) and flagged — the
+ *                 customer may have paid an old checkout; it is never silently discarded
+ *  - 'stale_subscription'    any other event of a superseded subscription — refused (no-op)
  *  - 'concurrent_subscription' activation/charge of an UNKNOWN subscription while the stored
  *                 one still renews — refused, kept durably (deferred), flagged (double charge?)
  *  - 'unexpected_subscription' any other event of an UNKNOWN subscription — never
@@ -333,21 +341,23 @@ export function hasFreshReplacementIntent(current: Subscription | null | undefin
 export type EventDecision =
   | 'apply' | 'out_of_order' | 'duplicate'
   | 'adopt_replacement' | 'correlate_replacement' | 'replacement_pending' | 'replacement_abandoned' | 'replacement_mismatch'
-  | 'stale_subscription' | 'concurrent_subscription' | 'unexpected_subscription'
+  | 'superseded_payment' | 'stale_subscription' | 'concurrent_subscription' | 'unexpected_subscription'
+  | 'stale_vs_provider'
   | 'no_account'
 
 /** Decisions whose event is kept DURABLY (ledger status 'deferred', not processed) for later correlation. */
 export function isDeferredDecision(d: EventDecision): boolean {
-  return d === 'unexpected_subscription' || d === 'concurrent_subscription'
+  return d === 'unexpected_subscription' || d === 'concurrent_subscription' || d === 'superseded_payment'
 }
 
 /** Decisions a human should review (reported by the webhook route). */
 export function isReviewDecision(d: EventDecision): boolean {
-  return d === 'concurrent_subscription' || d === 'unexpected_subscription' || d === 'replacement_mismatch'
+  return d === 'concurrent_subscription' || d === 'unexpected_subscription' || d === 'replacement_mismatch' || d === 'superseded_payment'
 }
 
 const ACTIVATION: ReadonlySet<RazorpayEventType> = new Set(['subscription.activated', 'subscription.charged'])
-const TERMINAL: ReadonlySet<RazorpayEventType> = new Set(['subscription.cancelled', 'subscription.completed', 'subscription.halted'])
+/** Razorpay-confirmed END of a subscription (halted is NOT an end: it can return to active). */
+const ENDED: ReadonlySet<RazorpayEventType> = new Set(['subscription.cancelled', 'subscription.completed'])
 
 export function classifyEvent(current: Subscription | null, event: NormalizedSubEvent): EventDecision {
   if (!current) return event.uid ? 'apply' : 'no_account'
@@ -370,13 +380,17 @@ export function classifyEvent(current: Subscription | null, event: NormalizedSub
     const operationOk = event.operationId == null ? byId : event.operationId === intent.operationId
     const planOk = event.planId != null && event.planId === intent.razorpayPlanId
     if (!accountOk || !operationOk || !planOk) return 'replacement_mismatch'
-    if (ACTIVATION.has(event.type)) return 'adopt_replacement'
-    if (TERMINAL.has(event.type)) return 'replacement_abandoned'
+    const paid = typeof event.paidCount === 'number' && event.paidCount >= 1
+    if (ACTIVATION.has(event.type) || paid) return 'adopt_replacement'
+    // Abandon only on a Razorpay-confirmed end that is confirmed UNPAID; an end with an
+    // unknown paid_count waits for reconcile (which reads paid_count from the snapshot).
+    if (ENDED.has(event.type) && event.paidCount === 0) return 'replacement_abandoned'
     return byOp ? 'correlate_replacement' : 'replacement_pending'
   }
 
-  // 3. a subscription this account already moved away from: never takes over
-  if (isSuperseded(current, E)) return 'stale_subscription'
+  // 3. a subscription this account already moved away from: never takes over. A PAYMENT of
+  //    it is kept durably and flagged (never silently discarded); other events are no-ops.
+  if (isSuperseded(current, E)) return ACTIVATION.has(event.type) ? 'superseded_payment' : 'stale_subscription'
 
   // 4. an UNKNOWN subscription: never automatically adopted
   if (ACTIVATION.has(event.type)) {
@@ -636,11 +650,12 @@ export function reconcileSubscription(
 // ── Replacement recovery from a Razorpay snapshot (CR-2) ──────────
 export type ReplacementDecision =
   | { kind: 'adopt'; next: Subscription }
-  | { kind: 'wait'; reason: 'not_paid_yet' | 'charge_pending' | 'unknown_status' }
+  | { kind: 'wait'; reason: 'not_paid_yet' | 'charge_pending' | 'unknown_status' | 'halted_unpaid' }
   | { kind: 'abandon'; next: Subscription; reason: 'ended_unpaid' | 'expired_unpaid' }
   | { kind: 'mismatch'; reason: 'subscription' | 'account' | 'operation' | 'plan' | 'no_intent' }
 
-const RZ_TERMINAL = new Set(['cancelled', 'expired', 'completed', 'halted'])
+/** Razorpay statuses that END a subscription for good (halted is NOT one: it can return to active). */
+const RZ_ENDED = new Set(['cancelled', 'expired', 'completed'])
 
 /**
  * PURE: decide what to do with the record's expected replacement given Razorpay's
@@ -690,7 +705,8 @@ export function reconcileReplacement(local: Subscription, snap: RazorpaySnapshot
       supersededSubscriptions: supersede(local.supersededSubscriptions, intent.razorpaySubscriptionId, 'abandoned_replacement', now),
     },
   })
-  if (RZ_TERMINAL.has(snap.status)) return abandon('ended_unpaid')
+  if (RZ_ENDED.has(snap.status)) return abandon('ended_unpaid')
+  if (snap.status === 'halted') return { kind: 'wait', reason: 'halted_unpaid' } // may still recover to active
   if (now - intent.createdAt >= REPLACEMENT_TTL_MS) return abandon('expired_unpaid')
   return { kind: 'wait', reason: snap.status === 'pending' ? 'charge_pending' : 'not_paid_yet' }
 }
