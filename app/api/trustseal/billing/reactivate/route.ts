@@ -22,6 +22,7 @@ import { getStore } from '@/lib/store/adapter'
 import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
 import { isRazorpayConfigured } from '@/lib/billing/plans'
 import { runReactivation } from '@/lib/billing/reactivation'
+import { reportError } from '@/lib/observability/errors'
 
 export const dynamic = 'force-dynamic'
 
@@ -41,6 +42,11 @@ export async function POST(req: Request) {
     newOperationId: () => randomUUID(),
     now: () => Date.now(),
   })
+  // CodeRabbit R3-3 / R3-4: e.g. a deferred-event replay that could not complete after a
+  // successful attach / adoption (the success stands; rows stay deferred for the daily reconcile)
+  if (result.review) {
+    await reportError('billing.reactivate.review', new Error(result.review), { severity: 'warning', meta: { uid: user.uid, status: result.status } })
+  }
   const body = result.body.shortUrl ? { ...result.body, keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ?? null } : result.body
   return NextResponse.json(body, { status: result.status, headers: { 'cache-control': 'private, no-store' } })
 }

@@ -658,6 +658,44 @@ export async function processDeferredEvents(
   return { reprocessed: pending.length, applied, stillDeferred, failed }
 }
 
+export interface DeferredReplayResult {
+  reprocessed: number
+  applied: number
+  stillDeferred: number
+  failed: number
+  /** The replay could not run (e.g. the deferred-row query failed): nothing was replayed. */
+  error?: string
+}
+
+/**
+ * BEST-EFFORT replay of the deferred events of `subscriptionId` (CodeRabbit R3-3 / R3-4) — the
+ * one replay entry point after a successful attach / adoption / heal, shared by /reactivate,
+ * /subscribe (via reconcileReplacementIntent) and the reconcile cron. It NEVER throws: a failure
+ * (e.g. the deferred-row query itself) is returned as `error`, so it cannot turn the success that
+ * preceded it into an error. Nothing is lost: rows that were not replayed stay 'deferred'
+ * (durable, unprocessed) and are replayed again by the daily reconcile — which replays the stored
+ * subscription's deferred rows on every run and queues the account for a priority retry when a
+ * replay fails (R2-9) — or re-processed by a redelivery of their own webhook.
+ */
+export async function replayDeferredEvents(
+  store: DocumentStore,
+  subscriptionId: string,
+  opts: Parameters<typeof processDeferredEvents>[2] = {},
+): Promise<DeferredReplayResult> {
+  try {
+    return await processDeferredEvents(store, subscriptionId, opts)
+  } catch (err) {
+    return { reprocessed: 0, applied: 0, stillDeferred: 0, failed: 0, error: String((err as Error)?.message ?? err).slice(0, 200) }
+  }
+}
+
+/** A review note for a replay that left work behind (undefined when it completed). */
+export function replayReview(subscriptionId: string, r: DeferredReplayResult): string | undefined {
+  if (r.error) return `deferred-event replay for ${subscriptionId} failed (${r.error}); rows kept deferred, replayed by the daily reconcile`
+  if (r.failed > 0) return `deferred-event replay for ${subscriptionId}: ${r.failed} row(s) failed; kept deferred, replayed by the daily reconcile`
+  return undefined
+}
+
 /**
  * Persist the scheduled-cancel flag immediately after a confirmed Razorpay
  * cancel-at-cycle-end request (Razorpay returned 200, so this is authoritative,

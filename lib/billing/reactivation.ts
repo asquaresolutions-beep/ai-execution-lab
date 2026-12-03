@@ -25,7 +25,7 @@ import { planOption } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription } from './model.ts'
 import type { RazorpaySnapshot } from './webhook.ts'
-import { beginReplacementIntent, attachReplacementSubscription, processDeferredEvents } from './writer.ts'
+import { beginReplacementIntent, attachReplacementSubscription, replayDeferredEvents, replayReview } from './writer.ts'
 import type { RetryOptions } from './writer.ts'
 import { reconcileReplacementIntent } from './reconcile.ts'
 import { checkoutExpireBy } from './razorpay.ts'
@@ -47,6 +47,8 @@ export interface ReactivationPorts {
 export interface ReactivationResponse {
   status: number
   body: Record<string, unknown>
+  /** Set when a human should look (e.g. a deferred-event replay that could not complete; CodeRabbit R3-3). */
+  review?: string
 }
 
 /** Resolve an EXISTING intent. Returns a response, or null when it ended and a new one may be created. */
@@ -55,7 +57,8 @@ async function resumeIntent(store: DocumentStore, uid: string, ports: Reactivati
   switch (r.outcome) {
     case 'adopted':
     case 'adopted_elsewhere':
-      return { status: 200, body: { ok: true, reactivated: true, subscriptionId: r.replacementId ?? null } }
+      // CodeRabbit R3-4: the adoption stands even if the replay after it failed (rows kept deferred)
+      return { status: 200, body: { ok: true, reactivated: true, subscriptionId: r.replacementId ?? null }, ...(r.replayError ? { review: r.replayError } : {}) }
     case 'waiting': {
       // Same subscription, still unpaid: hand back ITS checkout (no second subscription).
       // Re-read (CodeRabbit M13): a webhook may have adopted it meanwhile, or another intent
@@ -154,6 +157,9 @@ export async function runReactivation(store: DocumentStore, uid: string, ports: 
   const attached = await attachReplacementSubscription(store, uid, operationId, { razorpaySubscriptionId: created.id, shortUrl: created.shortUrl }, now, ports.retry)
   if (attached === 'adopted') return { status: 200, body: { ok: true, reactivated: true, subscriptionId: created.id } }
   if (attached !== 'attached') return { status: 409, body: { error: 'reactivation_conflict' } }
-  await processDeferredEvents(store, created.id, { retry: ports.retry, confirm: ports.fetchSnapshot }) // R2-4
-  return { status: 200, body: { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl } }
+  // R2-4: replayed events get the provider confirmation. CodeRabbit R3-3: BEST-EFFORT — the attach
+  // above succeeded and its checkout link is returned whatever the replay does; rows not replayed
+  // stay 'deferred' and are replayed by the daily reconcile (see replayDeferredEvents).
+  const review = replayReview(created.id, await replayDeferredEvents(store, created.id, { retry: ports.retry, confirm: ports.fetchSnapshot }))
+  return { status: 200, body: { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl }, ...(review ? { review } : {}) }
 }

@@ -80,7 +80,7 @@ export async function runCheckout(store: DocumentStore, req: CheckoutRequest, po
     switch (r.outcome) {
       case 'adopted':
       case 'adopted_elsewhere':
-        return { status: 409, body: { error: 'already_subscribed' } }
+        return { status: 409, body: { error: 'already_subscribed' }, ...(r.replayError ? { review: r.replayError } : {}) } // R3-4: adoption stands
       case 'in_flight':
         return retryable(409, 'reactivation_in_progress')
       case 'unknown':
