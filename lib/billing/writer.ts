@@ -630,7 +630,13 @@ export async function processSubscriptionEvent(
 export async function processDeferredEvents(
   store: DocumentStore,
   subscriptionId: string,
-  opts: { resolvePlan?: PlanResolver; now?: () => number; retry?: RetryOptions } = {},
+  opts: {
+    resolvePlan?: PlanResolver
+    now?: () => number
+    retry?: RetryOptions
+    /** Same provider confirmation as live webhooks (CodeRabbit R2-4) — passed to every replay. */
+    confirm?: (subscriptionId: string) => Promise<RazorpaySnapshot | null>
+  } = {},
 ): Promise<{ reprocessed: number; applied: number; stillDeferred: number; failed: number }> {
   const rows = await store.query<BillingEvent>(BILLING_EVENTS, { where: [{ field: 'subscriptionId', op: '==', value: subscriptionId }] })
   const pending = rows
