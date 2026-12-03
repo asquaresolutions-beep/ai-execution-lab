@@ -284,3 +284,25 @@ test('webhook (R3-6): first delivery and a redelivery of the SAME reason share o
   assert.equal((await reviewRows(s, eventId)).length, 1, 'the redelivery deduplicates with the first record (same key)')
   assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan;reported$/)
 })
+
+test('cron (R3-4 follow-up): a replay that could not run is still a named warning, with the heal kept', async () => {
+  const s = await freshStore(null)
+  const rz = razorpay()
+  const uid = 'user_syn_cron_replay', sid = 'sub_syn_cron_replay'
+  await s.set(SUBSCRIPTIONS, uid, activePro({ id: uid, accountId: uid, razorpaySubscriptionId: sid, currentEnd: NOW + 10 * DAY }))
+  rz.subs.set(sid, { id: sid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 2, notes: { uid }, current_start: Math.floor(NOW / 1000), current_end: Math.floor((NOW + 30 * DAY) / 1000) }) // drift → heal
+  const query = s.query.bind(s)
+  s.query = async (c, q) => { if (c === BILLING_EVENTS) throw new Error('UNAVAILABLE (synthetic deferred-row query)'); return query(c, q) }
+  const before = (await s.query('error_reports')).length
+  const res = await cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+  s.query = query
+  assert.equal(res.status, 200)
+  const d = (await s.get(SUBSCRIPTIONS, uid)).data
+  assert.equal(d.currentEnd, Math.floor((NOW + 30 * DAY) / 1000) * 1000, 'the heal is committed')
+  const reports = (await s.query('error_reports')).slice(before).map((r) => r.data).filter((r) => r.scope === 'cron.billing_reconcile.review')
+  assert.equal(reports.length, 1)
+  const w = reports[0].meta.warnings.find((x) => x.uid === uid)
+  assert.ok(w, 'the failed replay is a warning')
+  assert.equal(w.what, 'deferred event replay failed (retried next run)')
+  assert.match(String(w.error), /UNAVAILABLE/)
+})

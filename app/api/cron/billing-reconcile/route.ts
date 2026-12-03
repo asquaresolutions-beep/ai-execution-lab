@@ -51,16 +51,18 @@ export async function GET(req: Request) {
       // Identity guard refusals, unmapped plan ids, replacement problems, unresolved checkout
       // retirements, failed replays and per-account errors are never silent.
       const retireIssue = !!o.retirePending && (o.retirePending.pending > 0 || o.retirePending.paid.length > 0)
-      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || (o.deferredReplay?.failed ?? 0) > 0) {
+      // a replay that could not run at all (CodeRabbit R3-4: returned with the heal, no longer thrown)
+      const replayIssue = (o.deferredReplay?.failed ?? 0) > 0 || !!o.deferredReplay?.error
+      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || replayIssue) {
         const what = o.skipped === 'error' ? 'account reconcile failed (isolated; retried next run)'
           : o.skipped === 'identity_mismatch' ? 'snapshot identity mismatch (skipped)'
           : o.replacement === 'mismatch' ? 'replacement subscription identity mismatch (not adopted)'
             : o.replacement === 'retire_unresolved' ? 'expired replacement could not be retired at Razorpay yet (kept, retried)'
             : o.skipped === 'replacement_unknown' ? 'replacement status unknown (old subscription left untouched)'
               : retireIssue ? 'unpaid checkout retirement unresolved / possibly paid (blocks new checkouts)'
-                : (o.deferredReplay?.failed ?? 0) > 0 ? 'deferred event replay failed (retried next run)'
+                : replayIssue ? 'deferred event replay failed (retried next run)'
                   : 'unmapped Razorpay plan id'
-        warnings.push({ uid: o.uid, what, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? null, retirePending: o.retirePending ?? null })
+        warnings.push({ uid: o.uid, what, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? o.deferredReplay?.error ?? null, retirePending: o.retirePending ?? null })
       }
     }
     if (warnings.length || unaudited.length || truncated || retryOverflow.length) {
