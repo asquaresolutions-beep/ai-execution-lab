@@ -141,8 +141,19 @@ export async function runCheckout(store: DocumentStore, req: CheckoutRequest, po
   } catch (err) {
     // CodeRabbit R2-10: if the record already holds THIS checkout, the write landed (its response
     // was lost): it is published — never cancel it; this request is the winner.
-    let stored: Subscription | null = null
-    try { stored = await readThrowing(store, req.uid) } catch { stored = null }
+    let stored: Subscription | null
+    try {
+      stored = await readThrowing(store, req.uid)
+    } catch {
+      // CodeRabbit R3-2: ownership UNKNOWN (the write may have landed and published this checkout).
+      // Never cancel it blind: answer retryable and keep it. A retry reads the record again — if it
+      // holds this checkout it is reused (same plan); if not, nobody ever received its URL and it
+      // lapses unpaid at its 48 h expire_by (any payment of it is deferred + flagged, never dropped).
+      return {
+        ...retryable(503, 'checkout_state_unknown'),
+        review: `checkout ${created.id} created but its ownership could not be read (store unavailable) — not cancelled; reused on retry if stored, otherwise it expires unpaid (expire_by)`,
+      }
+    }
     if (stored?.razorpaySubscriptionId === created.id) {
       return { status: 200, body: { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl } }
     }
