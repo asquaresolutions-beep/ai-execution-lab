@@ -273,7 +273,10 @@ for (const order of ['old-first', 'new-first']) {
   ok('classify: ABORTED / ALREADY_EXISTS / NOT_FOUND → conflict', ['ABORTED', 'ALREADY_EXISTS', 'NOT_FOUND'].every((x) => classifyStoreFailure(409, body(x)) === 'conflict'))
   ok('classify: UNAVAILABLE / DEADLINE_EXCEEDED / INTERNAL / RESOURCE_EXHAUSTED → retryable', ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'RESOURCE_EXHAUSTED'].every((x) => classifyStoreFailure(503, body(x)) === 'retryable'))
   ok('classify: bare 429/5xx → retryable; PERMISSION_DENIED / INVALID_ARGUMENT → fatal', classifyStoreFailure(503, 'oops') === 'retryable' && classifyStoreFailure(403, body('PERMISSION_DENIED')) === 'fatal' && classifyStoreFailure(400, body('INVALID_ARGUMENT')) === 'fatal')
-  ok('pickMasked: only listed present fields; rejects unsafe field names', JSON.stringify(pickMasked({ a: 1, b: 2 }, ['a', 'c'])) === '{"a":1}' && (() => { try { pickMasked({}, ['a.b']); return false } catch { return true } })())
+  // CodeRabbit 8cd2e60 M9: a mask field ABSENT from the data is now rejected (Firestore would
+  // delete it while a merge keeps it), instead of being silently skipped.
+  const throws = (f) => { try { f(); return false } catch { return true } }
+  ok('pickMasked: only listed fields; rejects an absent mask field and unsafe field names', JSON.stringify(pickMasked({ a: 1, b: 2 }, ['a'])) === '{"a":1}' && throws(() => pickMasked({ a: 1, b: 2 }, ['a', 'c'])) && throws(() => pickMasked({}, ['a.b'])))
 }
 
 // ══ static: no unprotected subscription writer remains ══

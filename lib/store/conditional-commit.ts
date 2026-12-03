@@ -58,6 +58,9 @@ export type CommitFailureKind = 'conflict' | 'retryable' | 'fatal'
 // gRPC status names Firestore returns in the JSON error body (`error.status`).
 const CONFLICT = new Set(['FAILED_PRECONDITION', 'ABORTED', 'ALREADY_EXISTS', 'NOT_FOUND'])
 const RETRYABLE = new Set(['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'RESOURCE_EXHAUSTED'])
+/** Explicitly terminal statuses: never retried, whatever the HTTP code. */
+const TERMINAL = new Set(['PERMISSION_DENIED', 'UNAUTHENTICATED', 'INVALID_ARGUMENT', 'OUT_OF_RANGE', 'UNIMPLEMENTED', 'DATA_LOSS'])
+const RETRYABLE_HTTP = [429, 500, 502, 503, 504]
 
 /**
  * PURE: classify a failed Firestore commit / read response.
@@ -65,7 +68,10 @@ const RETRYABLE = new Set(['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'RESO
  *               ABORTED, ALREADY_EXISTS, NOT_FOUND) → nothing was written; re-read and re-decide.
  *  - retryable: transient (UNAVAILABLE, DEADLINE_EXCEEDED, INTERNAL, RESOURCE_EXHAUSTED, or an
  *               HTTP 429/500/502/503/504 without a recognisable status) → back off and retry.
- *  - fatal:     anything else (auth, permission, invalid argument…) → do not retry.
+ *  - fatal:     an explicitly terminal status (PERMISSION_DENIED, UNAUTHENTICATED,
+ *               INVALID_ARGUMENT, OUT_OF_RANGE, UNIMPLEMENTED, DATA_LOSS), or any other
+ *               status on a non-retryable HTTP code → do not retry. An unrecognised status
+ *               (UNKNOWN, CANCELLED …) on 429/5xx is retryable.
  * The exact status Firestore uses for a failed `currentDocument` precondition is not
  * documented, so every precondition-shaped status is treated as a conflict (safe: a
  * conflict only ever causes a fresh read).
@@ -79,7 +85,10 @@ export function classifyStoreFailure(httpStatus: number, body: string): CommitFa
   } catch { /* non-JSON body */ }
   if (CONFLICT.has(status)) return 'conflict'
   if (RETRYABLE.has(status)) return 'retryable'
-  if (!status && [429, 500, 502, 503, 504].includes(httpStatus)) return 'retryable'
+  if (TERMINAL.has(status)) return 'fatal'
+  // CodeRabbit M11: an absent OR unrecognised status (e.g. UNKNOWN, CANCELLED) falls back to the
+  // HTTP code — a 503 is retryable whatever the body says (retrying is safe: it re-reads first).
+  if (RETRYABLE_HTTP.includes(httpStatus)) return 'retryable'
   return 'fatal'
 }
 
@@ -89,12 +98,18 @@ export const DOC_ID_FIELD = '__name__'
 /** Top-level field names usable in an update mask without quoting. */
 export const SIMPLE_FIELD = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-/** PURE: copy only the masked top-level fields that are present on `data`. */
+/**
+ * PURE: copy the masked top-level fields. Contract (CodeRabbit M9): EVERY mask field must be
+ * present on `data` — with Firestore an `updateMask` field absent from `fields` DELETES the
+ * stored field, while a field missing from a plain merge is kept, so an absent field would make
+ * the two backends diverge. Such a write is rejected (before anything is written).
+ */
 export function pickMasked(data: Record<string, unknown>, mask: string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   for (const k of mask) {
     if (!SIMPLE_FIELD.test(k)) throw new Error(`unsupported mask field "${k}"`)
-    if (Object.prototype.hasOwnProperty.call(data, k)) out[k] = data[k]
+    if (!Object.prototype.hasOwnProperty.call(data, k)) throw new Error(`mask field "${k}" is not present in the write data`)
+    out[k] = data[k]
   }
   return out
 }

@@ -117,11 +117,12 @@ export class FirestoreStore implements DocumentStore {
     }
     if (res.status === 404) return null
     if (!res.ok) {
-      const body = await res.text()
+      const body = await readBody(res, 'getVersioned')
       if (classifyStoreFailure(res.status, body) === 'retryable') throw new RetryableStoreError(`Firestore getVersioned ${res.status}`)
       throw new Error(`Firestore getVersioned ${res.status}`)
     }
-    const doc = (await res.json()) as FirestoreDoc
+    // CodeRabbit M10: an interrupted body is transport (retryable); complete-but-invalid JSON is not.
+    const doc = JSON.parse(await readBody(res, 'getVersioned')) as FirestoreDoc
     // updateTime is passed back VERBATIM as the precondition (microsecond-aligned; never parsed).
     if (!doc.updateTime) throw new Error('Firestore getVersioned: response has no updateTime')
     return { id, data: fromFirestoreFields(doc.fields) as T, version: doc.updateTime }
@@ -143,7 +144,7 @@ export class FirestoreStore implements DocumentStore {
       throw new RetryableStoreError(`Firestore commit network: ${(e as Error).message}`)
     }
     if (res.ok) return true
-    const text = await res.text()
+    const text = await readBody(res, 'commit')
     const kind = classifyStoreFailure(res.status, text)
     if (kind === 'conflict') return false
     if (kind === 'retryable') throw new RetryableStoreError(`Firestore commit ${res.status}`)
@@ -227,6 +228,19 @@ export class FirestoreStore implements DocumentStore {
     // Read back the new value.
     const doc = await this.get(collection, id)
     return (doc?.data?.[field] as number) ?? by
+  }
+}
+
+/**
+ * Read a response body; a transport failure while reading (connection dropped after the
+ * headers arrived) is a RetryableStoreError (CodeRabbit M10). Safe to retry: every billing
+ * write re-reads and is conditional.
+ */
+async function readBody(res: Response, what: string): Promise<string> {
+  try {
+    return await res.text()
+  } catch (e) {
+    throw new RetryableStoreError(`Firestore ${what} body read interrupted: ${(e as Error)?.message ?? e}`)
   }
 }
 

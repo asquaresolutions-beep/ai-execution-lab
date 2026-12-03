@@ -564,5 +564,16 @@ const uidOfSub = (id) => id.replace(/^sub_/, '')
   ok('I4/cron: retire_pending retried each run — unresolved while cancel fails, resolved once Razorpay confirms', first.status === 200 && r1.retirePending?.pending === 1 && r2.retirePending?.resolved === 1 && r2.retirePending?.pending === 0 && d.supersededSubscriptions.some((x) => x.razorpaySubscriptionId === 'sub_syn_orphan' && x.kind === 'unpaid_checkout') && rz.subs.get('sub_syn_orphan').status === 'cancelled')
 }
 
+// ═══════════ C7 · test fake keeps the production commit contract (A2, A1) ═══════════
+{
+  const s = makeFakeStore(); s._set('c', 'w1', { x: 0 }); const v = s.version('c', 'w1'); const w0 = s.writes()
+  let threw = false
+  try { await s.commitAtomic([{ collection: 'c', id: 'w1', data: { x: 1 }, precondition: { version: v } }, { collection: 'c', id: 'w2', data: { y: 1 }, mask: ['z'], precondition: { exists: false } }]) } catch { threw = true }
+  ok('A2: fake commit with a bad second write throws and changes NOTHING (doc, version, write count)', threw && (await s.get('c', 'w1')).data.x === 0 && s.version('c', 'w1') === v && s.writes() === w0 && (await s.get('c', 'w2')) === null)
+  let inc = false
+  try { await s.increment('c', 'w1', 'x', 1) } catch { inc = true }
+  ok('A1: the fake refuses increment loudly instead of pretending it worked', inc)
+}
+
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

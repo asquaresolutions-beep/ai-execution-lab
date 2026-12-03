@@ -56,7 +56,8 @@ export function makeFakeStore(opts = {}) {
       if (q.orderBy) rows.sort((a, b) => { const x = val(a, q.orderBy.field), y = val(b, q.orderBy.field); return (x === y ? 0 : x < y ? -1 : 1) * (q.orderBy.dir === 'desc' ? -1 : 1) })
       return q.limit ? rows.slice(0, q.limit) : rows
     },
-    async increment() { return 0 },
+    // Not used by any billing path; fail loudly instead of pretending (CodeRabbit A1 hardening).
+    async increment() { throw new Error('fake billing store: increment is not supported') },
     async getVersioned(c, id) {
       await yieldTicks(jitter())
       stats.reads++
@@ -78,19 +79,21 @@ export function makeFakeStore(opts = {}) {
         const okPre = 'exists' in p ? exists === p.exists : exists && (ver.get(key) ?? '0') === p.version
         if (!okPre) { stats.conflicts++; return false }
       }
-      for (const w of ws) {
+      // PREPARE every write first (CodeRabbit A2/M8): a preparation error (uncloneable data,
+      // a mask field absent from the data — same contract as lib/store/conditional-commit.ts)
+      // throws before ANY document, version or counter changes.
+      const prepared = ws.map((w) => {
         const key = k(w.collection, w.id)
         const data = clone(w.data)
-        if (w.mask) {
-          const picked = {}
-          for (const f of w.mask) if (Object.prototype.hasOwnProperty.call(data, f)) picked[f] = data[f]
-          m.set(key, { ...(m.get(key) || { id: w.id }), ...picked })
-        } else {
-          m.set(key, { ...data, id: w.id })
+        if (!w.mask) return [key, { ...data, id: w.id }]
+        const picked = {}
+        for (const f of w.mask) {
+          if (!Object.prototype.hasOwnProperty.call(data, f)) throw new Error(`mask field "${f}" is not present in the write data`)
+          picked[f] = data[f]
         }
-        bump(key)
-        writes++
-      }
+        return [key, { ...(m.get(key) || { id: w.id }), ...picked }]
+      })
+      for (const [key, doc] of prepared) { m.set(key, doc); bump(key); writes++ }
       stats.commits++
       return true
     },
