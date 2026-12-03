@@ -79,8 +79,9 @@ export async function POST(req: Request) {
       const reportId = await reportError('webhook.razorpay.review', new Error(`${pendingReview} (reported on redelivery)`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, review: pendingReview },
-        // R2-11: idempotent by event id — concurrent redeliveries create ONE warning
-        dedupeKey: `review:${event.eventId}`,
+        // R2-11 / CodeRabbit R3-6: idempotent per event AND reason — concurrent redeliveries create ONE
+        // warning, while a changed reason for the same event gets its own (never suppressed)
+        dedupeKey: reviewKey(event.eventId, pendingReview),
       })
       // CodeRabbit R3-5: marked reported ONLY once the warning is stored; otherwise the marker is
       // kept and Razorpay is asked to redeliver (non-2xx) until it is.
@@ -99,10 +100,12 @@ export async function POST(req: Request) {
     // response is non-2xx, so Razorpay redelivers and the warning is reported then.
     let reviewLost = false
     if ((decision && isReviewDecision(decision)) || unmappedPlan) {
+      // the same reason the ledger marker records (`;review=<reason>`), so a redelivery deduplicates with it
+      const reason = unmappedPlan ? 'unmapped_plan' : String(decision)
       const reportId = await reportError('webhook.razorpay.review', new Error(unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, deferred: deferred === true },
-        dedupeKey: `review:${event.eventId}`,
+        dedupeKey: reviewKey(event.eventId, reason),
       })
       if (!reportId) reviewLost = true
       else if (!deferred) { try { await markReviewReported(store, event.eventId) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ } }
@@ -133,6 +136,15 @@ export async function POST(req: Request) {
     await reportError('webhook.razorpay', err, { severity: 'error' })
     return NextResponse.json({ error: 'processing_failed' }, { status: 500 })
   }
+}
+
+/**
+ * Dedupe key of a review warning: one record per (event, reason). CodeRabbit R3-6: keyed by the
+ * event id alone, a redelivery whose reason CHANGED (e.g. unexpected_subscription → concurrent_
+ * subscription once the stored subscription renews again) was silently deduplicated away.
+ */
+function reviewKey(eventId: string, reason: string): string {
+  return `review:${eventId}:${reason}`
 }
 
 /**

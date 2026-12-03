@@ -179,7 +179,9 @@ test('R2-11: a review warning keyed by event id is written ONCE, however many de
   const rows = (await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review')
   assert.equal(rows.length, 1)
   const route = (await import('node:fs')).readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
-  assert.equal((route.match(/dedupeKey: `review:\$\{event\.eventId\}`/g) || []).length, 2, 'both review paths use the event-id key')
+  // R3-6 (tightened): both review paths key by event id AND reason through ONE helper
+  assert.equal((route.match(/dedupeKey: reviewKey\(event\.eventId, /g) || []).length, 2, 'both review paths use the (event, reason) key')
+  assert.match(route, /function reviewKey\(eventId: string, reason: string\): string \{\s*return `review:\$\{eventId\}:\$\{reason\}`/)
 })
 
 test('webhook (M14 / R2-21): a duplicate carrying an UNREPORTED review is reported once and marked, through the real route', async () => {
@@ -195,7 +197,7 @@ test('webhook (M14 / R2-21): a duplicate carrying an UNREPORTED review is report
   assert.deepEqual([await a.json(), await b.json()], [{ ok: true, duplicate: true }, { ok: true, duplicate: true }])
   const reviews = (await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review')
   assert.equal(reviews.length, 1, 'reported exactly once')
-  assert.equal(reviews[0].id, `review:${eventId}`)
+  assert.equal(reviews[0].id, `review:${eventId}:unmapped_plan`) // R3-6: keyed by event AND reason
   assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan;reported$/)
   const again = await deliver()
   assert.deepEqual(await again.json(), { ok: true, duplicate: true })
@@ -251,4 +253,19 @@ test('webhook (R3-5): a deferred event whose warning could not be stored is rede
   const again = await deliver()
   assert.equal(again.status, 200)
   assert.equal((await reviewRows(s, eventId)).length, 1)
+})
+
+test('webhook (R3-6): a CHANGED review reason for the same event is reported, not suppressed by the older key', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true })) // the stored subscription does NOT renew
+  razorpay()
+  const eventId = 'evt_syn_r36'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: Math.floor(NOW / 1000), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } } } } })
+  const first = await (await deliver()).json()
+  assert.equal(first.decision, 'unexpected_subscription')
+  await s.set(SUBSCRIPTIONS, UID, activePro({ cancelAtCycleEnd: false })) // cancel withdrawn: the same event is now a possible double charge
+  const [a, b] = await Promise.all([deliver(), deliver()]) // concurrent redeliveries, same NEW reason
+  assert.deepEqual([(await a.json()).decision, (await b.json()).decision], ['concurrent_subscription', 'concurrent_subscription'])
+  const rows = await reviewRows(s, eventId)
+  assert.deepEqual(rows.map((r) => r.data.meta.decision).sort(), ['concurrent_subscription', 'unexpected_subscription'], 'one record per reason')
+  assert.deepEqual(rows.map((r) => r.id).sort(), [`review:${eventId}:concurrent_subscription`, `review:${eventId}:unexpected_subscription`])
 })
