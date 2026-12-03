@@ -310,6 +310,54 @@ export function explicitlyUnpaid(event: NormalizedSubEvent): boolean {
   return event.paidCount === 0
 }
 
+// ── Initial payment evidence (CodeRabbit R3-1) ────────────────────
+/**
+ * PURE: does the event carry evidence that the subscription HAS been paid? paid_count ≥ 1, or an
+ * activation/charge that does not explicitly report paid_count 0 (legacy payloads without
+ * paid_count keep their previous meaning). A pending / halted / cancelled / updated event without
+ * paid_count ≥ 1 is NOT payment evidence.
+ */
+export function eventShowsPayment(event: NormalizedSubEvent): boolean {
+  if (typeof event.paidCount === 'number' && event.paidCount >= 1) return true
+  return ACTIVATION.has(event.type) && !explicitlyUnpaid(event)
+}
+
+/** PURE: does a Razorpay snapshot show a payment? paid_count ≥ 1, or status 'active' when paid_count is unknown. */
+export function snapshotShowsPayment(snap: RazorpaySnapshot): boolean {
+  if (typeof snap.paidCount === 'number') return snap.paidCount >= 1
+  return snap.status === 'active'
+}
+
+/**
+ * PURE: a record whose subscription has never been CONFIRMED paid: no record yet, the minimal
+ * 'none' record, or a 'created' checkout. Every paid status (active / past_due / halted) is only
+ * ever entered with payment evidence, so a record in one of them was paid at some point.
+ */
+export function neverPaidRecord(record: Subscription | null | undefined): boolean {
+  return !record || record.status === 'created' || record.status === 'none'
+}
+
+/** Statuses deriveEntitlement grants on (with a period): never entered without payment evidence. */
+const PAID_STATES: ReadonlySet<SubscriptionStatus> = new Set(['active', 'past_due', 'halted'])
+
+/**
+ * PURE (CodeRabbit R3-1): keep a never-paid record unpaid when the event / snapshot applied to it
+ * carries no payment evidence. Its status never moves into a paid state (it keeps the status it
+ * had: 'created' / 'none'; an END — cancelled / expired — is still recorded), and it holds NO paid
+ * period: currentStart / currentEnd / cancelAtCycleEnd are cleared, so neither the past_due grace
+ * nor the cancelled / halted "rest of the paid period" can ever grant access. Records that were
+ * paid before are never passed here (their behaviour is unchanged).
+ */
+function holdUnpaid(prevStatus: SubscriptionStatus, next: Subscription): Subscription {
+  return {
+    ...next,
+    status: PAID_STATES.has(next.status) ? prevStatus : next.status,
+    currentStart: null,
+    currentEnd: null,
+    cancelAtCycleEnd: false,
+  }
+}
+
 /** PURE: has this account explicitly moved away from subscription `id`? */
 export function isSuperseded(current: Subscription | null, id: string): boolean {
   return !!current?.supersededSubscriptions?.some((x) => x.razorpaySubscriptionId === id)
@@ -576,10 +624,7 @@ export function applyTransition(
 
   const mapped = STATUS_BY_EVENT[event.type]
   const regress = event.type === 'subscription.authenticated' && current != null && PAID_OR_LATER.has(current.status)
-  // CodeRabbit R2-5: an activation/charge that explicitly reports paid_count 0 is no payment
-  // evidence — it never moves the record into a paid state (the confirmed charge will).
-  const noPaymentYet = ACTIVATION.has(event.type) && explicitlyUnpaid(event)
-  if (mapped && !regress && !noPaymentYet) next.status = mapped
+  if (mapped && !regress) next.status = mapped
 
   switch (event.type) {
     case 'subscription.activated':
@@ -605,10 +650,15 @@ export function applyTransition(
       break
   }
 
-  next.lastEventId = event.eventId
-  next.lastEventAt = event.createdAt
-  next.updatedAt = event.createdAt
-  return next
+  // CodeRabbit R2-5 / R3-1: a subscription never confirmed paid gains NO paid state and NO paid
+  // period from an event without payment evidence — e.g. `activated` with paid_count 0, then a
+  // `pending` / `halted` / `cancelled` with paid_count 0. The confirmed charge grants it.
+  const held = neverPaidRecord(current) && !eventShowsPayment(event) ? holdUnpaid(current?.status ?? 'created', next) : next
+
+  held.lastEventId = event.eventId
+  held.lastEventAt = event.createdAt
+  held.updatedAt = event.createdAt
+  return held
 }
 
 // ── Reconciliation (snapshot-based healing) ───────────────────────
@@ -695,22 +745,23 @@ export function reconcileSubscription(
   if (!mapped) return { changed: false, next: local, from: local?.status ?? 'none', to: local?.status ?? 'none' }
 
   const base = local ?? skeleton(uid, snap.subscriptionId)
-  const next: Subscription = { ...base }
+  const healed: Subscription = { ...base }
   const resolved = resolvePlanIdentity(local, snap.subscriptionId, snap.planId, resolvePlan)
-  next.plan = resolved.plan
-  next.interval = resolved.interval
-  // CodeRabbit R2-5: a snapshot that explicitly reports paid_count 0 never PROMOTES the record
-  // into a paid state (active / past_due / halted); its status stays as it was.
-  const promotesUnpaid = snap.paidCount === 0 && (mapped === 'active' || mapped === 'past_due' || mapped === 'halted') && !(local && PAID_OR_LATER.has(local.status))
-  next.status = promotesUnpaid ? base.status : mapped
-  next.razorpaySubscriptionId = snap.subscriptionId
-  if (snap.planId) next.razorpayPlanId = snap.planId
-  if (snap.currentStart != null) next.currentStart = snap.currentStart
-  if (snap.currentEnd != null) next.currentEnd = snap.currentEnd
+  healed.plan = resolved.plan
+  healed.interval = resolved.interval
+  healed.status = mapped
+  healed.razorpaySubscriptionId = snap.subscriptionId
+  if (snap.planId) healed.razorpayPlanId = snap.planId
+  if (snap.currentStart != null) healed.currentStart = snap.currentStart
+  if (snap.currentEnd != null) healed.currentEnd = snap.currentEnd
   // Honor Razorpay's scheduled-cancel flag (covers cancels done directly in the
   // Razorpay dashboard); fall back to the cancelled-with-future-end inference.
-  next.cancelAtCycleEnd = snap.cancelAtCycleEnd === true
+  healed.cancelAtCycleEnd = snap.cancelAtCycleEnd === true
     || (mapped === 'cancelled' && snap.currentEnd != null && snap.currentEnd > now)
+  // CodeRabbit R2-5 / R3-1: a snapshot without payment evidence (paid_count 0) never promotes a
+  // never-paid record into a paid state and never gives it a paid period (no grace, no
+  // cancelled / halted "rest of period"); the same rule as the webhook path.
+  const next = neverPaidRecord(local) && !snapshotShowsPayment(snap) ? holdUnpaid(base.status, healed) : healed
   next.updatedAt = now
 
   const changed = !local
