@@ -201,3 +201,54 @@ test('webhook (M14 / R2-21): a duplicate carrying an UNREPORTED review is report
   assert.deepEqual(await again.json(), { ok: true, duplicate: true })
   assert.equal((await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review').length, 1, 'an ordinary duplicate does not repeat it')
 })
+
+// ── CodeRabbit review 6174053323 on 117929c: R3-5 (warning durability) / R3-6 (reason-specific dedupe) ──
+/** Make the error_reports store fail while `ctl.fail` is true (the subscription store keeps working). */
+function failingReports(s) {
+  const ctl = { fail: true }
+  const create = s.create.bind(s), set = s.set.bind(s)
+  s.create = async (c, id, d) => { if (c === 'error_reports' && ctl.fail) throw new Error('UNAVAILABLE (synthetic error_reports)'); return create(c, id, d) }
+  s.set = async (c, id, d) => { if (c === 'error_reports' && ctl.fail) throw new Error('UNAVAILABLE (synthetic error_reports)'); return set(c, id, d) }
+  return ctl
+}
+function signedDelivery(eventId, payload) {
+  const body = JSON.stringify(payload)
+  const sig = createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(body, 'utf8').digest('hex')
+  return () => webhook.POST(new Request('http://local.test/api/trustseal/webhooks/razorpay', { method: 'POST', headers: { 'x-razorpay-signature': sig, 'x-razorpay-event-id': eventId, 'content-type': 'application/json' }, body }))
+}
+const reviewRows = async (s, eventId) => (await s.query('error_reports')).filter((r) => r.data.scope === 'webhook.razorpay.review' && r.data.meta?.eventId === eventId)
+
+test('webhook (R3-5): a review warning that could NOT be stored is never marked reported; Razorpay redelivers until it is', async () => {
+  const s = await freshStore(activePro({ plan: 'free', razorpayPlanId: 'plan_syn_unknown' }))
+  razorpay()
+  const ctl = failingReports(s)
+  const eventId = 'evt_syn_r35'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: Math.floor(NOW / 1000), payload: { subscription: { entity: { id: 'sub_syn_A', plan_id: 'plan_syn_unknown', status: 'active', notes: { uid: UID } } } } })
+  const first = await deliver() // applied with ;review=unmapped_plan, but the warning cannot be stored
+  assert.equal(first.status, 500, 'non-2xx: the warning is not durable yet, so Razorpay must redeliver')
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan$/, 'the pending review marker is KEPT')
+  assert.equal((await reviewRows(s, eventId)).length, 0)
+  const second = await deliver() // duplicate path, store still failing
+  assert.equal(second.status, 500)
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan$/, 'still not marked')
+  ctl.fail = false
+  const res = await Promise.all([deliver(), deliver(), deliver()]) // concurrent redeliveries once the store recovers
+  for (const r of res) assert.deepEqual(await r.json(), { ok: true, duplicate: true })
+  assert.equal((await reviewRows(s, eventId)).length, 1, 'stored exactly once')
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan;reported$/, 'marked exactly once')
+})
+
+test('webhook (R3-5): a deferred event whose warning could not be stored is redelivered (non-2xx), then reported', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  razorpay()
+  const ctl = failingReports(s)
+  const eventId = 'evt_syn_r35_def'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: Math.floor(NOW / 1000), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } } } } })
+  const first = await deliver()
+  assert.equal(first.status, 500)
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.status, 'deferred', 'kept durably')
+  ctl.fail = false
+  const again = await deliver()
+  assert.equal(again.status, 200)
+  assert.equal((await reviewRows(s, eventId)).length, 1)
+})

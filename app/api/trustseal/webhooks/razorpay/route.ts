@@ -76,13 +76,16 @@ export async function POST(req: Request) {
     // CodeRabbit M14: a warning recorded with the original commit but never reported (lost
     // response → retry → duplicate) is reported now, exactly once.
     if (duplicate && pendingReview) {
-      await reportError('webhook.razorpay.review', new Error(`${pendingReview} (reported on redelivery)`), {
+      const reportId = await reportError('webhook.razorpay.review', new Error(`${pendingReview} (reported on redelivery)`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, review: pendingReview },
         // R2-11: idempotent by event id — concurrent redeliveries create ONE warning
         dedupeKey: `review:${event.eventId}`,
       })
-      try { await markReviewReported(store, event.eventId) } catch { /* reported again next redelivery at worst */ }
+      // CodeRabbit R3-5: marked reported ONLY once the warning is stored; otherwise the marker is
+      // kept and Razorpay is asked to redeliver (non-2xx) until it is.
+      if (!reportId) return reviewNotRecorded()
+      try { await markReviewReported(store, event.eventId) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ }
     }
     if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
@@ -91,16 +94,21 @@ export async function POST(req: Request) {
     // (never adopted; kept durably as 'deferred'), an expected replacement whose
     // operation/plan/account does not match (never adopted), or a plan id with no
     // configured tier (applied as plan 'free' — no entitlement granted).
+    // CodeRabbit R3-5: a warning that could NOT be stored is never marked reported. The committed
+    // ledger row keeps it pending (`;review=` marker, or the 'deferred' row itself) and the
+    // response is non-2xx, so Razorpay redelivers and the warning is reported then.
+    let reviewLost = false
     if ((decision && isReviewDecision(decision)) || unmappedPlan) {
-      await reportError('webhook.razorpay.review', new Error(unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
+      const reportId = await reportError('webhook.razorpay.review', new Error(unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, deferred: deferred === true },
         dedupeKey: `review:${event.eventId}`,
       })
-      if (!deferred) { try { await markReviewReported(store, event.eventId) } catch { /* at worst reported again on a redelivery */ } }
+      if (!reportId) reviewLost = true
+      else if (!deferred) { try { await markReviewReported(store, event.eventId) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ } }
     }
-    // Kept durably for later correlation (not applied, not discarded) — acknowledged.
-    if (deferred) return NextResponse.json({ ok: true, deferred: true, decision })
+    // Kept durably for later correlation (not applied, not discarded) — acknowledged once its warning is stored.
+    if (deferred) return reviewLost ? reviewNotRecorded() : NextResponse.json({ ok: true, deferred: true, decision })
 
     if (applied && nextStatus !== 'none') {
       const action = auditActionFor(previousStatus, nextStatus)
@@ -114,6 +122,8 @@ export async function POST(req: Request) {
         })
       }
     }
+    // the transition is committed and audited; only its warning is outstanding → redelivery reports it
+    if (reviewLost) return reviewNotRecorded()
     return NextResponse.json({ ok: true, applied, status: nextStatus })
   } catch (err) {
     // Fail-closed: surface a 5xx so Razorpay retries. Redelivery resumes from the durable
@@ -123,4 +133,13 @@ export async function POST(req: Request) {
     await reportError('webhook.razorpay', err, { severity: 'error' })
     return NextResponse.json({ error: 'processing_failed' }, { status: 500 })
   }
+}
+
+/**
+ * CodeRabbit R3-5: the event is durably committed but its review warning could not be stored.
+ * A non-2xx makes Razorpay redeliver; the redelivery (a duplicate, or a re-processed deferred row)
+ * reports the still-pending warning. Nothing is applied twice (the ledger makes it idempotent).
+ */
+function reviewNotRecorded(): Response {
+  return NextResponse.json({ error: 'review_not_recorded', retryable: true }, { status: 500 })
 }

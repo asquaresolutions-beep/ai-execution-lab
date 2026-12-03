@@ -25,6 +25,11 @@ export interface ErrorReport {
 
 const COLLECTION = 'error_reports'
 
+/**
+ * Log + persist an error report. Returns the stored report id, or '' when the report could NOT be
+ * stored (store unavailable; only the log line remains). A caller that records "this warning was
+ * reported" must do so only for a non-empty id (CodeRabbit R3-5).
+ */
 export async function reportError(
   scope: string,
   err: unknown,
