@@ -283,5 +283,27 @@ async function seedActive(s, uid, sub) {
   ok('R2-15: fake rejects a present-but-invalid mask field name before any change', threw && s.version('c', 'w1') === v && s.writes() === w0 && (await s.get('c', 'w1')).data['a.b'] === 1)
 }
 
+// ═══════════ R2-10 · each own-write guard on its own (defence in depth, both tested) ═══════════
+{
+  // writer guard: a retried pending write that finds THIS checkout already stored is success
+  const s = makeFakeStore()
+  await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_own', razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+  const before = JSON.stringify(await getSub(s))
+  let err = null
+  try { await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_syn_own', razorpayPlanId: PLAN, plan: 'pro' }, MS(T) + 5, FAST, { expectPrevious: null }) } catch (e) { err = e }
+  ok('R2-10 (writer guard): re-running the SAME pending write is success, record unchanged', err === null && JSON.stringify(await getSub(s)) === before)
+}
+{
+  // checkout guard: if the write reports a conflict but the record already holds THIS checkout, it is published
+  const s = makeFakeStore(); const rz = fakeRazorpay(); const clock = { now: MS(T) }
+  const { SubscriptionConflictError } = await import('../lib/billing/writer.ts')
+  const persist = async ({ id, customerId }) => {
+    await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: id, razorpayPlanId: PLAN, razorpayCustomerId: customerId, plan: 'pro' }, clock.now, FAST)
+    throw new SubscriptionConflictError('checkout_in_progress') // e.g. a retried write that misread its own record
+  }
+  const r = await runCheckout(s, coReq(), coPorts(s, rz, clock, { persist }))
+  ok('R2-10 (checkout guard): conflict reported but THIS checkout is stored → 200 with it, never cancelled', r.status === 200 && r.body.subscriptionId === 'sub_syn_new_1' && rz.subs.get('sub_syn_new_1').status === 'created' && rz.calls.cancel === 0)
+}
+
 console.log(`\nBilling CodeRabbit review-3 regression tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
