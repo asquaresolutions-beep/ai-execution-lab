@@ -182,6 +182,15 @@ function failingEventQuery(s) {
   await reconcileAccount(s2, snapshot('pending', { paidCount: 1 }), UID, MS(T + DAY), RESOLVE, FAST)
   const d4 = await getSub(s2)
   ok('R3-1g: reconcile WITH payment evidence (paid_count 1) still heals a lost activation → past_due with grace', d4.status === 'past_due' && entitled(d4, MS(T + DAY)))
+  // legacy snapshots WITHOUT paid_count: only 'active' counts as payment evidence
+  const s3 = await unpaidRecord('sub_syn_R3')
+  await reconcileAccount(s3, snapshot('pending', { paidCount: undefined }), UID, MS(T + DAY), RESOLVE, FAST)
+  const d5 = await getSub(s3)
+  ok('R3-1g: reconcile, pending snapshot WITHOUT paid_count on a never-paid record → no paid state, no access', !PAID_STATES.includes(d5.status) && neverEntitled(d5))
+  const s4 = await unpaidRecord('sub_syn_R4')
+  await reconcileAccount(s4, snapshot('active', { paidCount: undefined }), UID, MS(T + DAY), RESOLVE, FAST)
+  const d6 = await getSub(s4)
+  ok('R3-1g: reconcile, ACTIVE snapshot without paid_count (legacy) still heals a lost activation', d6.status === 'active' && entitled(d6, MS(T + DAY)))
 }
 // (h) the deferred-replay path: zero-payment events received before the checkout was stored
 {

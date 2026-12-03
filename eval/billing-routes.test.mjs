@@ -269,3 +269,18 @@ test('webhook (R3-6): a CHANGED review reason for the same event is reported, no
   assert.deepEqual(rows.map((r) => r.data.meta.decision).sort(), ['concurrent_subscription', 'unexpected_subscription'], 'one record per reason')
   assert.deepEqual(rows.map((r) => r.id).sort(), [`review:${eventId}:concurrent_subscription`, `review:${eventId}:unexpected_subscription`])
 })
+
+test('webhook (R3-6): first delivery and a redelivery of the SAME reason share one record (stored, marking lost)', async () => {
+  const s = await freshStore(activePro({ plan: 'free', razorpayPlanId: 'plan_syn_unknown' }))
+  razorpay()
+  const eventId = 'evt_syn_r36_same'
+  // the first delivery stores its warning, but marking the ledger row reported fails once
+  const commit = s.commitAtomic.bind(s); let failMark = true
+  s.commitAtomic = async (ws) => { if (failMark && ws.some((w) => w.collection === BILLING_EVENTS && w.id === eventId && String(w.data?.result ?? '').endsWith(';reported'))) { failMark = false; throw new Error('UNAVAILABLE (synthetic mark)') } return commit(ws) }
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: Math.floor(NOW / 1000), payload: { subscription: { entity: { id: 'sub_syn_A', plan_id: 'plan_syn_unknown', status: 'active', notes: { uid: UID } } } } })
+  assert.equal((await deliver()).status, 200, 'the warning IS stored: acknowledged')
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan$/, 'marking failed: still pending')
+  assert.deepEqual(await (await deliver()).json(), { ok: true, duplicate: true })
+  assert.equal((await reviewRows(s, eventId)).length, 1, 'the redelivery deduplicates with the first record (same key)')
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unmapped_plan;reported$/)
+})
