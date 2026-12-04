@@ -42,10 +42,14 @@ export async function GET(req: Request) {
     const warnings: Array<Record<string, unknown>> = []
     for (const o of outcomes) {
       if (o.healed) {
-        if (Date.now() < reportDeadline) {
-          await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}), ...(o.replacement ? { replacement: o.replacement } : {}) } })
-        } else {
-          unaudited.push(o.uid)
+        // CodeRabbit R4-2: an adoption is audited atomically WITH its commit (lib/billing/reconcile.ts);
+        // a second entry here would duplicate it.
+        if (o.replacement !== 'adopted') {
+          if (Date.now() < reportDeadline) {
+            await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}), ...(o.replacement ? { replacement: o.replacement } : {}) } })
+          } else {
+            unaudited.push(o.uid)
+          }
         }
       }
       // Identity guard refusals, unmapped plan ids, replacement problems, unresolved checkout

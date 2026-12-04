@@ -22,14 +22,14 @@
 // ─────────────────────────────────────────────────────────────────
 import {
   applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, isReviewDecision, supersede,
-  retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS, needsProviderConfirmation, contradictsProvider,
+  retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS, needsProviderConfirmation, contradictsProvider, auditActionFor,
 } from './webhook.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
 import type { RetirementPorts } from './retirement.ts'
 import type { NormalizedSubEvent, PlanResolver, EventDecision, RazorpaySnapshot } from './webhook.ts'
 import type { ReplacementIntent } from './model.ts'
 import { envPlanResolver } from './plans.ts'
-import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from './model.ts'
+import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, adoptionAuditId, deriveEntitlement } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 import { AtomicStoreRequiredError, RetryableStoreError } from '../store/conditional-commit.ts'
@@ -470,6 +470,28 @@ export interface ProcessResult extends ApplyResult {
   pendingReview?: string
 }
 
+/**
+ * CodeRabbit R4-2: the audit entry of a subscription ADOPTION, as a write for the adoption's
+ * own atomic commit — so the adoption is never committed without it and a failure after the
+ * commit (e.g. a later read) can never lose it. Deterministic id per (account, subscription):
+ * a retry, a redelivery, a replay or a second adopter never adds a second entry. Same
+ * collection and entry shape as lib/ai/audit.ts (no new field). An entry that already exists
+ * is not written again (no permanent precondition conflict for the adoption).
+ */
+export async function adoptionAuditWrites(
+  store: DocumentStore,
+  e: { uid: string; subscriptionId: string; at: number; action: string; meta: Record<string, unknown> },
+): Promise<AtomicWrite[]> {
+  const id = adoptionAuditId(e.uid, e.subscriptionId)
+  if (await store.getVersioned(AUDIT_LOG, id)) return []
+  return [{
+    collection: AUDIT_LOG,
+    id,
+    data: { ts: e.at, action: e.action, actor: 'system', subject: e.uid, ok: true, meta: { replacement: 'adopted', subscriptionId: e.subscriptionId, ...e.meta } },
+    precondition: { exists: false },
+  }]
+}
+
 /** The `;review=<reason>` marker of a ledger result, when it has not been reported yet. */
 export function pendingReviewOf(result: string | undefined | null): string | undefined {
   if (!result || /;reported\b/.test(result)) return undefined
@@ -614,6 +636,16 @@ export async function processSubscriptionEvent(
         attempts: (led.data.attempts ?? 0) + 1,
       }
     writes.push({ collection: BILLING_EVENTS, id: event.eventId, data: ledgerPatch, mask: Object.keys(ledgerPatch), precondition: { version: led.version } })
+    // CodeRabbit R4-2: an adoption by its own webhook is audited IN the same commit (durable with
+    // it, deterministic id → never duplicated by a redelivery, a replay or the reconcile cron).
+    if (uid && d.next && d.decision === 'adopt_replacement') {
+      const from = current?.status ?? 'none'
+      writes.push(...await adoptionAuditWrites(store, {
+        uid, subscriptionId: event.subscriptionId, at: now(),
+        action: auditActionFor(from, d.next.status) ?? 'billing.reconcile',
+        meta: { from, to: d.next.status, previousSubscriptionId: current?.razorpaySubscriptionId ?? null, via: 'webhook', eventId: event.eventId },
+      }))
+    }
 
     const ok = await store.commitAtomic(writes)
     if (!ok) return { done: false }

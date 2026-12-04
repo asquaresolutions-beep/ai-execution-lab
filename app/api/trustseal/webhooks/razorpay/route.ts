@@ -113,7 +113,8 @@ export async function POST(req: Request) {
     // Kept durably for later correlation (not applied, not discarded) — acknowledged once its warning is stored.
     if (deferred) return reviewLost ? reviewNotRecorded() : NextResponse.json({ ok: true, deferred: true, decision })
 
-    if (applied && nextStatus !== 'none') {
+    // CodeRabbit R4-2: an adoption is audited atomically with its commit (lib/billing/writer.ts).
+    if (applied && nextStatus !== 'none' && decision !== 'adopt_replacement') {
       const action = auditActionFor(previousStatus, nextStatus)
       if (action) {
         await audit({

@@ -21,7 +21,7 @@ import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus, ReplacementIntent } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
-import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, replayDeferredEvents, replayReview, resolveRetirePending } from './writer.ts'
+import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, replayDeferredEvents, replayReview, resolveRetirePending, adoptionAuditWrites } from './writer.ts'
 import type { RetryOptions } from './writer.ts'
 import { AtomicStoreRequiredError, DOC_ID_FIELD } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
@@ -183,7 +183,15 @@ async function reconcileIntent(
     }
     if (dec.kind === 'wait') return { done: true, value: { outcome: 'waiting' as const, blockOldHeal: false, reason: dec.reason, replacementId: expectedId, checkoutUrl: live.shortUrl ?? snap.shortUrl ?? null } }
     if (dec.kind === 'mismatch') return { done: true, value: { outcome: 'mismatch' as const, blockOldHeal: false, reason: dec.reason } }
-    const ok = await store.commitAtomic([{ collection: SUBSCRIPTIONS, id: uid, data: dec.next as unknown as Record<string, unknown>, precondition: { version: cur.version } }])
+    // CodeRabbit R4-2: the adoption's audit entry is part of the adoption's own commit (all or
+    // nothing; deterministic id), so nothing after the commit can lose or duplicate it.
+    const audit = dec.kind === 'adopt'
+      ? await adoptionAuditWrites(store, {
+        uid, subscriptionId: expectedId, at: now, action: 'billing.reconcile',
+        meta: { from: local.status, to: dec.next.status, previousSubscriptionId: local.razorpaySubscriptionId ?? null, via: 'reconcile' },
+      })
+      : []
+    const ok = await store.commitAtomic([{ collection: SUBSCRIPTIONS, id: uid, data: dec.next as unknown as Record<string, unknown>, precondition: { version: cur.version } }, ...audit])
     if (!ok) return { done: false }
     return dec.kind === 'adopt'
       ? { done: true, value: { outcome: 'adopted' as const, blockOldHeal: false, to: dec.next.status, replacementId: expectedId } }
@@ -238,8 +246,16 @@ export async function reconcileAccount(
   if (!out) out = await healStored(store, fetcher, uid, now, resolvePlan, retry)
   // CodeRabbit I14: deferred events of the CURRENT subscription are replayed on EVERY run
   // (not only right after an adoption), each row isolated — a failed row is retried next run.
-  const currentId = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data?.razorpaySubscriptionId ?? null
   let deferredReplay: ReconcileOutcome['deferredReplay']
+  // CodeRabbit R4-2: the lookup of the current subscription belongs to the BEST-EFFORT replay —
+  // after a committed heal / adoption a failed read is returned as a replay error (the sweep
+  // queues the account for a priority retry), never thrown over the committed outcome.
+  let currentId: string | null = null
+  try {
+    currentId = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data?.razorpaySubscriptionId ?? null
+  } catch (err) {
+    deferredReplay = { reprocessed: 0, applied: 0, stillDeferred: 0, failed: 0, error: `current subscription lookup failed: ${String((err as Error)?.message ?? err).slice(0, 160)}` }
+  }
   if (currentId) {
     // CodeRabbit R2-4: replayed events get the SAME provider confirmation as live webhooks.
     // CodeRabbit R3-4: best-effort — a failed replay is REPORTED with the heal / adoption result

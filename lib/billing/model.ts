@@ -16,6 +16,16 @@
 export const SUBSCRIPTIONS = 'ts_subscriptions'
 export const BILLING_EVENTS = 'ts_billing_events'
 export const INVOICES = 'ts_invoices'
+/**
+ * The append-only audit log of lib/ai/audit.ts (same collection, same entry shape — no new
+ * field). Billing writes ONE entry per subscription adoption under a deterministic id, inside
+ * the adoption's own atomic commit (CodeRabbit R4-2): durable with it, never duplicated.
+ */
+export const AUDIT_LOG = 'audit_log'
+/** Deterministic id of the audit entry of `uid` adopting subscription `subscriptionId`. */
+export function adoptionAuditId(uid: string, subscriptionId: string): string {
+  return `billing-adopt:${uid}:${subscriptionId}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
+}
 
 // ── Enumerated string unions (no TS `enum` — keeps type-stripping simple) ──
 export type BillingPlan = 'free' | 'pro' | 'business'
