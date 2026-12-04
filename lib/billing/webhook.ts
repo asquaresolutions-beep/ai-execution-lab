@@ -358,6 +358,27 @@ function holdUnpaid(prevStatus: SubscriptionStatus, next: Subscription): Subscri
   }
 }
 
+/**
+ * PURE (CodeRabbit R4-1): Razorpay's `paid_count` is the subscription's CUMULATIVE number of
+ * successful charges, so an event / snapshot that explicitly reports `paid_count: 0` is the
+ * provider stating that THIS subscription has never been paid. Such evidence never grants:
+ * whatever the stored status (e.g. a never-paid checkout already recorded `cancelled`), it
+ * cannot move the record into a paid state and cannot set, extend or restore a paid period.
+ * Stored values are KEPT — never cleared — so a previously paid record is not harmed by a
+ * stale or out-of-order zero-payment payload (its own events carry paid_count ≥ 1).
+ * Never-paid is deliberately NOT inferred from cleared period fields: `cancelled` with no period
+ * can also be a paid subscription whose provider payloads carried no period (see the R4-1 audit).
+ */
+function keepUnpaidEvidence(prev: Subscription, next: Subscription): Subscription {
+  return {
+    ...next,
+    status: PAID_STATES.has(next.status) ? prev.status : next.status,
+    currentStart: prev.currentStart,
+    currentEnd: prev.currentEnd,
+    cancelAtCycleEnd: prev.cancelAtCycleEnd,
+  }
+}
+
 /** PURE: has this account explicitly moved away from subscription `id`? */
 export function isSuperseded(current: Subscription | null, id: string): boolean {
   return !!current?.supersededSubscriptions?.some((x) => x.razorpaySubscriptionId === id)
@@ -653,7 +674,10 @@ export function applyTransition(
   // CodeRabbit R2-5 / R3-1: a subscription never confirmed paid gains NO paid state and NO paid
   // period from an event without payment evidence — e.g. `activated` with paid_count 0, then a
   // `pending` / `halted` / `cancelled` with paid_count 0. The confirmed charge grants it.
-  const held = neverPaidRecord(current) && !eventShowsPayment(event) ? holdUnpaid(current?.status ?? 'created', next) : next
+  // CodeRabbit R4-1: whatever the stored status, an explicit paid_count 0 never grants (kept as stored).
+  const held = neverPaidRecord(current) && !eventShowsPayment(event) ? holdUnpaid(current?.status ?? 'created', next)
+    : current && explicitlyUnpaid(event) ? keepUnpaidEvidence(current, next)
+      : next
 
   held.lastEventId = event.eventId
   held.lastEventAt = event.createdAt
@@ -761,7 +785,10 @@ export function reconcileSubscription(
   // CodeRabbit R2-5 / R3-1: a snapshot without payment evidence (paid_count 0) never promotes a
   // never-paid record into a paid state and never gives it a paid period (no grace, no
   // cancelled / halted "rest of period"); the same rule as the webhook path.
-  const next = neverPaidRecord(local) && !snapshotShowsPayment(snap) ? holdUnpaid(base.status, healed) : healed
+  // CodeRabbit R4-1: a snapshot reporting paid_count 0 never grants, whatever the stored status.
+  const next = neverPaidRecord(local) && !snapshotShowsPayment(snap) ? holdUnpaid(base.status, healed)
+    : local && snap.paidCount === 0 ? keepUnpaidEvidence(local, healed)
+      : healed
   next.updatedAt = now
 
   const changed = !local
