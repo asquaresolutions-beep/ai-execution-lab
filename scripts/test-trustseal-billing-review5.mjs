@@ -7,7 +7,7 @@
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-review5.mjs
 import fs from 'node:fs'
 import { makeFakeStore, yieldTicks, barrier } from './lib/billing-test-store.mjs'
-import { parseRazorpayEvent } from '../lib/billing/webhook.ts'
+import { parseRazorpayEvent, reconcileSubscription } from '../lib/billing/webhook.ts'
 import * as W from '../lib/billing/writer.ts'
 import { reconcileAccount, reconcileDue, reconcileReplacementIntent } from '../lib/billing/reconcile.ts'
 import { runReactivation } from '../lib/billing/reactivation.ts'
@@ -246,6 +246,30 @@ function legacyPaidRecord(sub, over = {}) {
   const body = wh.split('export function neverPaidRecord')[1]?.split('\n}')[0] ?? ''
   ok('R4-1 (static): neverPaidRecord does not infer "never paid" from cleared period fields', body.length > 0 && !/currentEnd|currentStart/.test(body))
 }
+// ── added after the review-5 mutation check (evidence/review5_mutation_check_output.txt): survivors closed ──
+{
+  // (k) the R4-1 rule keeps the STORED cancel flag as well: zero-payment evidence never invents a scheduled cancel
+  const s = await unpaidCancelledByWebhook('sub_syn_Ck')
+  await ingest(s, evt('subscription.updated', 'ck_upd', { sub: 'sub_syn_Ck', at: T + 2 * DAY, status: 'cancelled', paid_count: 0, cancel_at_cycle_end: 1 }))
+  const d = await getSub(s)
+  ok('R4-1k: a zero-payment update keeps the stored cancel flag (no scheduled cancel invented), no period', d.cancelAtCycleEnd === false && d.currentEnd == null && neverEntitled(d))
+  const s2 = await unpaidCancelledByReconcile('sub_syn_Ck2')
+  await reconcileAccount(s2, snapshot('cancelled', { cancelAtCycleEnd: true }), UID, MS(T + 2 * DAY), RESOLVE, FAST)
+  const d2 = await getSub(s2)
+  ok('R4-1k: reconcile (paid_count 0, cancel flag set) keeps the stored cancel flag', d2.cancelAtCycleEnd === false && d2.currentEnd == null && neverEntitled(d2))
+}
+{
+  // (l) R2-5 / R3-1 still hold with NO stored record (where the R4-1 rule cannot apply): the earlier rule is
+  // tested on its own, not only through the newer defence-in-depth layer
+  const s = makeFakeStore()
+  await ingest(s, evt('subscription.activated', 'l_act0', { sub: 'sub_syn_N0', at: T + DAY, paid_count: 0 }))
+  const d = await getSub(s)
+  ok('R2-5b (no stored record): activated with paid_count 0 → no paid state, no period, no access', !!d && !PAID_STATES.includes(d.status) && d.currentEnd == null && neverEntitled(d, T + DAY))
+  await ingest(s, evt('subscription.charged', 'l_chg1', { sub: 'sub_syn_N0', at: T + DAY + 60, paid_count: 1, current_end: T + 31 * DAY }))
+  ok('R2-5b (no stored record): the confirmed charge then grants', entitled(await getSub(s), MS(T + 2 * DAY)))
+  const r = reconcileSubscription(null, { subscriptionId: 'sub_syn_N1', status: 'active', uid: UID, planId: PLAN, currentStart: MS(T), currentEnd: MS(T + 30 * DAY), cancelAtCycleEnd: false, operationId: null, paidCount: 0 }, MS(T + DAY), RESOLVE)
+  ok('R2-5c (no local record): an active snapshot with paid_count 0 builds no paid state, no period', !!r.next && !PAID_STATES.includes(r.next.status) && r.next.currentEnd == null && neverEntitled(r.next))
+}
 
 // ═══════════ R4-2 · a committed adoption stays successful and is audited exactly once ═══════════
 async function paidReplacement(tag, { deferredRow = true } = {}) {
@@ -357,6 +381,14 @@ function failReadAfterAdoption(s, newSub = 'sub_syn_new_1') {
   const cron = read('app/api/cron/billing-reconcile/route.ts')
   ok('R4-2f (static): the cron does not write a second audit for an adoption', /o\.replacement !== 'adopted'/.test(cron))
 }
+{
+  // (g) an entry that ALREADY exists under the adoption's id (e.g. restored from a backup) never blocks the adoption
+  const { s, rz } = await paidReplacement('g', { deferredRow: false })
+  s._set(AUDIT, `billing-adopt:${UID}:sub_syn_new_1`, { ts: MS(T), action: 'billing.reconcile', actor: 'system', subject: UID, ok: true, meta: { replacement: 'adopted', subscriptionId: 'sub_syn_new_1' } })
+  let out = null, threw = null
+  try { out = await reconcileAccount(s, either(rz), UID, MS(T + 4 * DAY), RESOLVE, FAST, { finder: rz.findByOperation, cancel: rz.cancelSubscription }) } catch (e) { threw = e }
+  ok('R4-2g: a pre-existing entry under the adoption id never blocks the adoption, and is not duplicated', !threw && out?.replacement === 'adopted' && (await getSub(s)).razorpaySubscriptionId === 'sub_syn_new_1' && (await adoptAudits(s)).length === 1)
+}
 
 // ═══════════ R4-3 · deferred-event warnings survive any replay; reported durably, exactly once ═══════════
 /** The replacement's event arrives BEFORE it is attached → kept 'deferred' (unexpected_subscription). */
@@ -454,6 +486,17 @@ async function earlyEventAccount(tag, over = {}) {
   ok('R4-3f: marking one reason reported leaves the other pending (per-reason marking)', JSON.stringify(pendingOf(l2.result)) === '["unexpected_subscription"]')
   await W.markReviewReported(s, 'r43_f', FAST, 'unexpected_subscription')
   ok('R4-3f: … and then nothing is pending', pendingOf((await getLed(s, 'r43_f')).result).length === 0)
+}
+{
+  // (f3) marking NAMES its reason: marking the second pending reason leaves the first one pending
+  const s = await cancelScheduledAccount()
+  const ev = evt('subscription.activated', 'r43_f3', { sub: 'sub_syn_X', at: T + 3 * DAY, paid_count: 1 })
+  await ingest(s, ev)
+  await setCancelScheduled(s, UID, 'sub_OLD', false, FAST)
+  await ingest(s, ev)
+  const order = pendingOf((await getLed(s, 'r43_f3')).result)
+  await W.markReviewReported(s, 'r43_f3', FAST, order[1])
+  ok('R4-3f3: marking the second pending reason by name leaves the first one pending', order.length === 2 && JSON.stringify(pendingOf((await getLed(s, 'r43_f3')).result)) === JSON.stringify([order[0]]))
 }
 {
   // (f2) a replay whose own decision is a NEW review reason reports both the carried and the new one

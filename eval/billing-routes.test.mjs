@@ -382,3 +382,84 @@ test('webhook (R4-3): a CHANGED reason after a lost warning — the redelivery s
   assert.equal(led.status, 'deferred', 'the payment event itself is still kept (not discarded)')
   assert.equal((led.result.match(/;reported/g) || []).length, 2, 'each reason marked reported once')
 })
+
+// ── added after the review-5 mutation check: survivors closed at route level ──
+const activatedX = { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } } } } }
+/** Make ONE error_reports key fail while `ctl.fail` is true. */
+function failingReportKey(s, key) {
+  const ctl = { fail: true }
+  const create = s.create.bind(s)
+  s.create = async (c, id, d) => { if (c === 'error_reports' && id === key && ctl.fail) throw new Error('UNAVAILABLE (synthetic error_reports key)'); return create(c, id, d) }
+  return ctl
+}
+
+test('webhook (R4-3): a duplicate carrying TWO unstored reasons stores and marks BOTH', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  razorpay()
+  const eventId = 'evt_syn_r43_dup2'
+  // the row was processed (e.g. by a replay without a reporter) with two reasons still unstored
+  await s.set(BILLING_EVENTS, eventId, { id: eventId, type: 'subscription.activated', subscriptionId: 'sub_syn_X', accountId: UID, payloadDigest: 'd', receivedAt: NOW, processed: true, status: 'processed', result: 'noop:replacement_pending;review=unexpected_subscription;review=concurrent_subscription', attempts: 3, processedAt: NOW, paymentId: null, invoiceId: null, amount: null, currency: null, currentStart: null, currentEnd: null })
+  const res = await signedDelivery(eventId, activatedX)()
+  assert.deepEqual(await res.json(), { ok: true, duplicate: true })
+  assert.deepEqual((await reviewRows(s, eventId)).map((r) => r.id).sort(), [`review:${eventId}:concurrent_subscription`, `review:${eventId}:unexpected_subscription`], 'every pending reason is stored')
+  assert.equal(((await s.get(BILLING_EVENTS, eventId)).data.result.match(/;reported/g) || []).length, 2, 'each marked once')
+})
+
+test('webhook (R4-3): when only ONE of two reasons can be stored, only THAT reason is marked', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  razorpay()
+  const eventId = 'evt_syn_r43_partial'
+  const all = failingReports(s)
+  const deliver = signedDelivery(eventId, activatedX)
+  assert.equal((await deliver()).status, 500, 'setup: unexpected_subscription, warning lost')
+  all.fail = false
+  const one = failingReportKey(s, `review:${eventId}:concurrent_subscription`)
+  await s.set(SUBSCRIPTIONS, UID, activePro({ cancelAtCycleEnd: false })) // → concurrent_subscription
+  const again = await deliver()
+  assert.equal(again.status, 500, 'one warning is still not durable: redeliver')
+  assert.deepEqual((await reviewRows(s, eventId)).map((r) => r.id), [`review:${eventId}:unexpected_subscription`])
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.result, 'deferred:concurrent_subscription;review=unexpected_subscription;reported', 'the stored reason is marked, the unstored one stays pending')
+  one.fail = false
+  assert.equal((await deliver()).status, 200)
+  assert.equal((await reviewRows(s, eventId)).length, 2)
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.result, 'deferred:concurrent_subscription;reported;review=unexpected_subscription;reported')
+})
+
+test('cron (R4-3): a replayed warning the store REFUSES stays pending (never marked), and the next run stores it once', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  const rz = razorpay()
+  const ctl = failingReports(s)
+  const eventId = 'evt_syn_r43_cron_fail'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, current_start: sec(NOW), current_end: sec(NOW + 30 * DAY), notes: { uid: UID } } } } })
+  assert.equal((await deliver()).status, 500, 'setup: deferred, warning lost')
+  await s.set(SUBSCRIPTIONS, UID, activePro({ razorpaySubscriptionId: 'sub_syn_X', currentEnd: NOW + 29 * DAY }))
+  rz.subs.set('sub_syn_X', { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID }, current_start: sec(NOW), current_end: sec(NOW + 30 * DAY) })
+  const cronRun = () => cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+  assert.equal((await cronRun()).status, 200) // the store still refuses error_reports
+  const led = (await s.get(BILLING_EVENTS, eventId)).data
+  assert.equal(led.processed, true, 'the cron replayed the row')
+  assert.match(led.result, /;review=unexpected_subscription$/, 'NOT marked: the warning was not stored')
+  assert.equal((await reviewRows(s, eventId)).length, 0)
+  ctl.fail = false
+  assert.equal((await cronRun()).status, 200)
+  assert.match((await s.get(BILLING_EVENTS, eventId)).data.result, /;review=unexpected_subscription;reported$/)
+  assert.equal((await reviewRows(s, eventId)).length, 1, 'stored once')
+  assert.deepEqual(await (await deliver()).json(), { ok: true, duplicate: true })
+  assert.equal((await reviewRows(s, eventId)).length, 1, 'the redelivery adds nothing')
+})
+
+test('webhook (R4-3): CONCURRENT duplicates never mark a reason neither of them stored', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  razorpay()
+  const eventId = 'evt_syn_r43_dup_conc'
+  await s.set(BILLING_EVENTS, eventId, { id: eventId, type: 'subscription.activated', subscriptionId: 'sub_syn_X', accountId: UID, payloadDigest: 'd', receivedAt: NOW, processed: true, status: 'processed', result: 'noop:replacement_pending;review=unexpected_subscription;review=concurrent_subscription', attempts: 3, processedAt: NOW, paymentId: null, invoiceId: null, amount: null, currency: null, currentStart: null, currentEnd: null })
+  const one = failingReportKey(s, `review:${eventId}:concurrent_subscription`)
+  const deliver = signedDelivery(eventId, activatedX)
+  const res = await Promise.all([deliver(), deliver()])
+  assert.deepEqual(res.map((r) => r.status), [500, 500], 'the second reason is not durable yet: redeliver')
+  assert.deepEqual((await reviewRows(s, eventId)).map((r) => r.id), [`review:${eventId}:unexpected_subscription`])
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.result, 'noop:replacement_pending;review=unexpected_subscription;reported;review=concurrent_subscription', 'only the stored reason is marked')
+  one.fail = false
+  assert.deepEqual(await (await deliver()).json(), { ok: true, duplicate: true })
+  assert.equal(((await s.get(BILLING_EVENTS, eventId)).data.result.match(/;reported/g) || []).length, 2)
+})
