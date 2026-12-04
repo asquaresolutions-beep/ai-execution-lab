@@ -306,3 +306,79 @@ test('cron (R3-4 follow-up): a replay that could not run is still a named warnin
   assert.equal(w.what, 'deferred event replay failed (retried next run)')
   assert.match(String(w.error), /UNAVAILABLE/)
 })
+
+// ── CodeRabbit review 6175735383 on d13be62: R4-2 (adoption audit durability) / R4-3 (deferred warnings) ──
+const sec = (ms) => Math.floor(ms / 1000)
+const auditRows = async (s, uid) => (await s.query('audit_log')).filter((r) => r.data.subject === uid)
+
+test('cron (R4-2): an adoption followed by a failed read stays adopted, is audited ONCE, and is never reported as a failed account', async () => {
+  const uid = 'user_syn_r42', oldSid = 'sub_syn_r42_old', newSid = 'sub_syn_r42_new'
+  const s = await freshStore(null)
+  const rz = razorpay()
+  await s.set(SUBSCRIPTIONS, uid, activePro({ id: uid, accountId: uid, razorpaySubscriptionId: oldSid, cancelAtCycleEnd: true, replacementIntent: { operationId: 'op_syn_r42', state: 'awaiting_payment', razorpaySubscriptionId: newSid, shortUrl: null, razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', replacesSubscriptionId: oldSid, createdAt: NOW - 3600_000, updatedAt: NOW - 3600_000 } }))
+  rz.subs.set(newSid, { id: newSid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid, op: 'op_syn_r42' }, current_start: sec(NOW - 60_000), current_end: sec(NOW + 30 * DAY) })
+  // the FIRST subscription read after the adoption commit fails (store blip)
+  const commit = s.commitAtomic.bind(s), readV = s.getVersioned.bind(s); let armed = false, hits = 0
+  s.commitAtomic = async (ws) => { const r = await commit(ws); if (r && ws.some((w) => w.collection === SUBSCRIPTIONS && w.data?.razorpaySubscriptionId === newSid)) armed = true; return r }
+  s.getVersioned = async (c, id) => { if (armed && c === SUBSCRIPTIONS) { armed = false; hits++; throw new Error('UNAVAILABLE (synthetic post-adoption read)') } return readV(c, id) }
+  const before = (await s.query('error_reports')).length
+  const res = await cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+  assert.equal(res.status, 200)
+  assert.equal(hits, 1, 'setup: the post-adoption read failed once')
+  assert.equal((await s.get(SUBSCRIPTIONS, uid)).data.razorpaySubscriptionId, newSid, 'the adoption is committed')
+  const audits = await auditRows(s, uid)
+  assert.equal(audits.length, 1, 'exactly one audit record for the adoption (no second generic reconcile audit)')
+  assert.equal(audits[0].id, `billing-adopt:${uid}:${newSid}`)
+  assert.equal(audits[0].data.meta.replacement, 'adopted')
+  const reports = (await s.query('error_reports')).slice(before).map((r) => r.data).filter((r) => r.scope === 'cron.billing_reconcile.review')
+  const w = reports.flatMap((r) => r.meta.warnings).find((x) => x.uid === uid)
+  assert.ok(w, 'the unfinished replay is named')
+  assert.notEqual(w.what, 'account reconcile failed (isolated; retried next run)', 'the adoption is never reported as a failed account')
+  assert.equal(w.replacement, 'adopted')
+  // a second run (store healthy) adds no audit record
+  const res2 = await cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+  assert.equal(res2.status, 200)
+  assert.equal((await auditRows(s, uid)).length, 1, 'duplicate runs never duplicate the audit')
+})
+
+test('webhook + cron (R4-3): a deferred event whose warning was lost is reported by the cron replay BEFORE the redelivery, once', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true })) // stored sub_syn_A does not renew
+  const rz = razorpay()
+  const ctl = failingReports(s)
+  const eventId = 'evt_syn_r43_cron'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, current_start: sec(NOW), current_end: sec(NOW + 30 * DAY), notes: { uid: UID } } } } })
+  const first = await deliver()
+  assert.equal(first.status, 500, 'deferred, its warning could not be stored')
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.status, 'deferred')
+  // before Razorpay redelivers, the account moves to sub_syn_X and the cron replays its kept row
+  await s.set(SUBSCRIPTIONS, UID, activePro({ razorpaySubscriptionId: 'sub_syn_X', currentEnd: NOW + 29 * DAY }))
+  rz.subs.set('sub_syn_X', { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID }, current_start: sec(NOW), current_end: sec(NOW + 30 * DAY) })
+  ctl.fail = false
+  const res = await cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+  assert.equal(res.status, 200)
+  const led = (await s.get(BILLING_EVENTS, eventId)).data
+  assert.equal(led.processed, true, 'the cron replayed the row')
+  assert.match(led.result, /review=unexpected_subscription;reported/, 'the carried warning was stored and marked')
+  assert.deepEqual((await reviewRows(s, eventId)).map((r) => r.id), [`review:${eventId}:unexpected_subscription`], 'stored once, under the shared key')
+  const again = await deliver() // Razorpay's redelivery of the earlier 500
+  assert.deepEqual(await again.json(), { ok: true, duplicate: true })
+  assert.equal((await reviewRows(s, eventId)).length, 1, 'no second record')
+})
+
+test('webhook (R4-3): a CHANGED reason after a lost warning — the redelivery stores BOTH reasons', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  razorpay()
+  const ctl = failingReports(s)
+  const eventId = 'evt_syn_r43_changed'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID } } } } })
+  assert.equal((await deliver()).status, 500, 'unexpected_subscription, warning lost')
+  ctl.fail = false
+  await s.set(SUBSCRIPTIONS, UID, activePro({ cancelAtCycleEnd: false })) // cancel withdrawn → now a possible double charge
+  const again = await deliver()
+  assert.equal(again.status, 200)
+  assert.equal((await again.json()).decision, 'concurrent_subscription')
+  assert.deepEqual((await reviewRows(s, eventId)).map((r) => r.id).sort(), [`review:${eventId}:concurrent_subscription`, `review:${eventId}:unexpected_subscription`], 'the older, never-stored reason is not lost')
+  const led = (await s.get(BILLING_EVENTS, eventId)).data
+  assert.equal(led.status, 'deferred', 'the payment event itself is still kept (not discarded)')
+  assert.equal((led.result.match(/;reported/g) || []).length, 2, 'each reason marked reported once')
+})
