@@ -5,7 +5,7 @@
 // Razorpay plan IDs are environment-scoped (test vs live differ), so we expose the
 // ENV VAR NAME here and read the actual id in the route — never hardcode a plan id.
 // ─────────────────────────────────────────────────────────────────
-import type { BillingInterval, BillingPlan } from '@/lib/billing/model'
+import type { BillingInterval, BillingPlan, PlanIdentity } from '@/lib/billing/model'
 
 export interface PlanOption {
   tier: Exclude<BillingPlan, 'free'> // 'pro' | 'business'
@@ -29,18 +29,38 @@ export function planOption(interval: string, tier: 'pro' | 'business' = 'pro'): 
 }
 
 /**
- * Map a Razorpay plan id back to our internal tier, by matching it against the
- * configured Business plan-id env vars. Anything else (incl. the Pro plan ids) →
- * 'pro'. This is how the webhook learns whether a subscription is Business.
- * `env` is injectable for testing; defaults to process.env.
+ * Resolve a Razorpay plan id to its server-side identity (tier + interval) by an
+ * EXACT match against the configured plan-id env vars of PLAN_OPTIONS.
+ *
+ * Fail-safe: anything not configured — an unknown id, a legacy plan (e.g. the
+ * retired live ₹149 "Basic" / ₹299 "Pro" plans), a test-mode id under live config,
+ * or a missing id — returns null. Callers must then grant NO paid tier; they must
+ * never guess 'pro'. `env` is injectable for testing; defaults to process.env.
+ */
+export function planIdentityForRazorpayPlanId(
+  planId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): PlanIdentity | null {
+  if (!planId) return null
+  const opt = PLAN_OPTIONS.find((p) => !!env[p.envVar] && env[p.envVar] === planId)
+  return opt ? { tier: opt.tier, interval: opt.interval } : null
+}
+
+/**
+ * Tier-only view of planIdentityForRazorpayPlanId. Returns null for an unknown /
+ * unconfigured plan id (previously defaulted to 'pro', which granted Pro to any
+ * unmapped plan — the fail-open bug fixed in billing-safety phase 1).
  */
 export function planTierForRazorpayPlanId(
   planId: string | null | undefined,
   env: Record<string, string | undefined> = process.env,
-): Exclude<BillingPlan, 'free'> {
-  if (!planId) return 'pro'
-  const businessIds = [env.RAZORPAY_PLAN_BUSINESS_MONTHLY, env.RAZORPAY_PLAN_BUSINESS_YEARLY].filter(Boolean)
-  return businessIds.includes(planId) ? 'business' : 'pro'
+): Exclude<BillingPlan, 'free'> | null {
+  return planIdentityForRazorpayPlanId(planId, env)?.tier ?? null
+}
+
+/** Default plan resolver for the webhook + reconcile paths (reads process.env at call time). */
+export function envPlanResolver(planId: string): PlanIdentity | null {
+  return planIdentityForRazorpayPlanId(planId)
 }
 
 /** True when the configured Razorpay key is a TEST-mode key. */

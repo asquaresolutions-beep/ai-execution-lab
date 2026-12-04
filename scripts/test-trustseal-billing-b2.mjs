@@ -58,8 +58,13 @@ ok('parse: missing notes.uid → null uid', parseRazorpayEvent(payload('subscrip
 const E = (event, eventId, over = {}, createdAtSec = T) =>
   parseRazorpayEvent({ ...payload(event, over), created_at: createdAtSec }, eventId)
 
-// null current + activated (has uid) → fresh active pro doc
-const s1 = applyTransition(null, E('subscription.activated', 'e1'))
+// null current + activated (has uid) → fresh active pro doc.
+// Billing-safety phase 1: with NO prior record the tier comes only from a
+// CONFIGURED plan id, so the test supplies the configured-plan mapping (as
+// production does via plans.envPlanResolver). Unknown plan ids → 'free' is
+// covered in scripts/test-trustseal-billing-safety.mjs.
+const PLANS_CONFIGURED = (id) => ({ plan_pro_monthly: { tier: 'pro', interval: 'monthly' }, plan_pro_yearly: { tier: 'pro', interval: 'yearly' } })[id] ?? null
+const s1 = applyTransition(null, E('subscription.activated', 'e1'), PLANS_CONFIGURED)
 ok('transition: null+activated → active pro', s1 && s1.plan === 'pro' && s1.status === 'active' && s1.accountId === 'user_1')
 ok('transition: sets currentEnd + identity', s1.currentEnd === (T + 25 * 86400) * 1000 && s1.razorpaySubscriptionId === 'sub_ABC')
 ok('transition: null current + no uid → null (no account)', applyTransition(null, E('subscription.activated', 'e1', { notes: {} })) === null)

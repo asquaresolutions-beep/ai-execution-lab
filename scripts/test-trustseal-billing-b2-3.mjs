@@ -17,23 +17,11 @@ const eq = (l, got, want) => ok(`${l} (got ${JSON.stringify(got)})`, JSON.string
 const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 
-function fakeStore() {
-  const m = new Map(); const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake', _set: (c, id, d) => m.set(k(c, id), clone(d)),
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, d) { m.set(k(c, id), clone(d)); return id },
-    async update(c, id, p) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(p) }) },
-    async delete(c, id) { m.delete(k(c, id)) },
-    async query(c, opts = {}) {
-      let rows = [...m.entries()].filter(([key]) => key.startsWith(c + '/')).map(([key, data]) => ({ id: key.slice(c.length + 1), data: clone(data) }))
-      for (const f of opts.where || []) rows = rows.filter((r) => r.data[f.field] === f.value)
-      if (opts.orderBy) rows.sort((a, b) => (a.data[opts.orderBy.field] - b.data[opts.orderBy.field]) * (opts.orderBy.dir === 'desc' ? -1 : 1))
-      return opts.limit ? rows.slice(0, opts.limit) : rows
-    },
-    async increment() { return 0 },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000_000 // ms
 const sub = (over = {}) => ({
@@ -115,7 +103,12 @@ ok('reconcile: leaves lastEventId/At untouched (webhook ordering preserved)', ((
   s._set(SUBSCRIPTIONS, 'u_drift', sub({ id: 'u_drift', accountId: 'u_drift', razorpaySubscriptionId: 'sub_d', status: 'past_due' }))
   s._set(SUBSCRIPTIONS, 'u_ok', sub({ id: 'u_ok', accountId: 'u_ok', razorpaySubscriptionId: 'sub_o', status: 'active' }))
   s._set(SUBSCRIPTIONS, 'u_done', sub({ id: 'u_done', accountId: 'u_done', razorpaySubscriptionId: 'sub_x', status: 'expired' })) // terminal, excluded
-  const fetcher = async (id) => id === 'sub_d' ? snap({ status: 'active', currentEnd: T + 90 * 86400000 }) : snap()
+  // Like Razorpay's GET /subscriptions/:id, the fake returns the REQUESTED subscription
+  // with its own notes.uid (billing-safety phase 1 adds an identity guard that refuses
+  // a snapshot of a different subscription/account — the old fixture returned sub_ABC
+  // / user_1 for every id).
+  const owner = { sub_d: 'u_drift', sub_o: 'u_ok', sub_x: 'u_done' }
+  const fetcher = async (id) => ({ ...(id === 'sub_d' ? snap({ status: 'active', currentEnd: T + 90 * 86400000 }) : snap()), subscriptionId: id, uid: owner[id] })
   const res = await reconcileDue(s, fetcher, { now: T, limit: 50 })
   ok('sweep: scans non-terminal subs only (expired excluded)', res.scanned === 2)
   ok('sweep: heals exactly the drifted one', res.healed === 1 && res.outcomes.find((o) => o.uid === 'u_drift').to === 'active')
@@ -166,8 +159,13 @@ ok('vercel: billing-reconcile cron scheduled', vercel.crons.some((c) => c.path =
 // Durable: the reconcile path is READ-ONLY — the service + cron never create or
 // cancel subscriptions (B3 owns those writes, elsewhere).
 const reconcileSrc = read('lib/billing/reconcile.ts')
-ok('scope: reconcile service never creates/cancels subscriptions', !/createSubscription|cancelSubscription/.test(reconcileSrc))
-ok('scope: reconcile cron never creates/cancels subscriptions', !/createSubscription|cancelSubscription/.test(cron))
+// Owner decision 3 Dec 2026 (CodeRabbit 8cd2e60 I8): reconcile may retire an UNPAID checkout at
+// Razorpay — but only through lib/billing/retirement.ts (verified unpaid + unauthenticated,
+// cancelled, re-read). It still never CREATES a subscription and never calls cancel directly.
+ok('scope: reconcile service never creates subscriptions', !/createSubscription/.test(reconcileSrc))
+ok('scope: reconcile service never cancels directly — only via the verified retirement helper', !/cancelSubscription\(|\.cancel\(/.test(reconcileSrc) && /retireUnpaidCheckout\(/.test(reconcileSrc))
+ok('scope: reconcile cron never creates subscriptions', !/createSubscription/.test(cron))
+ok('scope: reconcile cron never calls cancel itself (passes it to the retirement port only)', !/cancelSubscription\(/.test(cron) && /cancel: cancelSubscription/.test(cron))
 
 console.log(`\nBilling B2.3 reconciliation tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

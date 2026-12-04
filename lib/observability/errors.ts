@@ -25,10 +25,25 @@ export interface ErrorReport {
 
 const COLLECTION = 'error_reports'
 
+/**
+ * Log + persist an error report. Returns the stored report id, or '' when the report could NOT be
+ * stored (store unavailable; only the log line remains). A caller that records "this warning was
+ * reported" must do so only for a non-empty id (CodeRabbit R3-5).
+ */
 export async function reportError(
   scope: string,
   err: unknown,
-  opts: { severity?: ErrorSeverity; status?: number; meta?: Record<string, unknown> } = {},
+  opts: {
+    severity?: ErrorSeverity
+    status?: number
+    meta?: Record<string, unknown>
+    /**
+     * Idempotency key (e.g. `review:<eventId>`): the report is stored under this id with a
+     * create-if-absent write, so concurrent / repeated reports of the same fact produce ONE
+     * record (billing-safety, CodeRabbit R2-11). Without it every call stores a new report.
+     */
+    dedupeKey?: string
+  } = {},
 ): Promise<string> {
   const message = err instanceof Error ? err.message : String(err)
   const report: ErrorReport = {
@@ -42,6 +57,11 @@ export async function reportError(
   }
   log.error({ event: 'error.report', scope, message, severity: report.severity, status: opts.status, ...opts.meta })
   try {
+    if (opts.dedupeKey) {
+      const id = opts.dedupeKey.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
+      await getStore().create<ErrorReport>(COLLECTION, id, report) // false = already recorded
+      return id
+    }
     return await getStore().set<ErrorReport>(COLLECTION, null, report)
   } catch {
     return '' // store unavailable — the log line is the durable record.
