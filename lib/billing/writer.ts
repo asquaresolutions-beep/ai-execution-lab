@@ -468,6 +468,13 @@ export interface ProcessResult extends ApplyResult {
    * redelivery). The caller reports it, then calls markReviewReported().
    */
   pendingReview?: string
+  /**
+   * CodeRabbit R4-3: EVERY review reason of this event that is not stored yet — including one an
+   * earlier delivery could not store and that was CARRIED onto this result (deferred row,
+   * replay, changed reason). Present on processed, deferred and duplicate results alike; the
+   * caller stores each, then marks it with markReviewReported(store, eventId, retry, reason).
+   */
+  pendingReviews?: string[]
 }
 
 /**
@@ -492,25 +499,95 @@ export async function adoptionAuditWrites(
   }]
 }
 
-/** The `;review=<reason>` marker of a ledger result, when it has not been reported yet. */
+// ── Review markers on the ledger row (CodeRabbit M14 / R3-5 / R4-3) ──
+// The `result` string of a ledger row carries, after its outcome, one marker per review reason:
+//   `<outcome>;review=<reason>`            — a warning a human must see, NOT stored yet (pending)
+//   `<outcome>;review=<reason>;reported`   — stored (the `;reported` follows ITS reason)
+// A deferred row's own reason is its outcome: `deferred:<reason>` is pending, and
+// `deferred:<reason>;reported` stored. Re-processing (redelivery, replay) CARRIES every marker
+// onto the new result, so a reason that was never stored survives any later decision.
+// Same existing `result` field, no new field. Single-reason rows keep the M14 format exactly.
+interface ReviewMarker { reason: string; reported: boolean }
+const DEFERRED_RESULT = /^deferred:([a-z_]+)$/
+
+/** PURE: the outcome part and the review markers of a ledger result. */
+export function reviewMarkersOf(result: string | undefined | null): { base: string; markers: ReviewMarker[] } {
+  if (!result) return { base: '', markers: [] }
+  const [base, ...tokens] = result.split(';')
+  const markers: ReviewMarker[] = []
+  let last: ReviewMarker | null = null
+  const own = DEFERRED_RESULT.exec(base)?.[1]
+  if (own) { last = { reason: own, reported: false }; markers.push(last) }
+  for (const t of tokens) {
+    const m = /^review=([a-z_]+)$/.exec(t)
+    if (m) {
+      last = markers.find((x) => x.reason === m[1]) ?? null
+      if (!last) { last = { reason: m[1], reported: false }; markers.push(last) }
+    } else if (t === 'reported' && last) {
+      last.reported = true
+    }
+  }
+  return { base, markers }
+}
+
+/** PURE: a ledger result from its outcome part and review markers (inverse of reviewMarkersOf). */
+function withReviewMarkers(base: string, markers: ReviewMarker[]): string {
+  const ownReason = DEFERRED_RESULT.exec(base)?.[1]
+  const own = ownReason ? markers.find((m) => m.reason === ownReason) : undefined
+  let out = base + (own?.reported ? ';reported' : '')
+  for (const m of markers) if (m !== own) out += `;review=${m.reason}${m.reported ? ';reported' : ''}`
+  return out
+}
+
+/** PURE: every review reason of a ledger result that has not been stored yet. */
+export function pendingReviewsOf(result: string | undefined | null): string[] {
+  return reviewMarkersOf(result).markers.filter((m) => !m.reported).map((m) => m.reason)
+}
+
+/** The first review reason of a ledger result that has not been reported yet (M14). */
 export function pendingReviewOf(result: string | undefined | null): string | undefined {
-  if (!result || /;reported\b/.test(result)) return undefined
-  return /;review=([a-z_]+)/.exec(result)?.[1]
+  return pendingReviewsOf(result)[0]
+}
+
+/** The idempotency key of a stored review warning: ONE record per (event, reason) — R2-11 / R3-6. */
+export function reviewWarningKey(eventId: string, reason: string): string {
+  return `review:${eventId}:${reason}`
 }
 
 /**
- * Mark the review warning of a processed event as reported (conditional on the row's
- * version), so ordinary duplicates do not repeat a warning that was already sent.
+ * Mark ONE review reason of an event as reported (conditional on the row's version), so ordinary
+ * duplicates do not repeat a warning that was already stored. Call it only AFTER the warning was
+ * stored (R3-5). `reason` names the stored reason (R4-3); without it the first pending one.
  */
-export async function markReviewReported(store: DocumentStore, eventId: string, retry: RetryOptions = {}): Promise<void> {
+export async function markReviewReported(store: DocumentStore, eventId: string, retry: RetryOptions = {}, reason?: string): Promise<void> {
   requireAtomic(store)
   await withConditionalRetry<null>(`review ${eventId}`, async () => {
     const led = await store.getVersioned<BillingEvent>(BILLING_EVENTS, eventId)
-    if (!led || !pendingReviewOf(led.data.result)) return { done: true, value: null }
-    const ok = await store.commitAtomic([{ collection: BILLING_EVENTS, id: eventId, data: { result: `${led.data.result};reported` }, mask: ['result'], precondition: { version: led.version } }])
+    if (!led) return { done: true, value: null }
+    const { base, markers } = reviewMarkersOf(led.data.result)
+    const target = markers.find((m) => !m.reported && (reason == null || m.reason === reason))
+    if (!target) return { done: true, value: null }
+    target.reported = true
+    const ok = await store.commitAtomic([{ collection: BILLING_EVENTS, id: eventId, data: { result: withReviewMarkers(base, markers) }, mask: ['result'], precondition: { version: led.version } }])
     return ok ? { done: true, value: null } : { done: false }
   }, retry)
 }
+
+/** A review warning of a replayed ledger row, handed to the durable reporter (R4-3). */
+export interface ReviewWarning {
+  eventId: string
+  reason: string
+  type: string
+  subscriptionId: string | null
+  accountId: string | null
+  via: 'replay'
+}
+/**
+ * Stores a review warning durably and idempotently (keyed by reviewWarningKey) and resolves
+ * TRUE only once it is stored; false / a throw = not stored (the marker stays pending).
+ * Production: lib/billing/review-warnings.ts (error_reports via reportError's dedupe key).
+ */
+export type ReviewReporter = (w: ReviewWarning) => Promise<boolean>
 
 /** Shared pure step: decide an event against FRESH state. */
 function decide(current: Subscription | null, event: NormalizedSubEvent, resolvePlan: PlanResolver) {
@@ -582,8 +659,8 @@ export async function processSubscriptionEvent(
   const now = opts.now ?? Date.now
   const receipt = await ensureReceipt(store, event, payloadDigest, opts.retry)
   if (receipt.processed) {
-    const pendingReview = pendingReviewOf(receipt.result)
-    return { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate', ...(pendingReview ? { pendingReview } : {}) }
+    const pendingReviews = pendingReviewsOf(receipt.result)
+    return { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate', ...(pendingReviews.length ? { pendingReview: pendingReviews[0], pendingReviews } : {}) }
   }
 
   const uid = event.uid
@@ -595,8 +672,8 @@ export async function processSubscriptionEvent(
     if (!led) throw new RetryableStoreError(`ledger row ${event.eventId} missing after receipt`)
     if (led.data.processed === true) {
       // e.g. our own commit landed but its response was lost and the attempt was retried
-      const pendingReview = pendingReviewOf(led.data.result)
-      return { done: true, value: { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate', ...(pendingReview ? { pendingReview } : {}) } }
+      const pendingReviews = pendingReviewsOf(led.data.result)
+      return { done: true, value: { duplicate: true, applied: false, previousStatus: 'none', nextStatus: 'none', decision: 'duplicate', ...(pendingReviews.length ? { pendingReview: pendingReviews[0], pendingReviews } : {}) } }
     }
     const current = sub?.data ?? null
     // No notes.uid → no account to change (decision 'no_account'): ledger-only commit.
@@ -624,14 +701,19 @@ export async function processSubscriptionEvent(
     const deferred = isDeferredDecision(d.decision)
     // CodeRabbit M14: a warning a human must see is recorded WITH the commit (`;review=`), so a
     // retried / redelivered duplicate can still report it if the first response was lost.
-    // (Deferred events are re-processed on redelivery and reported again anyway.)
+    // CodeRabbit R4-3: every reason an EARLIER processing of this row recorded is CARRIED (with its
+    // stored / not-stored state), so a warning that was never stored survives a replay or a
+    // redelivery that reaches a different decision; a new reason is added, never substituted.
     const review = d.result.unmappedPlan ? 'unmapped_plan' : isReviewDecision(d.decision) ? d.decision : null
+    const carried = reviewMarkersOf(led.data.result).markers
+    const markers = review && !carried.some((m) => m.reason === review) ? [...carried, { reason: review, reported: false }] : carried
+    const pendingReviews = markers.filter((m) => !m.reported).map((m) => m.reason)
     const ledgerPatch = deferred
-      ? { processed: false, status: 'deferred', result: `deferred:${d.decision}`, processedAt: null, attempts: (led.data.attempts ?? 0) + 1 }
+      ? { processed: false, status: 'deferred', result: withReviewMarkers(`deferred:${d.decision}`, markers), processedAt: null, attempts: (led.data.attempts ?? 0) + 1 }
       : {
         processed: true,
         status: 'processed',
-        result: (d.result.applied ? `applied:${d.result.nextStatus}` : `noop:${d.decision}`) + (review ? `;review=${review}` : ''),
+        result: withReviewMarkers(d.result.applied ? `applied:${d.result.nextStatus}` : `noop:${d.decision}`, markers),
         processedAt: now(),
         attempts: (led.data.attempts ?? 0) + 1,
       }
@@ -649,7 +731,7 @@ export async function processSubscriptionEvent(
 
     const ok = await store.commitAtomic(writes)
     if (!ok) return { done: false }
-    return { done: true, value: { duplicate: false, ...d.result, ...(deferred ? { deferred: true } : {}) } }
+    return { done: true, value: { duplicate: false, ...d.result, ...(deferred ? { deferred: true } : {}), ...(pendingReviews.length ? { pendingReviews } : {}) } }
   }, opts.retry)
 }
 
@@ -658,6 +740,13 @@ export async function processSubscriptionEvent(
  * they could be correlated), oldest first, through the same atomic path. Idempotent:
  * an event already processed is a duplicate; one still uncorrelatable stays deferred.
  * Uses a single-field equality query (Firestore's automatic index — no new index).
+ *
+ * CodeRabbit R4-3: with a `report` port, every review warning of these rows that is not stored
+ * yet — one CARRIED from an earlier delivery whose store failed, or one this replay produced —
+ * is stored through it (idempotent: one record per event and reason) and marked reported ONLY
+ * after it is stored. Rows processed earlier whose warning is still pending (from the SAME
+ * query result) are retried too, so the daily reconcile keeps retrying until it is stored. A
+ * warning that cannot be stored stays pending on the row (counted in `reviewsUnreported`).
  */
 export async function processDeferredEvents(
   store: DocumentStore,
@@ -668,26 +757,46 @@ export async function processDeferredEvents(
     retry?: RetryOptions
     /** Same provider confirmation as live webhooks (CodeRabbit R2-4) — passed to every replay. */
     confirm?: (subscriptionId: string) => Promise<RazorpaySnapshot | null>
+    /** Durable, idempotent store of review warnings (CodeRabbit R4-3); production: storeReviewWarning. */
+    report?: ReviewReporter
   } = {},
-): Promise<{ reprocessed: number; applied: number; stillDeferred: number; failed: number }> {
+): Promise<{ reprocessed: number; applied: number; stillDeferred: number; failed: number; reviewsReported: number; reviewsUnreported: number }> {
   const rows = await store.query<BillingEvent>(BILLING_EVENTS, { where: [{ field: 'subscriptionId', op: '==', value: subscriptionId }] })
-  const pending = rows
-    .map((r) => r.data)
-    .filter((e) => e.processed !== true && e.status === 'deferred' && e.normalized && typeof e.normalized === 'object')
-    .sort((a, b) => Number((a.normalized as { createdAt?: number }).createdAt ?? 0) - Number((b.normalized as { createdAt?: number }).createdAt ?? 0))
-  let applied = 0, stillDeferred = 0, failed = 0
-  for (const row of pending) {
-    // CodeRabbit I14: one failing row never stops the rest; it stays 'deferred' (unprocessed)
-    // and is retried by the next reconcile run (which replays the stored subscription's rows).
-    try {
-      const r = await processSubscriptionEvent(store, row.normalized as unknown as NormalizedSubEvent, row.payloadDigest, opts)
-      if (r.applied) applied++
-      if (r.deferred) stillDeferred++
-    } catch {
-      failed++
+  const withId = rows.map((r) => ({ docId: r.id, row: r.data }))
+  const pending = withId
+    .filter(({ row: e }) => e.processed !== true && e.status === 'deferred' && e.normalized && typeof e.normalized === 'object')
+    .sort((a, b) => Number((a.row.normalized as { createdAt?: number }).createdAt ?? 0) - Number((b.row.normalized as { createdAt?: number }).createdAt ?? 0))
+  // processed earlier, warning still not stored (e.g. the store failed during a previous replay)
+  const unreported = opts.report ? withId.filter(({ row: e }) => e.processed === true && pendingReviewsOf(e.result).length > 0) : []
+  let applied = 0, stillDeferred = 0, failed = 0, reviewsReported = 0, reviewsUnreported = 0
+  const reportPending = async (docId: string, row: BillingEvent, reasons: string[]) => {
+    if (!opts.report) return
+    for (const reason of reasons) {
+      let stored = false
+      try {
+        stored = await opts.report({ eventId: docId, reason, type: row.type, subscriptionId: row.subscriptionId, accountId: row.accountId ?? null, via: 'replay' })
+      } catch { stored = false }
+      if (!stored) { reviewsUnreported++; continue } // stays pending on the row: retried next run / by redelivery
+      reviewsReported++
+      try { await markReviewReported(store, docId, opts.retry, reason) } catch { /* stored; re-marked by the next report (deduplicated) */ }
     }
   }
-  return { reprocessed: pending.length, applied, stillDeferred, failed }
+  for (const { docId, row } of pending) {
+    // CodeRabbit I14: one failing row never stops the rest; it stays 'deferred' (unprocessed)
+    // and is retried by the next reconcile run (which replays the stored subscription's rows).
+    let r: ProcessResult
+    try {
+      r = await processSubscriptionEvent(store, row.normalized as unknown as NormalizedSubEvent, row.payloadDigest, opts)
+    } catch {
+      failed++
+      continue
+    }
+    if (r.applied) applied++
+    if (r.deferred) stillDeferred++
+    if (r.pendingReviews?.length) await reportPending(docId, row, r.pendingReviews)
+  }
+  for (const { docId, row } of unreported) await reportPending(docId, row, pendingReviewsOf(row.result))
+  return { reprocessed: pending.length, applied, stillDeferred, failed, reviewsReported, reviewsUnreported }
 }
 
 export interface DeferredReplayResult {
@@ -695,6 +804,10 @@ export interface DeferredReplayResult {
   applied: number
   stillDeferred: number
   failed: number
+  /** Review warnings of replayed rows stored by this replay (CodeRabbit R4-3). */
+  reviewsReported?: number
+  /** Review warnings that could NOT be stored: kept pending on their rows, retried (R4-3). */
+  reviewsUnreported?: number
   /** The replay could not run (e.g. the deferred-row query failed): nothing was replayed. */
   error?: string
 }
@@ -724,6 +837,8 @@ export async function replayDeferredEvents(
 /** A review note for a replay that left work behind (undefined when it completed). */
 export function replayReview(subscriptionId: string, r: DeferredReplayResult): string | undefined {
   if (r.error) return `deferred-event replay for ${subscriptionId} failed (${r.error}); rows kept deferred, replayed by the daily reconcile`
+  const unstored = r.reviewsUnreported ?? 0
+  if (unstored > 0) return `deferred-event replay for ${subscriptionId}: ${r.failed > 0 ? `${r.failed} row(s) failed (kept deferred); ` : ''}${unstored} review warning(s) could not be stored; kept pending on the ledger, retried by the daily reconcile and by webhook redelivery`
   if (r.failed > 0) return `deferred-event replay for ${subscriptionId}: ${r.failed} row(s) failed; kept deferred, replayed by the daily reconcile`
   return undefined
 }

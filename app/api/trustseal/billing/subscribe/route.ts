@@ -17,6 +17,7 @@ import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
 import { isPaidTier } from '@/lib/billing/webhook'
 import { runCheckout } from '@/lib/billing/checkout'
 import { reportError } from '@/lib/observability/errors'
+import { storeReviewWarning } from '@/lib/billing/review-warnings'
 
 export const dynamic = 'force-dynamic'
 
@@ -76,6 +77,8 @@ export async function POST(req: Request) {
       cancelSubscription,
       findByOperation: findSubscriptionByOperation,
       now: () => Date.now(),
+      // CodeRabbit R4-3: review warnings of replayed deferred events are stored durably (then marked)
+      report: storeReviewWarning,
     })
   } catch (err) {
     const review = (err as { review?: string })?.review

@@ -609,7 +609,7 @@ const uidOfSub = (id) => id.replace(/^sub_/, '')
   const plainDup = await processSubscriptionEvent(s2, evt('subscription.activated', 'm14_plain', { sub: 'sub_syn_P', at: T + 2 }), 'd', { resolvePlan: RESOLVE, retry: FAST })
   ok('M14: a duplicate of an event that needed no review carries no warning', plainDup.duplicate === true && plainDup.pendingReview === undefined && plain.duplicate === false)
   const route = fs.readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
-  ok('M14: the webhook route reports a pending review on a duplicate and marks it reported', route.indexOf('if (duplicate && pendingReview)') > 0 && route.indexOf('if (duplicate && pendingReview)') < route.indexOf("if (duplicate) return NextResponse.json({ ok: true, duplicate: true })") && /markReviewReported\(store, event\.eventId\)/.test(route))
+  ok('M14: the webhook route reports a pending review on a duplicate and marks it reported', route.indexOf('if (duplicate && pendingReview)') > 0 && route.indexOf('if (duplicate && pendingReview)') < route.indexOf("if (duplicate) return NextResponse.json({ ok: true, duplicate: true })") && /markReviewReported\(store, event\.eventId, undefined, reason\)/.test(route))
 }
 
 console.log(`\nBilling CodeRabbit review-2 regression tests: ${pass} passed, ${fail} failed`)

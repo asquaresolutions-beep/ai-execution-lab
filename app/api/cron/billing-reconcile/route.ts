@@ -12,6 +12,7 @@ import { reconcileDue } from '@/lib/billing/reconcile'
 import { fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
+import { storeReviewWarning } from '@/lib/billing/review-warnings'
 
 export const dynamic = 'force-dynamic'
 
@@ -30,7 +31,7 @@ export async function GET(req: Request) {
     // CodeRabbit 8cd2e60 I1/X2/O1 + 5ddb5cc R2-6/R2-7: the sweep is bounded (45 s budget, one
     // shared deadline for provider calls), resumable (singleton checkpoint with a cursor + retry
     // list), single-run (lease), and isolates every account.
-    const { scanned, healed, outcomes, errors, truncated, locked, completedCycle, retryOverflow } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 50, finder: findSubscriptionByOperation, cancel: cancelSubscription })
+    const { scanned, healed, outcomes, errors, truncated, locked, completedCycle, retryOverflow } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 50, finder: findSubscriptionByOperation, cancel: cancelSubscription, report: storeReviewWarning })
     if (locked) return NextResponse.json({ ok: true, locked: true })
 
     // CodeRabbit R2-8: reporting is BOUNDED. Audits of healed accounts are written while time
@@ -57,7 +58,9 @@ export async function GET(req: Request) {
       const retireIssue = !!o.retirePending && (o.retirePending.pending > 0 || o.retirePending.paid.length > 0)
       // a replay that could not run at all (CodeRabbit R3-4: returned with the heal, no longer thrown)
       const replayIssue = (o.deferredReplay?.failed ?? 0) > 0 || !!o.deferredReplay?.error
-      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || replayIssue) {
+      // CodeRabbit R4-3: a review warning of a replayed row that could not be stored (kept pending, retried)
+      const reviewIssue = (o.deferredReplay?.reviewsUnreported ?? 0) > 0
+      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || replayIssue || reviewIssue) {
         const what = o.skipped === 'error' ? 'account reconcile failed (isolated; retried next run)'
           : o.skipped === 'identity_mismatch' ? 'snapshot identity mismatch (skipped)'
           : o.replacement === 'mismatch' ? 'replacement subscription identity mismatch (not adopted)'
@@ -65,6 +68,7 @@ export async function GET(req: Request) {
             : o.skipped === 'replacement_unknown' ? 'replacement status unknown (old subscription left untouched)'
               : retireIssue ? 'unpaid checkout retirement unresolved / possibly paid (blocks new checkouts)'
                 : replayIssue ? 'deferred event replay failed (retried next run)'
+                  : reviewIssue ? 'review warning of a replayed deferred event not stored yet (kept pending, retried next run)'
                   : 'unmapped Razorpay plan id'
         warnings.push({ uid: o.uid, what, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? o.deferredReplay?.error ?? null, retirePending: o.retirePending ?? null })
       }

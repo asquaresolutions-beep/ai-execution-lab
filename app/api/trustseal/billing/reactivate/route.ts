@@ -23,6 +23,7 @@ import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperat
 import { isRazorpayConfigured } from '@/lib/billing/plans'
 import { runReactivation } from '@/lib/billing/reactivation'
 import { reportError } from '@/lib/observability/errors'
+import { storeReviewWarning } from '@/lib/billing/review-warnings'
 
 export const dynamic = 'force-dynamic'
 
@@ -41,6 +42,8 @@ export async function POST(req: Request) {
     cancelSubscription,
     newOperationId: () => randomUUID(),
     now: () => Date.now(),
+    // CodeRabbit R4-3: review warnings of replayed deferred events are stored durably (then marked)
+    report: storeReviewWarning,
   })
   // CodeRabbit R3-3 / R3-4: e.g. a deferred-event replay that could not complete after a
   // successful attach / adoption (the success stands; rows stay deferred for the daily reconcile)

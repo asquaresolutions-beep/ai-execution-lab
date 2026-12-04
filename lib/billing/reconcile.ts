@@ -22,7 +22,7 @@ import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus, ReplacementIntent } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, replayDeferredEvents, replayReview, resolveRetirePending, adoptionAuditWrites } from './writer.ts'
-import type { RetryOptions } from './writer.ts'
+import type { RetryOptions, ReviewReporter } from './writer.ts'
 import { AtomicStoreRequiredError, DOC_ID_FIELD } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
 
@@ -55,6 +55,8 @@ export type SubscriptionCanceller = (subscriptionId: string, atCycleEnd: boolean
 export interface ReconcilePorts {
   finder?: SubscriptionFinder
   cancel?: SubscriptionCanceller
+  /** Durable store of review warnings found while replaying deferred rows (CodeRabbit R4-3). */
+  report?: ReviewReporter
 }
 
 interface IntentResult {
@@ -85,7 +87,7 @@ export interface ReconcileOutcome {
    * Deferred events of the current subscription replayed this run (CodeRabbit I14), when any —
    * or the replay's failure (`error`, CodeRabbit R3-4), which never undoes the heal / adoption.
    */
-  deferredReplay?: { reprocessed: number; applied: number; stillDeferred: number; failed: number; error?: string }
+  deferredReplay?: { reprocessed: number; applied: number; stillDeferred: number; failed: number; reviewsReported?: number; reviewsUnreported?: number; error?: string }
   /** The account's reconcile threw (isolated by the sweep; retried next run). */
   error?: string
 }
@@ -260,8 +262,9 @@ export async function reconcileAccount(
     // CodeRabbit R2-4: replayed events get the SAME provider confirmation as live webhooks.
     // CodeRabbit R3-4: best-effort — a failed replay is REPORTED with the heal / adoption result
     // (never turns it into an error); the sweep queues the account for a priority retry.
-    const d = await replayDeferredEvents(store, currentId, { resolvePlan, retry, confirm: fetcher })
-    if (d.reprocessed > 0 || d.failed > 0 || d.error) deferredReplay = d
+    // CodeRabbit R4-3: review warnings of these rows (carried or new) are stored durably via `report`.
+    const d = await replayDeferredEvents(store, currentId, { resolvePlan, retry, confirm: fetcher, report: ports.report })
+    if (d.reprocessed > 0 || d.failed > 0 || d.error || (d.reviewsReported ?? 0) > 0 || (d.reviewsUnreported ?? 0) > 0) deferredReplay = d
   }
   return {
     ...out,
@@ -292,7 +295,7 @@ export async function reconcileReplacementIntent(
   if (r.replacementId && (r.outcome === 'adopted' || r.outcome === 'adopted_elsewhere')) {
     // CodeRabbit R3-4: best-effort — the adoption above is already committed and stays successful;
     // a failed replay is returned (rows kept deferred; the daily reconcile replays them).
-    replayError = replayReview(r.replacementId, await replayDeferredEvents(store, r.replacementId, { retry, confirm: fetcher }))
+    replayError = replayReview(r.replacementId, await replayDeferredEvents(store, r.replacementId, { retry, confirm: fetcher, report: ports.report }))
   }
   return { outcome: r.outcome, reason: r.reason, replacementId: r.replacementId, checkoutUrl: r.checkoutUrl, ...(replayError ? { replayError } : {}) }
 }
@@ -440,6 +443,8 @@ export async function reconcileDue(
   opts: {
     now?: number; limit?: number; resolvePlan?: PlanResolver; finder?: SubscriptionFinder; cancel?: SubscriptionCanceller
     budgetMs?: number; clock?: () => number; runId?: string; leaseMs?: number; checkpointEvery?: number
+    /** Durable store of review warnings of replayed deferred rows (CodeRabbit R4-3). */
+    report?: ReviewReporter
   } = {},
 ): Promise<ReconcileSweep> {
   const clock = opts.clock ?? Date.now
@@ -461,6 +466,7 @@ export async function reconcileDue(
   const ports: ReconcilePorts = {
     finder: userFinder ? async (q) => { beforeCall(); return userFinder({ ...q, deadlineAt: hardDeadline }) } : undefined,
     cancel: userCancel ? async (id, atCycleEnd) => { beforeCall(); return userCancel(id, atCycleEnd, { deadlineAt: hardDeadline }) } : undefined,
+    report: opts.report,
   }
 
   const lease = await acquireLease(store, runId, clock, opts.leaseMs ?? RECONCILE_LEASE_MS)
@@ -487,6 +493,8 @@ export async function reconcileDue(
       if ((o.deferredReplay?.failed ?? 0) > 0) failed.add(uid)
       // CodeRabbit R3-4: a replay that could not run at all is an error of this run (queued too)
       if (o.deferredReplay?.error) { errors++; failed.add(uid) }
+      // CodeRabbit R4-3: a review warning that could not be stored is kept pending and retried first
+      else if ((o.deferredReplay?.reviewsUnreported ?? 0) > 0) { errors++; failed.add(uid) }
     } catch (err) {
       if (!deadlineHit) {
         errors++

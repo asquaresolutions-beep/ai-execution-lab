@@ -72,21 +72,25 @@ export async function POST(req: Request) {
     // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
     // CodeRabbit I6/I12: a plan change or an active → past_due/halted downgrade is confirmed
     // against Razorpay's current state first (read-only GET); stale events are not applied.
-    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred, pendingReview } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot })
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred, pendingReview, pendingReviews } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot })
     // CodeRabbit M14: a warning recorded with the original commit but never reported (lost
     // response → retry → duplicate) is reported now, exactly once.
+    // CodeRabbit R4-3: EVERY pending reason is reported (a row can carry several — e.g. a reason that
+    // changed while an earlier one was still unstored), each marked only once its own warning is stored.
     if (duplicate && pendingReview) {
-      const reportId = await reportError('webhook.razorpay.review', new Error(`${pendingReview} (reported on redelivery)`), {
-        severity: 'warning',
-        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, review: pendingReview },
-        // R2-11 / CodeRabbit R3-6: idempotent per event AND reason — concurrent redeliveries create ONE
-        // warning, while a changed reason for the same event gets its own (never suppressed)
-        dedupeKey: reviewKey(event.eventId, pendingReview),
-      })
-      // CodeRabbit R3-5: marked reported ONLY once the warning is stored; otherwise the marker is
-      // kept and Razorpay is asked to redeliver (non-2xx) until it is.
-      if (!reportId) return reviewNotRecorded()
-      try { await markReviewReported(store, event.eventId) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ }
+      for (const reason of pendingReviews ?? [pendingReview]) {
+        const reportId = await reportError('webhook.razorpay.review', new Error(`${reason} (reported on redelivery)`), {
+          severity: 'warning',
+          meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, review: reason },
+          // R2-11 / CodeRabbit R3-6: idempotent per event AND reason — concurrent redeliveries create ONE
+          // warning, while a changed reason for the same event gets its own (never suppressed)
+          dedupeKey: reviewKey(event.eventId, reason),
+        })
+        // CodeRabbit R3-5: marked reported ONLY once the warning is stored; otherwise the marker is
+        // kept and Razorpay is asked to redeliver (non-2xx) until it is.
+        if (!reportId) return reviewNotRecorded()
+        try { await markReviewReported(store, event.eventId, undefined, reason) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ }
+      }
     }
     if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
@@ -98,17 +102,22 @@ export async function POST(req: Request) {
     // CodeRabbit R3-5: a warning that could NOT be stored is never marked reported. The committed
     // ledger row keeps it pending (`;review=` marker, or the 'deferred' row itself) and the
     // response is non-2xx, so Razorpay redelivers and the warning is reported then.
+    // CodeRabbit R4-3: a deferred row is marked too (`deferred:<reason>;reported`) — its reason stays
+    // recorded and is carried by any later replay/redelivery, so a cron or checkout replay that
+    // processes it first neither loses an unstored warning nor repeats a stored one.
     let reviewLost = false
-    if ((decision && isReviewDecision(decision)) || unmappedPlan) {
-      // the same reason the ledger marker records (`;review=<reason>`), so a redelivery deduplicates with it
-      const reason = unmappedPlan ? 'unmapped_plan' : String(decision)
-      const reportId = await reportError('webhook.razorpay.review', new Error(unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
+    // the same reason the ledger marker records (`;review=<reason>`), so a redelivery deduplicates with it
+    const current = (decision && isReviewDecision(decision)) || unmappedPlan ? (unmappedPlan ? 'unmapped_plan' : String(decision)) : null
+    // plus every reason an earlier delivery recorded whose warning was never stored (carried, R4-3)
+    const reasons = [...new Set([...(current ? [current] : []), ...(pendingReviews ?? [])])]
+    for (const reason of reasons) {
+      const reportId = await reportError('webhook.razorpay.review', new Error(reason !== current ? `${reason} (carried from an earlier delivery)` : unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
-        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, deferred: deferred === true },
+        meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, review: reason, deferred: deferred === true },
         dedupeKey: reviewKey(event.eventId, reason),
       })
-      if (!reportId) reviewLost = true
-      else if (!deferred) { try { await markReviewReported(store, event.eventId) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ } }
+      if (!reportId) { reviewLost = true; continue }
+      try { await markReviewReported(store, event.eventId, undefined, reason) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ }
     }
     // Kept durably for later correlation (not applied, not discarded) — acknowledged once its warning is stored.
     if (deferred) return reviewLost ? reviewNotRecorded() : NextResponse.json({ ok: true, deferred: true, decision })

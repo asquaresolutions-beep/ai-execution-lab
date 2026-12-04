@@ -23,7 +23,7 @@ import { reconcileReplacementIntent } from './reconcile.ts'
 import type { FindResult } from './reconcile.ts'
 import { retireUnpaidCheckout, snapshotPaid } from './retirement.ts'
 import { clearReplacementIntent, markRetirePending, resolveRetirePending, SubscriptionConflictError } from './writer.ts'
-import type { RetryOptions } from './writer.ts'
+import type { RetryOptions, ReviewReporter } from './writer.ts'
 import { checkoutExpireBy } from './razorpay.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 
@@ -44,6 +44,8 @@ export interface CheckoutPorts {
   findByOperation?(q: { planId: string; uid: string; operationId: string; sinceMs: number; untilMs: number; deadlineAt?: number }): Promise<FindResult>
   now(): number
   retry?: RetryOptions
+  /** Durable store of review warnings of replayed deferred rows (CodeRabbit R4-3). */
+  report?: ReviewReporter
 }
 
 export interface CheckoutResponse {
@@ -76,7 +78,7 @@ export async function runCheckout(store: DocumentStore, req: CheckoutRequest, po
 
   // 2. an open reactivation intent is resolved against Razorpay FIRST (I3) — whatever its age
   if (cur?.replacementIntent) {
-    const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, req.uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription }, ports.retry)
+    const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, req.uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription, report: ports.report }, ports.retry)
     switch (r.outcome) {
       case 'adopted':
       case 'adopted_elsewhere':
