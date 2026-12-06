@@ -554,3 +554,84 @@ test('cron (R5-4): a warning stored by the cron replay carries the event plan id
   assert.equal(rows[0].data.meta.via, 'replay')
   assert.equal(rows[0].data.meta.planId, 'plan_syn_pro_m', 'the replayed warning names the plan, like the webhook path')
 })
+
+/** A replacement checkout of `uid` that Razorpay reports PAID (adoptable by the cron). */
+async function adoptableAccount(tag) {
+  const uid = `user_syn_r55${tag}`, oldSid = `sub_syn_r55${tag}_old`, newSid = `sub_syn_r55${tag}_new`
+  const s = await freshStore(null)
+  const rz = razorpay()
+  await s.set(SUBSCRIPTIONS, uid, activePro({ id: uid, accountId: uid, razorpaySubscriptionId: oldSid, cancelAtCycleEnd: true, replacementIntent: { operationId: `op_syn_r55${tag}`, state: 'awaiting_payment', razorpaySubscriptionId: newSid, shortUrl: null, razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', replacesSubscriptionId: oldSid, createdAt: NOW - 3600_000, updatedAt: NOW - 3600_000 } }))
+  rz.subs.set(newSid, { id: newSid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid, op: `op_syn_r55${tag}` }, current_start: sec(NOW - 60_000), current_end: sec(NOW + 30 * DAY) })
+  return { s, rz, uid, oldSid, newSid, auditId: `billing-adopt:${uid}:${newSid}` }
+}
+const cronRun = () => cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))
+/** Record the writes of every commitAtomic batch (collection, id, subscription id written). */
+function batchLog(s) {
+  const batches = []
+  const commit = s.commitAtomic.bind(s)
+  s.commitAtomic = async (ws) => { batches.push(ws.map((w) => ({ c: w.collection, id: w.id, sid: w.data?.razorpaySubscriptionId }))); return commit(ws) }
+  return batches
+}
+
+test('cron (R5-5): the adoption and its audit entry are written in the SAME commitAtomic batch', async () => {
+  const { s, uid, newSid, auditId } = await adoptableAccount('a')
+  const batches = batchLog(s)
+  assert.equal((await cronRun()).status, 200)
+  assert.equal((await s.get(SUBSCRIPTIONS, uid)).data.razorpaySubscriptionId, newSid, 'setup: adopted')
+  const withAudit = batches.filter((b) => b.some((w) => w.c === 'audit_log' && w.id === auditId))
+  assert.equal(withAudit.length, 1, 'the adoption audit entry is written by exactly one batch')
+  assert.ok(withAudit[0].some((w) => w.c === SUBSCRIPTIONS && w.id === uid && w.sid === newSid), 'that batch IS the adoption (the subscription write to the new id)')
+  const firstAdoption = batches.findIndex((b) => b.some((w) => w.c === SUBSCRIPTIONS && w.id === uid && w.sid === newSid))
+  assert.equal(batches[firstAdoption], withAudit[0], 'no earlier batch adopted without the audit')
+  assert.equal((await auditRows(s, uid)).length, 1)
+})
+
+test('cron (R5-5): a REJECTED adoption batch persists neither the adoption nor its audit; the next run commits both, once', async () => {
+  const { s, uid, oldSid, newSid, auditId } = await adoptableAccount('b')
+  const ctl = { reject: true }; let rejected = 0
+  const commit = s.commitAtomic.bind(s)
+  s.commitAtomic = async (ws) => {
+    if (ctl.reject && ws.some((w) => w.collection === SUBSCRIPTIONS && w.data?.razorpaySubscriptionId === newSid)) { rejected++; throw new Error('ABORTED (synthetic rejected batch)') }
+    return commit(ws)
+  }
+  assert.equal((await cronRun()).status, 200, 'the failing account is isolated')
+  assert.ok(rejected >= 1, 'setup: the adoption batch was rejected')
+  const d = (await s.get(SUBSCRIPTIONS, uid)).data
+  assert.equal(d.razorpaySubscriptionId, oldSid, 'the adoption is NOT persisted')
+  assert.equal(d.replacementIntent?.razorpaySubscriptionId, newSid, 'the intent is kept for the retry')
+  assert.equal((await auditRows(s, uid)).length, 0, 'the audit entry is NOT persisted either')
+  assert.equal(await s.get('audit_log', auditId), null)
+  ctl.reject = false
+  assert.equal((await cronRun()).status, 200)
+  assert.equal((await s.get(SUBSCRIPTIONS, uid)).data.razorpaySubscriptionId, newSid, 'the retry adopts')
+  const audits = await auditRows(s, uid)
+  assert.deepEqual(audits.map((r) => r.id), [auditId], 'and audits it exactly once')
+})
+
+test('webhook (R5-5): an adoption by its own webhook writes the subscription, ledger row and audit in ONE batch; a rejected batch persists none', async () => {
+  const { s, uid, oldSid, newSid, auditId } = await adoptableAccount('w')
+  const eventId = 'evt_syn_r55w'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: newSid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, current_start: sec(NOW - 60_000), current_end: sec(NOW + 30 * DAY), notes: { uid, op: 'op_syn_r55w' } } } } })
+  const ctl = { reject: true }
+  const batches = []
+  const commit = s.commitAtomic.bind(s)
+  s.commitAtomic = async (ws) => {
+    batches.push(ws.map((w) => ({ c: w.collection, id: w.id, sid: w.data?.razorpaySubscriptionId })))
+    if (ctl.reject && ws.some((w) => w.collection === SUBSCRIPTIONS && w.data?.razorpaySubscriptionId === newSid)) throw new Error('ABORTED (synthetic rejected batch)')
+    return commit(ws)
+  }
+  const first = await deliver()
+  assert.equal(first.status, 500, 'rejected: Razorpay must redeliver')
+  assert.equal((await s.get(SUBSCRIPTIONS, uid)).data.razorpaySubscriptionId, oldSid, 'not adopted')
+  assert.equal(await s.get('audit_log', auditId), null, 'not audited')
+  assert.notEqual((await s.get(BILLING_EVENTS, eventId))?.data?.processed, true, 'the ledger row is not processed (redelivery re-processes it)')
+  ctl.reject = false
+  const again = await deliver()
+  assert.equal(again.status, 200)
+  assert.equal((await s.get(SUBSCRIPTIONS, uid)).data.razorpaySubscriptionId, newSid, 'adopted by the redelivery')
+  const adoption = batches.filter((b) => b.some((w) => w.c === SUBSCRIPTIONS && w.id === uid && w.sid === newSid))
+  const committed = adoption[adoption.length - 1]
+  assert.ok(committed.some((w) => w.c === 'audit_log' && w.id === auditId) && committed.some((w) => w.c === BILLING_EVENTS && w.id === eventId), 'subscription + ledger row + audit in one batch')
+  assert.equal(batches.filter((b) => b.some((w) => w.c === 'audit_log')).length, adoption.length, 'the audit is never written outside an adoption batch')
+  assert.deepEqual((await auditRows(s, uid)).map((r) => r.id), [auditId], 'audited exactly once')
+})
