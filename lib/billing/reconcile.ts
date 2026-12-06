@@ -462,11 +462,19 @@ export async function reconcileDue(
   let deadlineHit = false
   const beforeCall = () => { if (clock() >= hardDeadline) { deadlineHit = true; throw new ReconcileDeadlineError() } }
   const timedFetcher: SubscriptionFetcher = async (id) => { beforeCall(); return fetcher(id, { deadlineAt: hardDeadline }) }
-  const userFinder = opts.finder, userCancel = opts.cancel
+  const userFinder = opts.finder, userCancel = opts.cancel, userReport = opts.report
+  // CodeRabbit R5-3: review-warning writes are bounded by the same hard deadline. The deadline is checked
+  // before EACH write starts; a write already running is allowed to finish (and its warning is then marked
+  // reported as usual). A warning not started is "not stored" → it stays pending on its ledger row and
+  // the account is UNFINISHED (first in line next run) — a deadline skip, not a store error.
+  let reportsSkipped = 0
   const ports: ReconcilePorts = {
     finder: userFinder ? async (q) => { beforeCall(); return userFinder({ ...q, deadlineAt: hardDeadline }) } : undefined,
     cancel: userCancel ? async (id, atCycleEnd) => { beforeCall(); return userCancel(id, atCycleEnd, { deadlineAt: hardDeadline }) } : undefined,
-    report: opts.report,
+    report: userReport ? async (w) => {
+      if (clock() >= hardDeadline) { deadlineHit = true; reportsSkipped++; return false }
+      return userReport(w)
+    } : undefined,
   }
 
   const lease = await acquireLease(store, runId, clock, opts.leaseMs ?? RECONCILE_LEASE_MS)
@@ -485,6 +493,7 @@ export async function reconcileDue(
   const processOne = async (uid: string) => {
     seen.add(uid)
     deadlineHit = false
+    reportsSkipped = 0
     try {
       const o = await reconcileAccount(store, timedFetcher, uid, now, resolvePlan, {}, ports)
       outcomes.push(o)
@@ -494,7 +503,8 @@ export async function reconcileDue(
       // CodeRabbit R3-4: a replay that could not run at all is an error of this run (queued too)
       if (o.deferredReplay?.error) { errors++; failed.add(uid) }
       // CodeRabbit R4-3: a review warning that could not be stored is kept pending and retried first
-      else if ((o.deferredReplay?.reviewsUnreported ?? 0) > 0) { errors++; failed.add(uid) }
+      // (R5-3: warnings skipped at the deadline are not store failures — the account is unfinished instead)
+      else if ((o.deferredReplay?.reviewsUnreported ?? 0) > reportsSkipped) { errors++; failed.add(uid) }
     } catch (err) {
       if (!deadlineHit) {
         errors++
