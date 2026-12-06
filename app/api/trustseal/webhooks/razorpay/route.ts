@@ -77,7 +77,10 @@ export async function POST(req: Request) {
     // response → retry → duplicate) is reported now, exactly once.
     // CodeRabbit R4-3: EVERY pending reason is reported (a row can carry several — e.g. a reason that
     // changed while an earlier one was still unstored), each marked only once its own warning is stored.
+    // CodeRabbit R5-1: a reason that cannot be stored never stops the others — every pending reason is
+    // attempted; the delivery is answered retryable afterwards if any of them is still not stored.
     if (duplicate && pendingReview) {
+      let unstored = false
       for (const reason of pendingReviews ?? [pendingReview]) {
         const reportId = await reportError('webhook.razorpay.review', new Error(`${reason} (reported on redelivery)`), {
           severity: 'warning',
@@ -88,9 +91,10 @@ export async function POST(req: Request) {
         })
         // CodeRabbit R3-5: marked reported ONLY once the warning is stored; otherwise the marker is
         // kept and Razorpay is asked to redeliver (non-2xx) until it is.
-        if (!reportId) return reviewNotRecorded()
+        if (!reportId) { unstored = true; continue }
         try { await markReviewReported(store, event.eventId, undefined, reason) } catch { /* stored; a later duplicate re-marks it (deduplicated) */ }
       }
+      if (unstored) return reviewNotRecorded()
     }
     if (duplicate) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
