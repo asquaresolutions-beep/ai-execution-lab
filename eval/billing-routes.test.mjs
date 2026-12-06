@@ -493,3 +493,47 @@ test('webhook (R5-1): a duplicate whose FIRST pending reason cannot be stored st
   assert.equal((await reviewRows(s, eventId)).length, 2)
   assert.equal(((await s.get(BILLING_EVENTS, eventId)).data.result.match(/;reported/g) || []).length, 2)
 })
+
+test('webhook (R5-2): a reason ALREADY stored and marked is never reported again — an error_reports outage cannot make the redelivery a 500', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true })) // the stored subscription does not renew → unexpected_subscription
+  razorpay()
+  const eventId = 'evt_syn_r52'
+  const deliver = signedDelivery(eventId, activatedX)
+  const first = await deliver()
+  assert.equal(first.status, 200)
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.result, 'deferred:unexpected_subscription;reported', 'setup: deferred, its warning stored and marked')
+  const attempts = reportAttempts(s)
+  const healthy = await deliver() // the deferred row is re-processed: same reason, already reported
+  assert.equal(healthy.status, 200)
+  assert.deepEqual(attempts, [], 'no write is attempted for a reason that is already reported')
+  const ctl = failingReports(s)
+  const again = await deliver() // the same redelivery while error_reports is unavailable
+  assert.equal(again.status, 200, 'nothing is pending: the outage is irrelevant')
+  assert.deepEqual(await again.json(), { ok: true, deferred: true, decision: 'unexpected_subscription' })
+  assert.deepEqual(attempts, [])
+  ctl.fail = false
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.result, 'deferred:unexpected_subscription;reported', 'the ledger marker is unchanged')
+  assert.equal((await reviewRows(s, eventId)).length, 1, 'one record')
+})
+
+test('webhook (R5-2): the delivery\'s OWN new reason is stored and worded as its own; a carried one is worded as carried', async () => {
+  const s = await freshStore(activePro({ plan: 'free', razorpayPlanId: 'plan_syn_unknown' }))
+  razorpay()
+  const eventId = 'evt_syn_r52_own'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: 'sub_syn_A', plan_id: 'plan_syn_unknown', status: 'active', paid_count: 1, notes: { uid: UID } } } } })
+  assert.equal((await deliver()).status, 200)
+  const own = await reviewRows(s, eventId)
+  assert.deepEqual(own.map((r) => [r.id, r.data.message]), [[`review:${eventId}:unmapped_plan`, 'unmapped Razorpay plan id']], 'the new reason (pending in the committed row) is stored, worded as this delivery\'s own')
+  assert.equal((await s.get(BILLING_EVENTS, eventId)).data.result, 'applied:active;review=unmapped_plan;reported')
+  // a reason carried from an earlier delivery whose warning was lost is worded as carried
+  const s2 = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  const ctl = failingReports(s2)
+  const eventId2 = 'evt_syn_r52_carried'
+  const deliver2 = signedDelivery(eventId2, activatedX)
+  assert.equal((await deliver2()).status, 500, 'setup: unexpected_subscription, warning lost')
+  ctl.fail = false
+  await s2.set(SUBSCRIPTIONS, UID, activePro({ cancelAtCycleEnd: false })) // → concurrent_subscription now
+  assert.equal((await deliver2()).status, 200)
+  const msgs = Object.fromEntries((await reviewRows(s2, eventId2)).map((r) => [r.data.meta.review, r.data.message]))
+  assert.deepEqual(msgs, { concurrent_subscription: 'subscription event refused: concurrent_subscription', unexpected_subscription: 'unexpected_subscription (carried from an earlier delivery)' })
+})

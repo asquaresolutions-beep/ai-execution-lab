@@ -112,8 +112,11 @@ export async function POST(req: Request) {
     let reviewLost = false
     // the same reason the ledger marker records (`;review=<reason>`), so a redelivery deduplicates with it
     const current = (decision && isReviewDecision(decision)) || unmappedPlan ? (unmappedPlan ? 'unmapped_plan' : String(decision)) : null
-    // plus every reason an earlier delivery recorded whose warning was never stored (carried, R4-3)
-    const reasons = [...new Set([...(current ? [current] : []), ...(pendingReviews ?? [])])]
+    // CodeRabbit R5-2: ONLY the reasons the committed ledger row still holds as NOT stored — this delivery's
+    // own reason (added by the commit when new) and every reason carried from an earlier delivery (R4-3).
+    // A reason already stored and marked is never reported again, so a store outage cannot turn an
+    // already-recorded warning into a retry. `current` only words the message.
+    const reasons = pendingReviews ?? []
     for (const reason of reasons) {
       const reportId = await reportError('webhook.razorpay.review', new Error(reason !== current ? `${reason} (carried from an earlier delivery)` : unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
