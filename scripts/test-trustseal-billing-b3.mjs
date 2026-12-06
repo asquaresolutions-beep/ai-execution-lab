@@ -16,16 +16,11 @@ const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) }
 const eq = (l, got, want) => ok(`${l} (got ${JSON.stringify(got)})`, JSON.stringify(got) === JSON.stringify(want))
 const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
-function fakeStore() {
-  const m = new Map(); const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake',
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, d) { m.set(k(c, id), clone(d)); return id },
-    async update(c, id, p) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(p) }) },
-    async delete(c, id) { m.delete(k(c, id)) }, async query() { return [] }, async increment() { return 0 },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 // ── plan catalog ──────────────────────────────────────────────────
 // Pro monthly+yearly (default tier) + Business monthly+yearly (Phase: Business billing).
@@ -41,7 +36,8 @@ ok('plans: billing-configured accepts live AND test, rejects unconfigured', isRa
 
 // ── pendingSubscription builder (pure) ────────────────────────────
 const T = 1_750_000_000_000
-const pend = pendingSubscription('user_1', { interval: 'monthly', razorpaySubscriptionId: 'sub_NEW', razorpayPlanId: 'plan_pro_monthly', razorpayCustomerId: 'cust_9' }, T)
+// The tier is required (billing-safety: no silent Pro default) — the route passes opt.tier.
+const pend = pendingSubscription('user_1', { interval: 'monthly', razorpaySubscriptionId: 'sub_NEW', razorpayPlanId: 'plan_pro_monthly', razorpayCustomerId: 'cust_9', plan: 'pro' }, T)
 ok('pending: status created (NOT entitled yet)', pend.status === 'created' && pend.plan === 'pro')
 ok('pending: no currentEnd → entitlement Free until activation', pend.currentEnd === null && deriveEntitlement(pend, T).plan === 'free')
 ok('pending: stores razorpay ids + interval', pend.razorpaySubscriptionId === 'sub_NEW' && pend.razorpayPlanId === 'plan_pro_monthly' && pend.interval === 'monthly' && pend.razorpayCustomerId === 'cust_9')
@@ -50,7 +46,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
 // ── SUBSCRIPTION CREATION (writer + fake store) ───────────────────
 {
   const s = fakeStore()
-  const sub = await createPendingSubscription(s, { uid: 'user_1', interval: 'yearly', razorpaySubscriptionId: 'sub_Y', razorpayPlanId: 'plan_pro_yearly' }, T)
+  const sub = await createPendingSubscription(s, { uid: 'user_1', interval: 'yearly', razorpaySubscriptionId: 'sub_Y', razorpayPlanId: 'plan_pro_yearly', plan: 'pro' }, T)
   ok('create: persists a created record', sub.status === 'created')
   ok('create: readable from store', (await s.get(SUBSCRIPTIONS, 'user_1')).data.razorpaySubscriptionId === 'sub_Y')
   ok('create: does NOT grant Pro (entitlement still Free)', deriveEntitlement((await s.get(SUBSCRIPTIONS, 'user_1')).data, T).active === false)
@@ -61,7 +57,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
 // uid; the webhook path must map it back and activate the SAME account.
 {
   const s = fakeStore()
-  await createPendingSubscription(s, { uid: 'user_7', interval: 'monthly', razorpaySubscriptionId: 'sub_7', razorpayPlanId: 'plan_pro_monthly' }, T)
+  await createPendingSubscription(s, { uid: 'user_7', interval: 'monthly', razorpaySubscriptionId: 'sub_7', razorpayPlanId: 'plan_pro_monthly', plan: 'pro' }, T)
   // Razorpay sends subscription.activated carrying notes.uid = user_7
   const evt = parseRazorpayEvent({
     entity: 'event', event: 'subscription.activated', created_at: (T + 1000) / 1000,
@@ -76,7 +72,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
 // ── CANCELLATION LIFECYCLE (create → activate → cancel webhook) ───
 {
   const s = fakeStore()
-  await createPendingSubscription(s, { uid: 'user_c', interval: 'monthly', razorpaySubscriptionId: 'sub_c', razorpayPlanId: 'plan_pro_monthly' }, T)
+  await createPendingSubscription(s, { uid: 'user_c', interval: 'monthly', razorpaySubscriptionId: 'sub_c', razorpayPlanId: 'plan_pro_monthly', plan: 'pro' }, T)
   const mk = (event, over, atSec) => parseRazorpayEvent({ entity: 'event', event, created_at: atSec, payload: { subscription: { entity: { id: 'sub_c', plan_id: 'plan_pro_monthly', status: 'active', notes: { uid: 'user_c' }, ...over } } } }, event)
   await applyAndUpsert(s, mk('subscription.activated', { current_start: T / 1000, current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 1))
   const cancel = await applyAndUpsert(s, mk('subscription.cancelled', { current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 2))
@@ -92,7 +88,8 @@ ok('subscribe: requires configured Razorpay key (live OR test), else 503', /isRa
 ok('subscribe: stamps notes.uid (createSubscription with uid)', /createSubscription\(\{ planId, uid: user\.uid/.test(sub))
 ok('subscribe: stores subscription reference', /createPendingSubscription\(/.test(sub))
 ok('subscribe: server-authoritative (blocks double-subscribe when entitled)', /getEntitlement\(user\.uid\)/.test(sub) && /already_subscribed/.test(sub))
-ok('subscribe: returns hosted-checkout short_url', /shortUrl: created\.shortUrl/.test(sub))
+// CodeRabbit 8cd2e60: the winner's short_url is produced by lib/billing/checkout.ts and passed through by the route
+ok('subscribe: returns hosted-checkout short_url', /shortUrl: created\.shortUrl/.test(read('lib/billing/checkout.ts')) && /result\.body\.shortUrl/.test(sub))
 ok('subscribe: does NOT grant entitlement locally (no status active write)', !/status: 'active'/.test(sub))
 
 // ── /status + /cancel routes ──────────────────────────────────────
@@ -104,7 +101,8 @@ ok('cancel: authed + billing-configured + server-authoritative (no local status 
 
 // ── Razorpay client: create + cancel (writes); still no entitlement grant ─
 const client = read('lib/billing/razorpay.ts')
-ok('client: createSubscription POSTs with notes.uid', /export async function createSubscription/.test(client) && /method: 'POST'/.test(client) && /notes: \{ uid: opts\.uid \}/.test(client))
+// billing-safety CR-2: notes carry uid always, plus the reactivation operation id (op) when given.
+ok('client: createSubscription POSTs with notes.uid', /export async function createSubscription/.test(client) && /method: 'POST'/.test(client) && /notes: opts\.operationId \? \{ uid: opts\.uid, op: opts\.operationId \} : \{ uid: opts\.uid \}/.test(client))
 ok('client: cancelSubscription POSTs cancel', /export async function cancelSubscription/.test(client) && /\/cancel`/.test(client))
 
 // ── DASHBOARD RENDERING (static-assert) ───────────────────────────

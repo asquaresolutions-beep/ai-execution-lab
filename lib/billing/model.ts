@@ -16,6 +16,16 @@
 export const SUBSCRIPTIONS = 'ts_subscriptions'
 export const BILLING_EVENTS = 'ts_billing_events'
 export const INVOICES = 'ts_invoices'
+/**
+ * The append-only audit log of lib/ai/audit.ts (same collection, same entry shape — no new
+ * field). Billing writes ONE entry per subscription adoption under a deterministic id, inside
+ * the adoption's own atomic commit (CodeRabbit R4-2): durable with it, never duplicated.
+ */
+export const AUDIT_LOG = 'audit_log'
+/** Deterministic id of the audit entry of `uid` adopting subscription `subscriptionId`. */
+export function adoptionAuditId(uid: string, subscriptionId: string): string {
+  return `billing-adopt:${uid}:${subscriptionId}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
+}
 
 // ── Enumerated string unions (no TS `enum` — keeps type-stripping simple) ──
 export type BillingPlan = 'free' | 'pro' | 'business'
@@ -23,6 +33,14 @@ export type BillingInterval = 'monthly' | 'yearly'
 // Mirrors the Razorpay subscription lifecycle we care about, plus 'none'.
 export type SubscriptionStatus =
   | 'none' | 'created' | 'active' | 'past_due' | 'halted' | 'cancelled' | 'expired'
+
+// Server-side identity of a CONFIGURED Razorpay plan id (tier + billing interval).
+// Produced only by plans.planIdentityForRazorpayPlanId (env-matched); an unknown,
+// legacy or unconfigured plan id has NO identity (null) and must never grant a tier.
+export interface PlanIdentity {
+  tier: Exclude<BillingPlan, 'free'>
+  interval: BillingInterval
+}
 
 // ── Stored documents ──────────────────────────────────────────────
 // One subscription per account (owner-scoped v1); doc id = Firebase uid.
@@ -42,7 +60,50 @@ export interface Subscription {
   lastEventId: string | null
   lastEventAt: number | null
   updatedAt: number
+  // ── billing-safety CR-3 (optional; absent on older records) ──
+  /** Last ledger event committed atomically with this record (concurrency stamp; informational). */
+  lastLedgerEventId?: string | null
+  // ── billing-safety CR-2 (optional; absent on older records) ──
+  /** The ONE subscription this account may switch to (set by /billing/reactivate). */
+  replacementIntent?: ReplacementIntent | null
+  /** Subscriptions this record has moved away from — their events can never take over again. */
+  supersededSubscriptions?: SupersededSubscription[]
 }
+
+/**
+ * Explicit, durable intent to replace the stored subscription (CR-2). Created BEFORE the
+ * Razorpay subscription is created; its `operationId` is stamped into the new
+ * subscription's Razorpay `notes.op`, so a webhook can be correlated even before the new
+ * subscription id is saved here, and a lost create response can be recovered by listing.
+ * Timestamps are server ms and are used ONLY for TTLs — never to order events.
+ */
+export interface ReplacementIntent {
+  operationId: string
+  state: 'creating' | 'awaiting_payment'
+  razorpaySubscriptionId: string | null
+  shortUrl: string | null
+  razorpayPlanId: string
+  tier: Exclude<BillingPlan, 'free'>
+  interval: BillingInterval
+  replacesSubscriptionId: string | null
+  createdAt: number
+  updatedAt: number
+}
+
+/**
+ * 'retire_pending' (CodeRabbit 8cd2e60 I4): an UNPAID checkout this account moved away from
+ * whose cancellation at Razorpay is not yet confirmed. It blocks new checkouts, is retried by
+ * the reconcile cron, is never dropped by the cap, and becomes 'unpaid_checkout' once
+ * Razorpay confirms it ended unpaid.
+ */
+export type SupersededKind = 'unpaid_checkout' | 'ended' | 'replaced' | 'abandoned_replacement' | 'retire_pending'
+export interface SupersededSubscription {
+  razorpaySubscriptionId: string
+  kind: SupersededKind
+  at: number
+}
+// Lifecycle limits (SUPERSEDED_CAP, REPLACEMENT_*_MS) live in lib/billing/webhook.ts,
+// which must stay free of value imports.
 
 // Append-only webhook log; doc id = Razorpay event id (the idempotency key).
 // Carries enough payment/period metadata to (a) generate GST invoices later
@@ -63,6 +124,13 @@ export interface BillingEvent {
   currency: string | null
   currentStart: number | null  // billing period start, ms
   currentEnd: number | null    // billing period end, ms
+  // ── billing-safety CR-3 (optional; absent on older rows) ──
+  /** 'received' (durable receipt, not yet applied) · 'processed' · 'deferred' (kept for later correlation). */
+  status?: 'received' | 'processed' | 'deferred'
+  /** The normalized event, kept so a received/deferred event can be re-processed later. */
+  normalized?: Record<string, unknown> | null
+  attempts?: number
+  processedAt?: number | null
 }
 
 // GST tax-invoice record; doc id = sequential invoice number (e.g. TS-2026-0001).
@@ -154,8 +222,10 @@ function paidEntitlement(plan: 'pro' | 'business', status: SubscriptionStatus, c
  *                        grace) — access ends exactly at currentEnd.
  *  - created / expired / none / free: Free.
  *
- * The tier (pro vs business) comes from sub.plan, which the webhook sets from the
- * Razorpay plan id (see plans.planTierForRazorpayPlanId).
+ * The tier (pro vs business) comes from sub.plan: set server-side at /subscribe or
+ * /upgrade, preserved while the Razorpay plan id is unchanged, and otherwise
+ * re-derived ONLY from a configured plan id (plans.planIdentityForRazorpayPlanId).
+ * An unknown plan id yields plan 'free' → no entitlement (fail-safe).
  */
 export function deriveEntitlement(sub: Subscription | null | undefined, now: number): Entitlement {
   const plan = sub?.plan

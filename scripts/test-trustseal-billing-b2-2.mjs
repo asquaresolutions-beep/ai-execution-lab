@@ -6,7 +6,7 @@
 // contract; `next build` is the integration proof.
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-b2-2.mjs
 import fs from 'node:fs'
-import { persistEventOnce, applyAndUpsert, markProcessed } from '../lib/billing/writer.ts'
+import { persistEventOnce, applyAndUpsert, markProcessed, processSubscriptionEvent } from '../lib/billing/writer.ts'
 import { parseRazorpayEvent, auditActionFor } from '../lib/billing/webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
 
@@ -17,20 +17,11 @@ const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 
 // ── minimal fake DocumentStore (clones in/out, like Firestore) ────
-function fakeStore() {
-  const m = new Map()
-  const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake',
-    _dump: () => m,
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, data) { m.set(k(c, id), clone(data)); return id },
-    async update(c, id, patch) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(patch) }) },
-    async delete(c, id) { m.delete(k(c, id)) },
-    async query() { return [] },
-    async increment(c, id, f, by) { const d = m.get(k(c, id)) || {}; d[f] = (d[f] || 0) + by; m.set(k(c, id), d); return d[f] },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000
 const payload = (event, over = {}, createdAtSec = T) => ({
@@ -93,13 +84,15 @@ eq('audit: →expired', auditActionFor('active', 'expired'), 'billing.expire')
 eq('audit: →created = null (not audited)', auditActionFor('none', 'created'), null)
 
 // ── FULL ingest flow (mirrors the route) — idempotency + replay ───
+// CodeRabbit 5ddb5cc R2-22: route-behaviour assertions run the PRODUCTION writer
+// (processSubscriptionEvent: receipt + decision + ONE atomic commit; an existing but
+// unprocessed receipt is re-processed). The legacy helpers keep their own blocks above.
+const FAST_RETRY = { sleep: () => new Promise((r) => setImmediate(r)), random: () => 0.5 }
 async function ingest(store, event, digest = 'd') {
-  const { firstSeen } = await persistEventOnce(store, event, digest)
-  if (!firstSeen) return { duplicate: true }
-  const r = await applyAndUpsert(store, event)
-  await markProcessed(store, event.eventId, r.applied ? `applied:${r.nextStatus}` : 'noop')
+  const r = await processSubscriptionEvent(store, event, digest, { retry: FAST_RETRY })
+  if (r.duplicate) return { duplicate: true }
   const action = r.applied && r.nextStatus !== 'none' ? auditActionFor(r.previousStatus, r.nextStatus) : null
-  return { duplicate: false, ...r, action }
+  return { ...r, duplicate: false, action }
 }
 {
   const s = fakeStore()
@@ -131,8 +124,13 @@ ok('route: raw body via req.text() BEFORE JSON.parse', route.indexOf('req.text()
 ok('route: verifies signature, 401 on invalid', /verifyRazorpaySignature\(rawBody, signature, secret\)/.test(route) && /status: 401/.test(route))
 ok('route: 503 when secret missing (fail-closed config)', /RAZORPAY_WEBHOOK_SECRET/.test(route) && /status: 503/.test(route))
 ok('route: unsupported event → ACK, no mutation', /parseRazorpayEvent/.test(route) && /ignored: true/.test(route))
-ok('route: dedupe → ACK no-op on replay', /persistEventOnce/.test(route) && /duplicate: true/.test(route))
-ok('route: applies + marks processed', /applyAndUpsert/.test(route) && /markProcessed/.test(route))
+// billing-safety CR-3: the route no longer runs persistEventOnce → applyAndUpsert →
+// markProcessed as three separate writes (an event could be marked processed apart
+// from its transition). It calls processSubscriptionEvent, which records the receipt,
+// decides on fresh state and commits the transition + ledger row in ONE atomic commit
+// (runtime-proven in scripts/test-trustseal-billing-cr3.mjs).
+ok('route: dedupe → ACK no-op on replay', /processSubscriptionEvent\(/.test(route) && /if \(duplicate\) return NextResponse\.json\(\{ ok: true, duplicate: true \}\)/.test(route))
+ok('route: applies + marks processed (atomically, one commit)', /processSubscriptionEvent\(store, event, digest[,)]/.test(route) && !/markProcessed|applyAndUpsert/.test(route))
 ok('route: audits via auditActionFor', /auditActionFor\(previousStatus, nextStatus\)/.test(route) && /actor: 'public:razorpay'/.test(route))
 ok('route: fail-closed → 500 on processing error', /catch \(err\)/.test(route) && /status: 500/.test(route) && /reportError\('webhook\.razorpay'/.test(route))
 ok('route: writes go ONLY through writer (no direct store.set of subscriptions)', !/getStore\(\)\.set/.test(route))
@@ -146,7 +144,12 @@ for (const a of ['billing.activate', 'billing.renew', 'billing.past_due', 'billi
 // ── scope guard: B2.2's deliverable stays focused ─────────────────
 // Durable: the webhook route ingests events only — it never schedules/reconciles
 // or calls the Razorpay API (those land in B2.3's cron + client elsewhere).
-ok('scope: webhook route does not reconcile / schedule / call Razorpay', !/reconcile|isAuthorizedCron|fetchSubscriptionSnapshot|from ['"]razorpay['"]/.test(route))
+// Owner decision 6 (3 Dec 2026, CodeRabbit 8cd2e60 I6/I12): the route may READ Razorpay's current
+// snapshot to confirm an ambiguous event before applying it — passed only as the `confirm` port.
+// It still never reconciles, schedules, or changes anything at Razorpay.
+ok('scope: webhook route does not reconcile / schedule', !/reconcile|isAuthorizedCron/.test(route))
+ok('scope: webhook route never mutates at Razorpay (create / cancel / update)', !/createSubscription|cancelSubscription|updateSubscriptionPlan/.test(route))
+ok('scope: webhook route reads Razorpay only as the read-only confirm port', (route.match(/fetchSubscriptionSnapshot/g) || []).length === 2 && /confirm: fetchSubscriptionSnapshot/.test(route))
 
 console.log(`\nBilling B2.2 ingestion tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)
