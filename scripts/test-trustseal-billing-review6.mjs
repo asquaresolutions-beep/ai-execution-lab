@@ -123,5 +123,45 @@ const states = async (s, ids) => {
   ok('R5-3d (static): the reconcile ports no longer hand the raw reporter through', !/report: opts\.report,/.test(rec))
 }
 
+// ═══════════ R5-4 · a replayed review warning carries the event's normalized plan id ═══════════
+function capture() {
+  const seen = []
+  const report = async (w) => { seen.push(w); await yieldTicks(1); return true }
+  return { report, seen }
+}
+{
+  // (a) a row processed earlier whose unmapped_plan warning is still pending → the warning names the plan
+  const { s } = accountWithPendingWarnings(1)
+  const rep = capture()
+  await processDeferredEvents(s, SUB, { resolvePlan: RESOLVE, retry: FAST, report: rep.report })
+  ok('R5-4a: setup — the pending warning was handed to the reporter', rep.seen.length === 1 && rep.seen[0].reason === 'unmapped_plan')
+  ok(`R5-4a: the replayed warning carries planId = the normalized event plan id (${JSON.stringify(rep.seen[0]?.planId)})`, rep.seen[0]?.planId === UNKNOWN_PLAN)
+}
+{
+  // (b) a DEFERRED row re-processed by the replay → its warning carries the plan id of the row's normalized event
+  const s = makeFakeStore()
+  await createPendingSubscription(s, { uid: UID, interval: 'monthly', razorpaySubscriptionId: 'sub_OLD', razorpayPlanId: PLAN, plan: 'pro' }, MS(T))
+  await ingest(s, evt('subscription.activated', 'r6_old_act', { at: T + 1, paid_count: 1 }))
+  await ingest(s, evt('subscription.updated', 'r6_old_upd', { at: T + 2 * DAY, cancel_at_cycle_end: 1, paid_count: 1 }))
+  const ev = evt('subscription.activated', 'evt_syn_r6_def', { sub: 'sub_syn_R6_X', at: T + 3 * DAY, paid_count: 1 })
+  const first = await ingest(s, ev) // the stored subscription does not renew → unknown subscription, kept deferred
+  const rep = capture()
+  await processDeferredEvents(s, 'sub_syn_R6_X', { resolvePlan: RESOLVE, retry: FAST, report: rep.report })
+  ok('R5-4b: setup — the event was deferred and its replay produced a warning', first.deferred === true && rep.seen.length >= 1)
+  ok(`R5-4b: the deferred replay's warning carries planId (${JSON.stringify(rep.seen[0]?.planId)})`, rep.seen.length >= 1 && rep.seen.every((w) => w.planId === PLAN))
+}
+{
+  // (c) an older row without a normalized plan id → planId is null (present, never undefined)
+  const { s } = accountWithPendingWarnings(1, { withPlan: false })
+  const rep = capture()
+  await processDeferredEvents(s, SUB, { resolvePlan: RESOLVE, retry: FAST, report: rep.report })
+  ok('R5-4c: no normalized plan id → planId null (the key is present)', rep.seen.length === 1 && 'planId' in rep.seen[0] && rep.seen[0].planId === null)
+}
+{
+  // (d) static: the durable store writes the plan id into the warning's metadata (same record as the webhook's)
+  const rw = read('lib/billing/review-warnings.ts')
+  ok('R5-4d (static): storeReviewWarning includes planId in the warning metadata', /meta: \{[^}]*\bplanId: w\.planId\b[^}]*\}/.test(rw))
+}
+
 console.log(`\nBilling CodeRabbit review-6 regression tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

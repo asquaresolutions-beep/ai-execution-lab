@@ -537,3 +537,20 @@ test('webhook (R5-2): the delivery\'s OWN new reason is stored and worded as its
   const msgs = Object.fromEntries((await reviewRows(s2, eventId2)).map((r) => [r.data.meta.review, r.data.message]))
   assert.deepEqual(msgs, { concurrent_subscription: 'subscription event refused: concurrent_subscription', unexpected_subscription: 'unexpected_subscription (carried from an earlier delivery)' })
 })
+
+test('cron (R5-4): a warning stored by the cron replay carries the event plan id in its metadata', async () => {
+  const s = await freshStore(activePro({ cancelAtCycleEnd: true }))
+  const rz = razorpay()
+  const ctl = failingReports(s)
+  const eventId = 'evt_syn_r54'
+  const deliver = signedDelivery(eventId, { entity: 'event', event: 'subscription.activated', created_at: sec(NOW), payload: { subscription: { entity: { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, current_start: sec(NOW), current_end: sec(NOW + 30 * DAY), notes: { uid: UID } } } } })
+  assert.equal((await deliver()).status, 500, 'setup: deferred, warning lost')
+  await s.set(SUBSCRIPTIONS, UID, activePro({ razorpaySubscriptionId: 'sub_syn_X', currentEnd: NOW + 29 * DAY }))
+  rz.subs.set('sub_syn_X', { id: 'sub_syn_X', plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid: UID }, current_start: sec(NOW), current_end: sec(NOW + 30 * DAY) })
+  ctl.fail = false
+  assert.equal((await cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))).status, 200)
+  const rows = await reviewRows(s, eventId)
+  assert.equal(rows.length, 1, 'setup: stored by the replay')
+  assert.equal(rows[0].data.meta.via, 'replay')
+  assert.equal(rows[0].data.meta.planId, 'plan_syn_pro_m', 'the replayed warning names the plan, like the webhook path')
+})

@@ -579,6 +579,8 @@ export interface ReviewWarning {
   reason: string
   type: string
   subscriptionId: string | null
+  /** CodeRabbit R5-4: the Razorpay plan id of the row's normalized event (null on rows that have none). */
+  planId: string | null
   accountId: string | null
   via: 'replay'
 }
@@ -588,6 +590,12 @@ export interface ReviewWarning {
  * Production: lib/billing/review-warnings.ts (error_reports via reportError's dedupe key).
  */
 export type ReviewReporter = (w: ReviewWarning) => Promise<boolean>
+
+/** PURE (R5-4): the plan id of a ledger row's normalized event — the same value the webhook path reports. */
+function normalizedPlanId(row: BillingEvent): string | null {
+  const planId = (row.normalized as { planId?: unknown } | null | undefined)?.planId
+  return typeof planId === 'string' && planId !== '' ? planId : null
+}
 
 /** Shared pure step: decide an event against FRESH state. */
 function decide(current: Subscription | null, event: NormalizedSubEvent, resolvePlan: PlanResolver) {
@@ -774,7 +782,7 @@ export async function processDeferredEvents(
     for (const reason of reasons) {
       let stored = false
       try {
-        stored = await opts.report({ eventId: docId, reason, type: row.type, subscriptionId: row.subscriptionId, accountId: row.accountId ?? null, via: 'replay' })
+        stored = await opts.report({ eventId: docId, reason, type: row.type, subscriptionId: row.subscriptionId, planId: normalizedPlanId(row), accountId: row.accountId ?? null, via: 'replay' })
       } catch { stored = false }
       if (!stored) { reviewsUnreported++; continue } // stays pending on the row: retried next run / by redelivery
       reviewsReported++

@@ -16,7 +16,8 @@ import type { ReviewWarning } from './writer.ts'
 export async function storeReviewWarning(w: ReviewWarning): Promise<boolean> {
   const id = await reportError('webhook.razorpay.review', new Error(`${w.reason} (reported by the ${w.via} of event ${w.eventId})`), {
     severity: 'warning',
-    meta: { eventId: w.eventId, type: w.type, subscriptionId: w.subscriptionId, review: w.reason, via: w.via },
+    // CodeRabbit R5-4: planId as in the webhook route's own review warnings (free-form meta; no new field)
+    meta: { eventId: w.eventId, type: w.type, subscriptionId: w.subscriptionId, planId: w.planId, review: w.reason, via: w.via },
     dedupeKey: reviewWarningKey(w.eventId, w.reason),
   })
   return id !== ''
