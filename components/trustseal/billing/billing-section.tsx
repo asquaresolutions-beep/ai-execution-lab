@@ -12,7 +12,7 @@ import type { Locale } from '@/lib/trustseal/locales'
 import { t } from '@/lib/trustseal/messages'
 import { formatDate } from '@/lib/trustseal/format'
 import { PRICING_CONTACT } from '@/lib/trustseal/content/pricing-tiers'
-import { PAID_BILLING_PAUSED, billingPausedNotice } from '@/lib/billing/pause'
+import { PAID_BILLING_PAUSED, billingPausedNotice, billingErrorText, BILLING_PAUSED_NOTICE_IDS } from '@/lib/billing/pause'
 
 interface BillingStatus {
   plan: 'free' | 'pro' | 'business'
@@ -61,13 +61,13 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
       if (data.shortUrl) { window.location.href = data.shortUrl; return } // Razorpay hosted checkout
       // Business SKU not configured yet → graceful contact-sales message.
       if (data.error === 'plan_not_configured' && plan === 'business') { setError(x('dash.businessContact')); return }
-      setError(data.error || 'subscribe failed')
+      setError(data.error ? billingErrorText(locale, data.error) : 'subscribe failed')
     } catch {
       setError('subscribe failed')
     } finally {
       setBusy(false)
     }
-  }, [user?.idToken, busy])
+  }, [user?.idToken, busy, locale])
 
   const cancel = useCallback(async () => {
     if (!user?.idToken || busy) return
@@ -91,11 +91,11 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
       const r = await fetch('/api/trustseal/billing/upgrade', { method: 'POST', headers: { Authorization: `Bearer ${user.idToken}` } })
       const d = (await r.json()) as { ok?: boolean; error?: string }
       if (d.ok) { await load(); return }
-      setError(d.error === 'plan_not_configured' ? x('dash.businessContact') : (d.error || 'upgrade failed'))
+      setError(d.error === 'plan_not_configured' ? x('dash.businessContact') : (d.error ? billingErrorText(locale, d.error) : 'upgrade failed'))
     } catch {
       setError('upgrade failed')
     } finally { setBusy(false) }
-  }, [user?.idToken, busy, load])
+  }, [user?.idToken, busy, load, locale])
 
   const reactivate = useCallback(async () => {
     if (PAID_BILLING_PAUSED || !user?.idToken || busy) return
@@ -104,13 +104,13 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
       const r = await fetch('/api/trustseal/billing/reactivate', { method: 'POST', headers: { Authorization: `Bearer ${user.idToken}` } })
       const data = (await r.json()) as { shortUrl?: string; error?: string }
       if (data.shortUrl) { window.location.href = data.shortUrl; return } // re-checkout
-      setError(data.error || 'reactivate failed')
+      setError(data.error ? billingErrorText(locale, data.error) : 'reactivate failed')
     } catch {
       setError('reactivate failed')
     } finally {
       setBusy(false)
     }
-  }, [user?.idToken, busy])
+  }, [user?.idToken, busy, locale])
 
   if (!user) return null
 
@@ -121,6 +121,8 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
   const planName = isBusiness ? x('dash.businessBadge') : isPro ? x('pricing.proName') : x('dash.planFree')
   // Any paid action visible (subscribe, Pro → Business upgrade, reactivate)?
   const showPausedNotice = PAID_BILLING_PAUSED && (!isBusiness || isCancelScheduled)
+  // Disabled paid controls point assistive technology at the notice that explains why.
+  const pausedDescId = showPausedNotice ? BILLING_PAUSED_NOTICE_IDS.dashboard : undefined
 
   return (
     <section data-billing-section className="rounded-xl border p-5" style={card}>
@@ -136,7 +138,7 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
 
       {/* Paid checkout pause (lib/billing/pause.ts) */}
       {showPausedNotice && (
-        <p data-billing-paused role="status" className="mt-3 rounded-lg border px-3 py-2 text-sm" style={{ borderColor: 'rgb(var(--ts-border))', color: 'rgb(var(--ts-text-1))' }}>
+        <p id={BILLING_PAUSED_NOTICE_IDS.dashboard} data-billing-paused role="status" className="mt-3 rounded-lg border px-3 py-2 text-sm" style={{ borderColor: 'rgb(var(--ts-border))', color: 'rgb(var(--ts-text-1))' }}>
           {billingPausedNotice(locale)}{' '}
           <a href={`mailto:${PRICING_CONTACT}`} dir="ltr" className="underline" style={{ color: 'rgb(var(--ts-accent))' }}>{PRICING_CONTACT}</a>
         </p>
@@ -155,7 +157,7 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
         <div className="mt-3 rounded-lg border px-3 py-3" style={{ borderColor: '#a78bfa', background: 'rgba(167,139,250,0.08)' }}>
           <p className="text-sm font-semibold" style={{ color: 'rgb(var(--ts-text-1))' }}>{x('dash.proToBusinessTitle')}</p>
           <p className="mt-1 text-xs" style={{ color: 'rgb(var(--ts-text-2))' }}>{x('dash.proToBusinessBody')}</p>
-          <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void upgradeToBusiness()}
+          <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void upgradeToBusiness()} aria-describedby={pausedDescId}
             className="mt-2 inline-flex rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-60" style={{ background: '#a78bfa', color: '#06121e' }}>
             {x('dash.upgradeBusiness')}
           </button>
@@ -174,18 +176,18 @@ export function BillingSection({ locale = 'en' as Locale }: { locale?: Locale })
       <div className="mt-5 flex flex-wrap gap-3">
         {!isPro ? (
           <>
-            <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void subscribe('monthly')}
+            <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void subscribe('monthly')} aria-describedby={pausedDescId}
               className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-60"
               style={{ background: 'rgb(var(--ts-accent))', color: '#06121e' }}>{x('dash.upgradeMonthly')}</button>
-            <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void subscribe('yearly')}
+            <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void subscribe('yearly')} aria-describedby={pausedDescId}
               className="rounded-lg border px-4 py-2 text-sm font-semibold disabled:opacity-60"
               style={{ borderColor: 'rgb(var(--ts-border))', color: 'rgb(var(--ts-text-1))' }}>{x('dash.upgradeYearly')}</button>
-            <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void subscribe('monthly', 'business')}
+            <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void subscribe('monthly', 'business')} aria-describedby={pausedDescId}
               className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-60"
               style={{ background: '#a78bfa', color: '#06121e' }}>{x('dash.upgradeBusiness')}</button>
           </>
         ) : isCancelScheduled ? (
-          <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void reactivate()}
+          <button type="button" disabled={busy || PAID_BILLING_PAUSED} onClick={() => void reactivate()} aria-describedby={pausedDescId}
             className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-60"
             style={{ background: 'rgb(var(--ts-accent))', color: '#06121e' }}>{x('dash.reactivate')}</button>
         ) : (

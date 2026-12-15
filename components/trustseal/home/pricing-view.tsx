@@ -8,7 +8,7 @@
 import type { Locale } from '@/lib/trustseal/locales'
 import { t } from '@/lib/trustseal/messages'
 import { pricingTiers, PRICING_CONTACT } from '@/lib/trustseal/content/pricing-tiers'
-import { PAID_BILLING_PAUSED, billingPausedNotice } from '@/lib/billing/pause'
+import { PAID_BILLING_PAUSED, billingPausedNotice, BILLING_PAUSED_NOTICE_IDS } from '@/lib/billing/pause'
 
 const C = { bg: '#050811', text1: '#e6edf7', text2: '#9aa7c2', text3: '#5d6a86', cyan: '#22d3ee', violet: '#a78bfa' }
 const card: React.CSSProperties = { background: 'linear-gradient(160deg, rgba(255,255,255,0.05), rgba(255,255,255,0.015))', border: '1px solid rgba(120,160,255,0.14)', borderRadius: 16 }
@@ -44,8 +44,9 @@ export function PricingView({ locale = 'en' as Locale }: { locale?: Locale }) {
         {features.map((f) => <li key={f}>{f}</li>)}
       </ul>
       {disabled ? (
-        // Paid checkout pause: no link, visibly unavailable.
-        <span aria-disabled="true" data-paid-cta-disabled className="mt-6 block cursor-not-allowed rounded-lg px-4 py-2 text-center text-sm font-semibold opacity-50"
+        // Paid checkout pause: no link, visibly unavailable. role="link" makes
+        // aria-disabled meaningful to assistive technology; the description is the notice.
+        <span aria-disabled="true" data-paid-cta-disabled role="link" aria-describedby={BILLING_PAUSED_NOTICE_IDS.pricing} className="mt-6 block cursor-not-allowed rounded-lg px-4 py-2 text-center text-sm font-semibold opacity-50"
           style={accent ? { background: accent, color: '#06121e' } : { border: '1px solid rgba(120,160,255,0.3)', color: C.text1 }}>{cta}</span>
       ) : (
         <a href={href} className="mt-6 block rounded-lg px-4 py-2 text-center text-sm font-semibold"
@@ -61,7 +62,7 @@ export function PricingView({ locale = 'en' as Locale }: { locale?: Locale }) {
 
       {/* Paid checkout pause (lib/billing/pause.ts) */}
       {PAID_BILLING_PAUSED && (
-        <p data-billing-paused role="status" className="mx-auto mt-6 max-w-3xl rounded-lg px-4 py-3 text-center text-sm" style={{ ...card, color: C.text1 }}>
+        <p id={BILLING_PAUSED_NOTICE_IDS.pricing} data-billing-paused role="status" className="mx-auto mt-6 max-w-3xl rounded-lg px-4 py-3 text-center text-sm" style={{ ...card, color: C.text1 }}>
           {billingPausedNotice(locale)}{' '}
           <a href={`mailto:${PRICING_CONTACT}`} dir="ltr" className="underline" style={{ color: C.cyan }}>{PRICING_CONTACT}</a>
         </p>

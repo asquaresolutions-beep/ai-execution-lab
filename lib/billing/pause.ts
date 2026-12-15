@@ -32,3 +32,20 @@ export const BILLING_PAUSED_NOTICE: Record<Locale, string> = {
 export function billingPausedNotice(locale: Locale): string {
   return BILLING_PAUSED_NOTICE[locale] ?? BILLING_PAUSED_NOTICE.en
 }
+
+/**
+ * User-facing text for an error code returned by a paid billing route. The pause
+ * code (503 from subscribe / reactivate / upgrade) becomes the localised notice
+ * instead of the raw `billing_temporarily_unavailable`; every other code is
+ * returned unchanged (existing behaviour).
+ */
+export function billingErrorText(locale: Locale, code: string): string {
+  return code === BILLING_PAUSED_ERROR ? billingPausedNotice(locale) : code
+}
+
+/** Stable element ids for the pause notices, used by aria-describedby on the disabled paid controls. */
+export const BILLING_PAUSED_NOTICE_IDS = {
+  dashboard: 'ts-billing-paused-dashboard',
+  pricing: 'ts-billing-paused-pricing',
+  home: 'ts-billing-paused-home',
+} as const
