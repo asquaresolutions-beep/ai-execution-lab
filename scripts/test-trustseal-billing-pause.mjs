@@ -1,0 +1,249 @@
+#!/usr/bin/env node
+// TrustSeal paid-checkout pause (lib/billing/pause.ts) tests. OFFLINE, MOCKED ONLY.
+// Loads the REAL subscribe / reactivate / upgrade / cancel route handlers with
+// module hooks that replace auth, the Razorpay client, entitlement reads, the store
+// and next/server with in-memory mocks; global fetch throws, so any network attempt
+// fails the run. Also server-renders the real pricing view and billing section.
+// No Razorpay key, plan id or secret is read: the env values below are dummies.
+// Run: node --experimental-strip-types scripts/test-trustseal-billing-pause.mjs
+// (rendering needs react, react-dom and typescript from node_modules)
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { registerHooks } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createRequire } from 'node:module'
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
+const require = createRequire(path.join(ROOT, 'package.json'))
+const ts = require('typescript')
+
+let pass = 0, fail = 0
+const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
+const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8')
+
+// ── No network: any fetch fails the test ──────────────────────────
+let netCalls = 0
+globalThis.fetch = async () => { netCalls++; throw new Error('network disabled in test') }
+
+// ── Dummy env (never real values) so that, un-paused, the routes would proceed ──
+for (const k of Object.keys(process.env)) if (/^RAZORPAY_|^NEXT_PUBLIC_RAZORPAY/.test(k)) delete process.env[k]
+process.env.RAZORPAY_KEY_ID = 'rzp_test_dummy'
+process.env.RAZORPAY_PLAN_PRO_MONTHLY = 'plan_dummy_pro_m'
+process.env.RAZORPAY_PLAN_PRO_YEARLY = 'plan_dummy_pro_y'
+process.env.RAZORPAY_PLAN_BUSINESS_MONTHLY = 'plan_dummy_biz_m'
+
+// ── Shared mock state ─────────────────────────────────────────────
+const S = (globalThis.__T = { user: null, ent: null, sub: null, rzp: [], reads: 0, writes: [], authUser: null })
+const reset = () => { S.rzp = []; S.reads = 0; S.writes = [] }
+
+const MOCKS = {
+  'next/server': `export const NextResponse = { json(body, init = {}) { return { status: init.status ?? 200, body, headers: init.headers ?? {} } } }`,
+  '@/lib/trustseal/account': `export async function requireUser() { return globalThis.__T.user }`,
+  '@/lib/billing/entitlement': `
+    export async function getEntitlement() { globalThis.__T.reads++; return globalThis.__T.ent }
+    export async function getSubscription() { globalThis.__T.reads++; return globalThis.__T.sub }`,
+  '@/lib/billing/razorpay': `
+    const T = () => globalThis.__T
+    export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock', shortUrl: 'https://example.invalid/checkout', customerId: null } }
+    export async function updateSubscriptionPlan(id, plan) { T().rzp.push(['updateSubscriptionPlan', plan]); return true }
+    export async function cancelSubscription(id, atEnd) { T().rzp.push(['cancelSubscription', id]); return true }
+    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return null }`,
+  '@/lib/store/adapter': `
+    const T = () => globalThis.__T
+    const store = {
+      name: 'mock',
+      async get(c, id) { T().reads++; return null },
+      async set(c, id, d) { T().writes.push(['set', c, id]); return id },
+      async update(c, id, p) { T().writes.push(['update', c, id]) },
+      async delete(c, id) { T().writes.push(['delete', c, id]) },
+      async query() { T().reads++; return [] }, async increment() { return 0 },
+    }
+    export function getStore() { return store }`,
+  '@/components/auth/auth-provider': `export function useAuth() { return { user: globalThis.__T.authUser } }`,
+  'pause-off': `
+    export const PAID_BILLING_PAUSED = false
+    export const BILLING_PAUSED_ERROR = 'billing_temporarily_unavailable'
+    export function billingPausedNotice() { return '' }`,
+}
+
+function resolveFile(base) {
+  for (const c of [base, base + '.ts', base + '.tsx', path.join(base, 'index.ts')]) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return pathToFileURL(c).href
+  }
+  return null
+}
+
+registerHooks({
+  resolve(spec, ctx, next) {
+    // Control run only: modules imported with ?pause=off see the pause lifted.
+    if (spec === '@/lib/billing/pause' && ctx.parentURL?.includes('pause=off')) return { url: 'mock:pause-off', shortCircuit: true }
+    if (MOCKS[spec]) return { url: 'mock:' + spec, shortCircuit: true }
+    if (spec.startsWith('@/')) { const u = resolveFile(path.join(ROOT, spec.slice(2))); if (u) return { url: u, shortCircuit: true } }
+    if ((spec.startsWith('./') || spec.startsWith('../')) && ctx.parentURL?.startsWith('file:')) {
+      const u = resolveFile(path.resolve(path.dirname(fileURLToPath(ctx.parentURL)), spec))
+      if (u) return { url: u, shortCircuit: true }
+    }
+    return next(spec, ctx)
+  },
+  load(url, ctx, next) {
+    if (url.startsWith('mock:')) return { format: 'module', source: MOCKS[url.slice(5)], shortCircuit: true }
+    if (url.startsWith('file:') && url.split('?')[0].endsWith('.tsx')) {
+      const src = fs.readFileSync(fileURLToPath(url.split('?')[0]), 'utf8')
+      const out = ts.transpileModule(src, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
+      return { format: 'module', source: out, shortCircuit: true }
+    }
+    return next(url, ctx)
+  },
+})
+
+const route = (name, off = false) => import(pathToFileURL(path.join(ROOT, `app/api/trustseal/billing/${name}/route.ts`)).href + (off ? '?pause=off' : ''))
+const post = (name, body) => new Request(`http://localhost/api/trustseal/billing/${name}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) })
+
+const pause = await import(pathToFileURL(path.join(ROOT, 'lib/billing/pause.ts')).href)
+ok('pause: PAID_BILLING_PAUSED is true', pause.PAID_BILLING_PAUSED === true)
+ok('pause: error code', pause.BILLING_PAUSED_ERROR === 'billing_temporarily_unavailable')
+
+// State for which each route WOULD proceed to Razorpay if not paused.
+const T0 = Date.now()
+const PRO = { active: true, plan: 'pro' }
+const FREE = { active: false, plan: 'free' }
+const CANCEL_SCHEDULED = { id: 'u1', plan: 'pro', interval: 'monthly', status: 'active', cancelAtCycleEnd: true, razorpaySubscriptionId: 'sub_old', currentEnd: T0 + 86400000 }
+const ACTIVE_SUB = { ...CANCEL_SCHEDULED, cancelAtCycleEnd: false }
+const CASES = [
+  { name: 'subscribe', body: { interval: 'monthly', plan: 'pro' }, ent: FREE, sub: null, expectRzp: 'createSubscription' },
+  { name: 'subscribe', body: { interval: 'monthly', plan: 'business' }, ent: FREE, sub: null, expectRzp: 'createSubscription', label: 'subscribe (business)' },
+  { name: 'reactivate', body: {}, ent: PRO, sub: CANCEL_SCHEDULED, expectRzp: 'createSubscription' },
+  { name: 'upgrade', body: {}, ent: PRO, sub: ACTIVE_SUB, expectRzp: 'updateSubscriptionPlan' },
+]
+
+for (const c of CASES) {
+  const L = c.label ?? c.name
+  const { POST } = await route(c.name)
+  // 1. Unauthenticated: auth still runs first → 401, nothing touched.
+  reset(); S.user = null; S.ent = c.ent; S.sub = c.sub
+  let r = await POST(post(c.name, c.body))
+  ok(`${L}: unauthenticated → 401`, r.status === 401)
+  ok(`${L}: unauthenticated → no Razorpay call, no read, no write`, S.rzp.length === 0 && S.reads === 0 && S.writes.length === 0)
+  // 2. Authenticated while paused → 503, nothing touched.
+  reset(); S.user = { uid: 'u1' }
+  r = await POST(post(c.name, c.body))
+  ok(`${L}: paused → 503`, r.status === 503)
+  ok(`${L}: paused → body {error:'billing_temporarily_unavailable'}`, JSON.stringify(r.body) === JSON.stringify({ error: 'billing_temporarily_unavailable' }))
+  ok(`${L}: paused → zero Razorpay calls`, S.rzp.length === 0)
+  ok(`${L}: paused → no subscription record written`, S.writes.length === 0)
+  ok(`${L}: paused → refused before any store read`, S.reads === 0)
+  // 3. Control: identical request with the pause lifted DOES reach the Razorpay mock,
+  //    so the zero counts above are caused by the pause, not by the mocks.
+  const off = await route(c.name, true)
+  reset()
+  r = await off.POST(post(c.name, c.body))
+  ok(`${L}: control (un-paused) reaches Razorpay mock (${c.expectRzp})`, r.status === 200 && S.rzp.some(([f]) => f === c.expectRzp))
+}
+{ // subscribe control also writes the pending record (proves the write counter works)
+  const off = await route('subscribe', true); reset(); S.user = { uid: 'u1' }; S.ent = FREE; S.sub = null
+  await off.POST(post('subscribe', { interval: 'monthly' }))
+  ok('subscribe: control (un-paused) writes the pending subscription', S.writes.some(([op, c]) => op === 'set' && c === 'ts_subscriptions'))
+}
+
+// ── cancel is NOT gated (runtime, pause on) ───────────────────────
+{
+  const { POST } = await route('cancel')
+  reset(); S.user = { uid: 'u1' }; S.ent = PRO; S.sub = ACTIVE_SUB
+  const r = await POST(post('cancel'))
+  ok('cancel: works while paused (200)', r.status === 200 && r.body?.ok === true)
+  ok('cancel: still calls Razorpay cancel', S.rzp.length === 1 && S.rzp[0][0] === 'cancelSubscription')
+  ok('cancel: still records cancel-scheduled', S.writes.some(([op]) => op === 'update' || op === 'set'))
+}
+
+// ── webhook + reconcile are NOT gated (real modules, in-memory store) ──
+function memStore() {
+  const m = new Map(); const k = (c, id) => `${c}/${id}`; const cl = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
+  return {
+    name: 'mem',
+    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: cl(v) } : null },
+    async set(c, id, d) { m.set(k(c, id), cl(d)); return id },
+    async update(c, id, p) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...cl(p) }) },
+    async delete(c, id) { m.delete(k(c, id)) }, async query() { return [] }, async increment() { return 0 },
+  }
+}
+{
+  const { parseRazorpayEvent } = await import(pathToFileURL(path.join(ROOT, 'lib/billing/webhook.ts')).href)
+  const { createPendingSubscription, applyAndUpsert } = await import(pathToFileURL(path.join(ROOT, 'lib/billing/writer.ts')).href)
+  const { reconcileAccount } = await import(pathToFileURL(path.join(ROOT, 'lib/billing/reconcile.ts')).href)
+  const { SUBSCRIPTIONS } = await import(pathToFileURL(path.join(ROOT, 'lib/billing/model.ts')).href)
+  const T = 1_750_000_000_000
+  const s = memStore()
+  await createPendingSubscription(s, { uid: 'u9', interval: 'monthly', razorpaySubscriptionId: 'sub_9', razorpayPlanId: 'plan_x' }, T)
+  const evt = parseRazorpayEvent({ entity: 'event', event: 'subscription.activated', created_at: (T + 1000) / 1000,
+    payload: { subscription: { entity: { id: 'sub_9', plan_id: 'plan_x', status: 'active', current_start: T / 1000, current_end: T / 1000 + 30 * 86400, notes: { uid: 'u9' } } } } }, 'evt_9')
+  const a = await applyAndUpsert(s, evt)
+  ok('webhook: renewal/activation still applies while paused', a.applied && a.nextStatus === 'active')
+  const rec = await reconcileAccount(s, async () => ({ subscriptionId: 'sub_9', status: 'halted', uid: 'u9', planId: 'plan_x', currentStart: T, currentEnd: T + 30 * 86400000, cancelAtCycleEnd: false }), 'u9', T + 5000)
+  ok('reconcile: still reconciles while paused', rec.to === 'halted' && (await s.get(SUBSCRIPTIONS, 'u9')).data.status === 'halted')
+}
+
+// ── Untouched files and scope (static) ────────────────────────────
+const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf8' })
+const MUST_BE_UNCHANGED = [
+  'app/api/trustseal/billing/cancel/route.ts', 'app/api/trustseal/billing/status/route.ts',
+  'app/api/trustseal/webhooks/razorpay/route.ts', 'app/api/cron/billing-reconcile/route.ts',
+  'lib/billing/webhook.ts', 'lib/billing/reconcile.ts', 'lib/billing/writer.ts',
+  'lib/billing/entitlement.ts', 'lib/billing/model.ts', 'lib/billing/enforce.ts', 'lib/billing/plans.ts', 'lib/billing/razorpay.ts',
+  'app/api/trustseal/verify/route.ts', 'lib/trustseal/content/pricing-tiers.ts', 'lib/trustseal/messages',
+]
+for (const f of MUST_BE_UNCHANGED) ok(`unchanged since 490c671: ${f}`, git('diff', '--name-only', '490c671', '--', f).trim() === '')
+const importers = git('grep', '-l', "from '@/lib/billing/pause'", '--', 'app', 'components', 'lib').trim().split('\n').sort()
+ok(`pause imported only by the 3 paid routes + 2 UI files (got ${importers.join(', ')})`, JSON.stringify(importers) === JSON.stringify([
+  'app/api/trustseal/billing/reactivate/route.ts', 'app/api/trustseal/billing/subscribe/route.ts', 'app/api/trustseal/billing/upgrade/route.ts',
+  'components/trustseal/billing/billing-section.tsx', 'components/trustseal/home/pricing-view.tsx',
+].sort()))
+for (const n of ['subscribe', 'reactivate', 'upgrade']) {
+  const src = read(`app/api/trustseal/billing/${n}/route.ts`)
+  const iAuth = src.indexOf("{ error: 'unauthorized' }"), iGate = src.indexOf('if (PAID_BILLING_PAUSED)')
+  const iFirst = Math.min(...['getEntitlement(', 'getSubscription(', 'createSubscription(', 'updateSubscriptionPlan(', 'createPendingSubscription(', 'getStore('].map((f) => { const i = src.indexOf(f, src.indexOf('export async function POST')); return i < 0 ? Infinity : i }))
+  ok(`${n}: gate sits after auth and before any read, Razorpay call or write`, iAuth > 0 && iGate > iAuth && iGate < iFirst)
+}
+ok('pause: a code constant, not an env var', !/process\.env/.test(read('lib/billing/pause.ts')))
+ok('pause: notice in en/hi/es/ar, all distinct and non-empty', ['en', 'hi', 'es', 'ar'].every((l) => pause.BILLING_PAUSED_NOTICE[l]?.length > 20) && new Set(Object.values(pause.BILLING_PAUSED_NOTICE)).size === 4)
+ok('pause: English notice wording', pause.BILLING_PAUSED_NOTICE.en === 'Paid subscriptions are temporarily unavailable while billing verification is completed.')
+const ui = read('components/trustseal/billing/billing-section.tsx') + read('components/trustseal/home/pricing-view.tsx')
+ok('UI: no new email address (contact reuses PRICING_CONTACT)', !/[a-z0-9._-]+@[a-z0-9-]+\.[a-z]/i.test(ui))
+
+// ── Billing section (static: every paid action gated, cancel not) ─
+const bs = read('components/trustseal/billing/billing-section.tsx')
+for (const h of ['subscribe', 'upgradeToBusiness', 'reactivate']) {
+  ok(`billing-section: ${h} handler returns early while paused`, new RegExp(`const ${h} = useCallback\\(async [^\\n]*\\n\\s*if \\(PAID_BILLING_PAUSED \\|\\|`).test(bs))
+}
+const buttons = [...bs.matchAll(/<button type="button" disabled=\{([^}]*)\} onClick=\{\(\) => void (\w+)\(/g)].map((m) => ({ disabled: m[1], fn: m[2] }))
+ok('billing-section: found all 6 buttons', buttons.length === 6)
+ok('billing-section: all paid buttons disabled while paused', buttons.filter((b) => b.fn !== 'cancel').every((b) => b.disabled === 'busy || PAID_BILLING_PAUSED'))
+ok('billing-section: cancel button not gated', buttons.filter((b) => b.fn === 'cancel').every((b) => b.disabled === 'busy'))
+ok('billing-section: cancel handler not gated', /const cancel = useCallback\(async \(\) => \{\n\s*if \(!user\?\.idToken \|\| busy\) return/.test(bs))
+
+// ── Rendering (real components, server-rendered) ──────────────────
+const React = require('react')
+const { renderToStaticMarkup } = require('react-dom/server')
+const { PricingView } = await import(pathToFileURL(path.join(ROOT, 'components/trustseal/home/pricing-view.tsx')).href)
+for (const loc of ['en', 'hi', 'es', 'ar']) {
+  const html = renderToStaticMarkup(React.createElement(PricingView, { locale: loc }))
+  ok(`pricing ${loc}: pause notice shown`, html.includes(pause.BILLING_PAUSED_NOTICE[loc]) && html.includes('data-billing-paused'))
+  ok(`pricing ${loc}: contact is PRICING_CONTACT`, html.includes('mailto:contact@asquaresolution.com'))
+  ok(`pricing ${loc}: Go Pro is not a link (aria-disabled)`, (html.match(/data-paid-cta-disabled/g) || []).length === 1 && html.includes('aria-disabled="true"'))
+  ok(`pricing ${loc}: only the Free plan links to the dashboard`, (html.match(new RegExp(`href="/${loc}/dashboard"`, 'g')) || []).length === 1)
+  ok(`pricing ${loc}: prices still shown`, html.includes('₹499') && html.includes('1,999'))
+}
+{
+  const { BillingSection } = await import(pathToFileURL(path.join(ROOT, 'components/trustseal/billing/billing-section.tsx')).href)
+  S.authUser = { uid: 'u1', idToken: 'dummy' }
+  for (const loc of ['en', 'hi', 'es', 'ar']) {
+    const html = renderToStaticMarkup(React.createElement(BillingSection, { locale: loc }))
+    const btns = html.match(/<button[^>]*>/g) || []
+    ok(`billing-section ${loc} (free user): 3 paid buttons rendered, all disabled`, btns.length === 3 && btns.every((b) => /\sdisabled=""/.test(b)))
+    ok(`billing-section ${loc}: pause notice + contact shown`, html.includes(pause.BILLING_PAUSED_NOTICE[loc]) && html.includes('mailto:contact@asquaresolution.com'))
+  }
+}
+
+ok('no network call attempted', netCalls === 0)
+console.log(`\nbilling-pause: ${pass} passed, ${fail} failed`)
+process.exit(fail ? 1 : 0)

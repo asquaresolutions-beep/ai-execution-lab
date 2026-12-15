@@ -6,6 +6,7 @@
 //   • requires an ACTIVE paid subscription that is currently 'pro' (not business)
 //   • requires the Business plan id to be configured (RAZORPAY_PLAN_BUSINESS_MONTHLY)
 import { NextResponse } from 'next/server'
+import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement, getSubscription } from '@/lib/billing/entitlement'
@@ -18,6 +19,11 @@ export const dynamic = 'force-dynamic'
 export async function POST(req: Request) {
   const user = await requireUser(req)
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  // Paid checkout pause (lib/billing/pause.ts): refuse before any store read,
+  // Razorpay call or subscription write.
+  if (PAID_BILLING_PAUSED) {
+    return NextResponse.json({ error: BILLING_PAUSED_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })
+  }
 
   const ent = await getEntitlement(user.uid)
   if (!ent.active || ent.plan !== 'pro') {
