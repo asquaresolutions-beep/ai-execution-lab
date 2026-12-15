@@ -84,6 +84,8 @@ registerHooks({
       const u = resolveFile(path.resolve(path.dirname(fileURLToPath(ctx.parentURL)), spec))
       if (u) return { url: u, shortCircuit: true }
     }
+    // Modules served from memory (e.g. the previous landing.tsx) resolve packages from the repo root.
+    if (ctx.parentURL?.startsWith('mock:')) return next(spec, { ...ctx, parentURL: pathToFileURL(path.join(ROOT, 'package.json')).href })
     return next(spec, ctx)
   },
   load(url, ctx, next) {
@@ -194,9 +196,9 @@ const MUST_BE_UNCHANGED = [
 ]
 for (const f of MUST_BE_UNCHANGED) ok(`unchanged since 490c671: ${f}`, git('diff', '--name-only', '490c671', '--', f).trim() === '')
 const importers = git('grep', '-l', "from '@/lib/billing/pause'", '--', 'app', 'components', 'lib').trim().split('\n').sort()
-ok(`pause imported only by the 3 paid routes + 2 UI files (got ${importers.join(', ')})`, JSON.stringify(importers) === JSON.stringify([
+ok(`pause imported only by the 3 paid routes + 3 UI files (got ${importers.join(', ')})`, JSON.stringify(importers) === JSON.stringify([
   'app/api/trustseal/billing/reactivate/route.ts', 'app/api/trustseal/billing/subscribe/route.ts', 'app/api/trustseal/billing/upgrade/route.ts',
-  'components/trustseal/billing/billing-section.tsx', 'components/trustseal/home/pricing-view.tsx',
+  'components/trustseal/billing/billing-section.tsx', 'components/trustseal/home/landing.tsx', 'components/trustseal/home/pricing-view.tsx',
 ].sort()))
 for (const n of ['subscribe', 'reactivate', 'upgrade']) {
   const src = read(`app/api/trustseal/billing/${n}/route.ts`)
@@ -223,6 +225,7 @@ ok('billing-section: cancel handler not gated', /const cancel = useCallback\(asy
 
 // ── Rendering (real components, server-rendered) ──────────────────
 const React = require('react')
+const { t } = await import(pathToFileURL(path.join(ROOT, 'lib/trustseal/messages/index.ts')).href)
 const { renderToStaticMarkup } = require('react-dom/server')
 const { PricingView } = await import(pathToFileURL(path.join(ROOT, 'components/trustseal/home/pricing-view.tsx')).href)
 for (const loc of ['en', 'hi', 'es', 'ar']) {
@@ -241,6 +244,33 @@ for (const loc of ['en', 'hi', 'es', 'ar']) {
     const btns = html.match(/<button[^>]*>/g) || []
     ok(`billing-section ${loc} (free user): 3 paid buttons rendered, all disabled`, btns.length === 3 && btns.every((b) => /\sdisabled=""/.test(b)))
     ok(`billing-section ${loc}: pause notice + contact shown`, html.includes(pause.BILLING_PAUSED_NOTICE[loc]) && html.includes('mailto:contact@asquaresolution.com'))
+  }
+}
+
+// ── Homepage pricing section (real landing.tsx vs. the version at 3458555) ──
+{
+  const prevSrc = git('show', '3458555:components/trustseal/home/landing.tsx')
+  MOCKS['landing-prev'] = ts.transpileModule(prevSrc, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
+  const { TrustSealLanding } = await import(pathToFileURL(path.join(ROOT, 'components/trustseal/home/landing.tsx')).href)
+  const { TrustSealLanding: PrevLanding } = await import('mock:landing-prev')
+  const esc = (v) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;')
+  const hrefs = (h) => [...h.matchAll(/href="([^"]*)"/g)].map((m) => m[1])
+  for (const loc of ['en', 'hi', 'es', 'ar']) {
+    const html = renderToStaticMarkup(React.createElement(TrustSealLanding, { locale: loc }))
+    const prev = renderToStaticMarkup(React.createElement(PrevLanding, { locale: loc }))
+    const sec = (h) => { const i = h.indexOf(`>${t(loc, 'pricing.heading')}<`); return h.slice(i, h.indexOf('</section>', i)) }
+    const now = sec(html), before = sec(prev), proCta = t(loc, 'pricing.proCta')
+    ok(`homepage ${loc}: pricing section found`, now.length > 200 && before.length > 200)
+    ok(`homepage ${loc}: before, Go Pro was a dashboard link`, before.includes(`href="/${loc}/dashboard"`) && new RegExp(`<a [^>]*>${proCta.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</a>`).test(before))
+    ok(`homepage ${loc}: Go Pro is no longer a link (aria-disabled span)`, !new RegExp(`<a [^>]*>${proCta.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</a>`).test(now) && /<span aria-disabled="true" data-paid-cta-disabled="true"[^>]*>/.test(now) && now.includes(`>${proCta}</span>`))
+    ok(`homepage ${loc}: pause notice shown in the Pro card`, now.includes(pause.BILLING_PAUSED_NOTICE[loc]))
+    ok(`homepage ${loc}: Free CTA still links to the dashboard (exactly once in pricing)`, (now.match(new RegExp(`href="/${loc}/dashboard"`, 'g')) || []).length === 1 && now.includes(`>${t(loc, 'pricing.freeCta')}</a>`))
+    ok(`homepage ${loc}: prices, plan text and GST note unchanged`, ['pricing.freePrice', 'pricing.proPriceMonthly', 'pricing.proPriceYearly', 'pricing.proF1', 'pricing.proF4', 'pricing.freeF1', 'pricing.gstNote'].every((k) => now.includes(esc(t(loc, k))) && before.includes(esc(t(loc, k)))))
+    const hn = hrefs(html), hb = hrefs(prev)
+    const removed = [...hb]; for (const h of hn) { const i = removed.indexOf(h); if (i >= 0) removed.splice(i, 1) }
+    ok(`homepage ${loc}: every other link unchanged (only the Go Pro dashboard link removed; got ${JSON.stringify(removed)})`, hn.length === hb.length - 1 && JSON.stringify(removed) === JSON.stringify([`/${loc}/dashboard`]) && hn.every((h) => hb.includes(h)))
+    ok(`homepage ${loc}: no new contact destination`, !/mailto:/.test(now) && (html.match(/mailto:/g) || []).length === (prev.match(/mailto:/g) || []).length)
+    ok(`homepage ${loc}: page outside the pricing section identical`, html.replace(now, '') === prev.replace(before, ''))
   }
 }
 

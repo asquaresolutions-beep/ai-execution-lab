@@ -11,6 +11,7 @@ import type { Locale } from '@/lib/trustseal/locales'
 import type { HomeMetrics, FeedItem } from '@/lib/trustseal/home-data'
 import { t } from '@/lib/trustseal/messages'
 import { customersContent } from '@/lib/trustseal/content/customers'
+import { PAID_BILLING_PAUSED, billingPausedNotice } from '@/lib/billing/pause'
 
 const C = { bg: '#050811', text1: '#e6edf7', text2: '#9aa7c2', text3: '#5d6a86', cyan: '#22d3ee', violet: '#8b5cf6' }
 const BAND = { verified: '#34d399', established: '#22d3ee', limited: '#a78bfa', caution: '#fbbf24', risk: '#f87171' }
@@ -467,7 +468,15 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
             <ul className="mt-4 space-y-2 text-sm" style={{ color: C.text2 }}>
               <li>{x('pricing.proF1')}</li><li>{x('pricing.proF2')}</li><li>{x('pricing.proF3')}</li><li>{x('pricing.proF4')}</li>
             </ul>
-            <a href={L('/dashboard')} className="mt-6 block rounded-lg px-4 py-2 text-center text-sm font-semibold" style={{ background: C.cyan, color: '#06121e' }}>{x('pricing.proCta')}</a>
+            {PAID_BILLING_PAUSED ? (
+              // Paid checkout pause (lib/billing/pause.ts): not a link, visibly unavailable.
+              <>
+                <span aria-disabled="true" data-paid-cta-disabled className="mt-6 block cursor-not-allowed rounded-lg px-4 py-2 text-center text-sm font-semibold opacity-50" style={{ background: C.cyan, color: '#06121e' }}>{x('pricing.proCta')}</span>
+                <p data-billing-paused role="status" className="mt-2 text-center text-xs" style={{ color: C.text2 }}>{billingPausedNotice(locale)}</p>
+              </>
+            ) : (
+              <a href={L('/dashboard')} className="mt-6 block rounded-lg px-4 py-2 text-center text-sm font-semibold" style={{ background: C.cyan, color: '#06121e' }}>{x('pricing.proCta')}</a>
+            )}
           </div>
         </div>
         <p className={`${H} mt-4 text-xs`} style={{ color: C.text3 }}>{x('pricing.gstNote')}</p>
