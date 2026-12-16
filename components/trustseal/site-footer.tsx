@@ -29,18 +29,20 @@ export function TrustSealFooter({ locale }: { locale: Locale }) {
     { href: L('/docs'), label: x('nav.docs') },
   ]
   const linkStyle = { color: 'rgb(var(--ts-text-2))' } as const
+  // Mobile UI (2026-12-17): 44px touch targets below md only; md+ renders as before.
+  const tap = 'max-md:inline-flex max-md:min-h-[44px] max-md:items-center'
   return (
     <footer className="mt-16 border-t" style={{ borderColor: 'rgb(var(--ts-border))' }}>
       <div className="mx-auto max-w-6xl px-6 py-10">
         {/* primary — product */}
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-          <a href={L('')} className="text-sm font-semibold" style={{ color: 'rgb(var(--ts-text-1))' }}>{x('common.product')}</a>
-          {product.map((l) => <a key={l.href} href={l.href} className="text-sm" style={linkStyle}>{l.label}</a>)}
+          <a href={L('')} className={`text-sm font-semibold ${tap}`} style={{ color: 'rgb(var(--ts-text-1))' }}>{x('common.product')}</a>
+          {product.map((l) => <a key={l.href} href={l.href} className={`text-sm ${tap}`} style={linkStyle}>{l.label}</a>)}
         </div>
         {/* legal + contact */}
         <nav aria-label={x('legal.policies')} className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-          {legal.map((l) => <a key={l.href + l.label} href={l.href} style={linkStyle}>{l.label}</a>)}
-          <a href="mailto:contact@asquaresolution.com" style={linkStyle}>{x('footer.contact')}</a>
+          {legal.map((l) => <a key={l.href + l.label} href={l.href} className={tap} style={linkStyle}>{l.label}</a>)}
+          <a href="mailto:contact@asquaresolution.com" className={tap} style={linkStyle}>{x('footer.contact')}</a>
         </nav>
         {/* secondary — small ecosystem reference only */}
         <div className="mt-6 border-t pt-6 text-xs" style={{ borderColor: 'rgb(var(--ts-border))', color: 'rgb(var(--ts-text-3))' }}>
