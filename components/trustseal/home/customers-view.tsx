@@ -2,7 +2,7 @@
 // Real Customers page: the live verified-domain list is genuine social proof (each
 // links to its public seal page); plus use cases and an honest testimonials
 // framework. Server component — verified domains fetched at render (ISR).
-import type { Locale } from '@/lib/trustseal/locales'
+import { dirFor, type Locale } from '@/lib/trustseal/locales'
 import type { FeedItem } from '@/lib/trustseal/home-data'
 import { customersContent } from '@/lib/trustseal/content/customers'
 
@@ -12,6 +12,7 @@ const card: React.CSSProperties = { background: 'linear-gradient(160deg, rgba(25
 export function CustomersView({ locale, verified = [] }: { locale: Locale; verified?: FeedItem[] }) {
   const c = customersContent[locale] ?? customersContent.en
   const L = (s: string) => `/${locale}${s}`
+  const fwd = dirFor(locale) === 'rtl' ? '←' : '→' // follows reading direction
   return (
     <main className="px-6 py-16" style={{ background: `radial-gradient(1100px 560px at 70% -10%, rgba(56,189,248,0.10), transparent 60%), ${C.bg}`, color: C.text1, fontFamily: 'ui-sans-serif, system-ui, sans-serif' }}>
       <h1 className="mx-auto max-w-3xl text-center text-3xl font-bold sm:text-4xl">{c.title}</h1>
@@ -28,7 +29,7 @@ export function CustomersView({ locale, verified = [] }: { locale: Locale; verif
               <a key={v.domain} href={`${L('/trust')}/${encodeURIComponent(v.domain)}`} className="flex items-center gap-2 p-4" style={card}>
                 <span aria-hidden className="inline-flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold" style={{ background: '#34d399', color: '#06121e' }}>✓</span>
                 <span className="min-w-0 truncate text-sm font-semibold" style={{ color: C.text1 }}>{v.domain}</span>
-                <span className="ms-auto text-[11px]" style={{ color: C.cyan }}>{c.verifiedCta} →</span>
+                <span className="ms-auto text-[11px]" style={{ color: C.cyan }}>{c.verifiedCta} {fwd}</span>
               </a>
             ))}
           </div>

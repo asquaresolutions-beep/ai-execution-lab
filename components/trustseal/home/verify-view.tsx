@@ -17,12 +17,12 @@ function normalize(input: string): string | null {
   return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(d) ? d : null
 }
 
-type NV = { notVerified: string; body: string; benefitsTitle: string; benefits: string[]; claim: string; invite: string; upgrade: string; checking: string; tryAnother: string }
+type NV = { steps: [string, string, string]; setupLabel: string; setupTime: string; notVerified: string; body: string; benefitsTitle: string; benefits: string[]; claim: string; invite: string; upgrade: string; checking: string; tryAnother: string }
 const NV_LABELS: Record<Locale, NV> = {
-  en: { notVerified: 'Not verified yet', body: 'isn’t verified with TrustSeal yet.', benefitsTitle: 'Why verify with TrustSeal', benefits: ['Prove domain ownership via DNS', 'Earn an explainable trust score', 'Publish a live badge & public seal page', 'Continuous monitoring & alerts'], claim: 'Claim this domain', invite: 'Invite this business', upgrade: 'See plans', checking: 'Checking…', tryAnother: 'Check another domain' },
-  hi: { notVerified: 'अभी सत्यापित नहीं', body: 'अभी TrustSeal से सत्यापित नहीं है।', benefitsTitle: 'TrustSeal से सत्यापन क्यों', benefits: ['DNS के ज़रिए डोमेन स्वामित्व सिद्ध करें', 'एक स्पष्ट ट्रस्ट स्कोर पाएं', 'लाइव बैज और सार्वजनिक सील पेज प्रकाशित करें', 'निरंतर निगरानी और अलर्ट'], claim: 'इस डोमेन का दावा करें', invite: 'इस व्यवसाय को आमंत्रित करें', upgrade: 'प्लान देखें', checking: 'जाँच हो रही है…', tryAnother: 'दूसरा डोमेन जाँचें' },
-  es: { notVerified: 'Aún no verificado', body: 'aún no está verificado con TrustSeal.', benefitsTitle: 'Por qué verificar con TrustSeal', benefits: ['Prueba la propiedad del dominio vía DNS', 'Obtén un puntaje de confianza explicable', 'Publica una insignia y página de sello públicas', 'Monitoreo y alertas continuos'], claim: 'Reclamar este dominio', invite: 'Invitar a esta empresa', upgrade: 'Ver planes', checking: 'Comprobando…', tryAnother: 'Comprobar otro dominio' },
-  ar: { notVerified: 'غير موثّق بعد', body: 'غير موثّق بعد لدى TrustSeal.', benefitsTitle: 'لماذا التوثيق مع TrustSeal', benefits: ['إثبات ملكية النطاق عبر DNS', 'احصل على درجة ثقة قابلة للتفسير', 'انشر شارة حيّة وصفحة ختم عامة', 'مراقبة وتنبيهات مستمرة'], claim: 'المطالبة بهذا النطاق', invite: 'دعوة هذا النشاط التجاري', upgrade: 'عرض الخطط', checking: 'جارٍ الفحص…', tryAnother: 'فحص نطاق آخر' },
+  en: { steps: ['Add one DNS TXT record', 'We verify your domain', 'Your badge goes live'], setupLabel: 'Estimated setup time:', setupTime: '~10 minutes', notVerified: 'Not verified yet', body: 'isn’t verified with TrustSeal yet.', benefitsTitle: 'Why verify with TrustSeal', benefits: ['Prove domain ownership via DNS', 'Earn an explainable trust score', 'Publish a live badge & public seal page', 'Continuous monitoring & alerts'], claim: 'Claim this domain', invite: 'Invite this business', upgrade: 'See plans', checking: 'Checking…', tryAnother: 'Check another domain' },
+  hi: { steps: ['एक DNS TXT रिकॉर्ड जोड़ें', 'हम आपका डोमेन सत्यापित करते हैं', 'आपका बैज लाइव हो जाता है'], setupLabel: 'अनुमानित सेटअप समय:', setupTime: '~10 मिनट', notVerified: 'अभी सत्यापित नहीं', body: 'अभी TrustSeal से सत्यापित नहीं है।', benefitsTitle: 'TrustSeal से सत्यापन क्यों', benefits: ['DNS के ज़रिए डोमेन स्वामित्व सिद्ध करें', 'एक स्पष्ट ट्रस्ट स्कोर पाएं', 'लाइव बैज और सार्वजनिक सील पेज प्रकाशित करें', 'निरंतर निगरानी और अलर्ट'], claim: 'इस डोमेन का दावा करें', invite: 'इस व्यवसाय को आमंत्रित करें', upgrade: 'प्लान देखें', checking: 'जाँच हो रही है…', tryAnother: 'दूसरा डोमेन जाँचें' },
+  es: { steps: ['Añade un registro DNS TXT', 'Verificamos tu dominio', 'Tu insignia se publica'], setupLabel: 'Tiempo estimado de configuración:', setupTime: '~10 minutos', notVerified: 'Aún no verificado', body: 'aún no está verificado con TrustSeal.', benefitsTitle: 'Por qué verificar con TrustSeal', benefits: ['Prueba la propiedad del dominio vía DNS', 'Obtén un puntaje de confianza explicable', 'Publica una insignia y página de sello públicas', 'Monitoreo y alertas continuos'], claim: 'Reclamar este dominio', invite: 'Invitar a esta empresa', upgrade: 'Ver planes', checking: 'Comprobando…', tryAnother: 'Comprobar otro dominio' },
+  ar: { steps: ['أضف سجل DNS TXT واحدًا', 'نتحقق من نطاقك', 'تصبح شارتك مباشرة'], setupLabel: 'الوقت المقدَّر للإعداد:', setupTime: '~10 دقائق', notVerified: 'غير موثّق بعد', body: 'غير موثّق بعد لدى TrustSeal.', benefitsTitle: 'لماذا التوثيق مع TrustSeal', benefits: ['إثبات ملكية النطاق عبر DNS', 'احصل على درجة ثقة قابلة للتفسير', 'انشر شارة حيّة وصفحة ختم عامة', 'مراقبة وتنبيهات مستمرة'], claim: 'المطالبة بهذا النطاق', invite: 'دعوة هذا النشاط التجاري', upgrade: 'عرض الخطط', checking: 'جارٍ الفحص…', tryAnother: 'فحص نطاق آخر' },
 }
 
 export function VerifyView({ locale = 'en' as Locale }: { locale?: Locale }) {
@@ -61,14 +61,14 @@ export function VerifyView({ locale = 'en' as Locale }: { locale?: Locale }) {
       {/* 3-step "how verifying works" strip + estimated setup time */}
       <div className="mx-auto mt-8 max-w-xl">
         <div className="grid grid-cols-3 gap-2 text-center">
-          {[['1', 'Add one DNS TXT record'], ['2', 'We verify your domain'], ['3', 'Your badge goes live']].map(([n, label]) => (
+          {nv.steps.map((label, i) => [String(i + 1), label]).map(([n, label]) => (
             <div key={n} className="p-3" style={card}>
               <div className="mx-auto grid h-7 w-7 place-items-center rounded-lg text-xs font-bold" style={{ background: 'rgba(34,211,238,0.12)', color: C.cyan }}>{n}</div>
               <p className="mt-2 text-[11px] leading-snug" style={{ color: C.text2 }}>{label}</p>
             </div>
           ))}
         </div>
-        <p className="mt-3 text-center text-xs" style={{ color: C.text3 }}>Estimated setup time: <span style={{ color: C.text2 }}>~10 minutes</span></p>
+        <p className="mt-3 text-center text-xs" style={{ color: C.text3 }}>{nv.setupLabel} <span style={{ color: C.text2 }}>{nv.setupTime}</span></p>
       </div>
 
       <form onSubmit={submit} className="mx-auto mt-8 max-w-xl p-6" style={card}>
@@ -76,7 +76,7 @@ export function VerifyView({ locale = 'en' as Locale }: { locale?: Locale }) {
         <div className="mt-3 flex flex-wrap gap-3">
           <input id="ts-verify-domain" value={val} onChange={(e) => { setVal(e.target.value); setErr(null); setUnverified(null) }}
             inputMode="url" placeholder={x('verify.lookupPlaceholder')} aria-label={x('verify.lookupLabel')}
-            className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2 text-sm outline-none"
+            className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2 text-base outline-none md:text-sm"
             style={{ borderColor: 'rgba(120,160,255,0.25)', color: C.text1 }} />
           <button type="submit" disabled={busy} className="rounded-lg px-5 py-2 text-sm font-semibold disabled:opacity-60" style={{ background: C.cyan, color: '#06121e' }}>{busy ? nv.checking : x('verify.lookupCta')}</button>
         </div>

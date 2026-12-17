@@ -5,7 +5,7 @@ import Link from 'next/link'
 import type { SealData } from '@/lib/trustseal/seal'
 import { t } from '@/lib/trustseal/messages'
 import { formatDate } from '@/lib/trustseal/format'
-import { isLocale, DEFAULT_LOCALE, type Locale } from '@/lib/trustseal/locales'
+import { isLocale, DEFAULT_LOCALE, dirFor, type Locale } from '@/lib/trustseal/locales'
 import { bandMeta } from '@/lib/trustseal/band'
 import type { TimelineEvent } from '@/lib/trustseal/timeline'
 
@@ -17,6 +17,7 @@ const humanize = (s: string) => s.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) =>
 
 export function SealView({ data, locale, timeline = [] }: { data: SealData; locale: string; timeline?: TimelineEvent[] }) {
   const lc: Locale = isLocale(locale) ? locale : DEFAULT_LOCALE
+  const toArrow = dirFor(lc) === 'rtl' ? '←' : '→' // "from → to" follows reading direction
   const x = (k: string) => t(lc, k)
   const fmt = (ms: number | null) => formatDate(lc, ms)
   const r = data.report
@@ -160,8 +161,8 @@ export function SealView({ data, locale, timeline = [] }: { data: SealData; loca
         <ol className="mt-3 space-y-3">
           {timeline.map((e, i) => {
             const detail = e.kind === 'band'
-              ? `${e.from ? bandLabel(e.from) : ''} → ${e.to ? bandLabel(e.to) : ''}`
-              : e.from || e.to ? `${e.from ?? ''}${e.from && e.to ? ' → ' : ''}${e.to ?? ''}` : ''
+              ? `${e.from ? bandLabel(e.from) : ''} ${toArrow} ${e.to ? bandLabel(e.to) : ''}`
+              : e.from || e.to ? `${e.from ?? ''}${e.from && e.to ? ` ${toArrow} ` : ''}${e.to ?? ''}` : ''
             return (
               <li key={i} className="flex items-start gap-3">
                 <span aria-hidden className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />

@@ -98,8 +98,10 @@ export function PricingView({ locale = 'en' as Locale }: { locale?: Locale }) {
 
       {/* Comparison table */}
       <div className="mx-auto mt-12 max-w-6xl">
-        <h2 className="text-center text-lg font-semibold">{x('pricingPage.compareHeading')}</h2>
-        <div className="mt-4 overflow-x-auto" style={card}>
+        <h2 id="ts-compare-heading" className="text-center text-lg font-semibold">{x('pricingPage.compareHeading')}</h2>
+        {/* Narrow screens: the 5-column table scrolls sideways; say so (hidden from md up, where it fits). */}
+        <p id="ts-compare-hint" data-compare-scroll-hint className="mt-2 text-center text-xs md:hidden" style={{ color: C.text3 }}><span aria-hidden>↔ </span>{x('pricingPage.compareScrollHint')}</p>
+        <div className="mt-4 overflow-x-auto" style={card} role="region" aria-labelledby="ts-compare-heading" aria-describedby="ts-compare-hint" tabIndex={0}>
           <table className="w-full min-w-[640px] text-sm">
             <thead>
               <tr style={{ color: C.text2 }}>

@@ -323,6 +323,7 @@ export const hi: Messages = {
     title: 'मूल्य',
     subtitle: 'मुफ़्त शुरू करें, और बैज व इंटेलिजेंस की ज़रूरत हो तो अपग्रेड करें। मूल्य में 18% GST शामिल है।',
     compareHeading: 'योजनाओं की तुलना करें',
+    compareScrollHint: 'सभी योजनाओं की तुलना के लिए बगल में स्वाइप करें',
     featureCol: 'सुविधा',
     domainsRow: 'सत्यापित डोमेन',
     sealPageRow: 'सार्वजनिक सील पेज',
