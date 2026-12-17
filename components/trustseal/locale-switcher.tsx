@@ -10,10 +10,13 @@ import { LOCALES, LOCALE_LABEL, type Locale } from '@/lib/trustseal/locales'
 import { localizePath } from '@/lib/trustseal/navigation'
 import { writeLocaleCookie } from '@/lib/trustseal/cookie'
 
-export function LocaleSwitcher({ current }: { current: Locale }) {
+// size="lg" (mobile menu only): 44px touch targets that wrap. The default "sm"
+// renders exactly the original classes, so the desktop header is unchanged.
+export function LocaleSwitcher({ current, size = 'sm' }: { current: Locale; size?: 'sm' | 'lg' }) {
   const pathname = usePathname() || ''
+  const lg = size === 'lg'
   return (
-    <nav aria-label="Language" className="flex items-center gap-1 text-xs">
+    <nav aria-label="Language" className={lg ? 'flex flex-wrap items-center gap-1 text-sm' : 'flex items-center gap-1 text-xs'}>
       {LOCALES.map((loc) => {
         const active = loc === current
         return (
@@ -24,7 +27,7 @@ export function LocaleSwitcher({ current }: { current: Locale }) {
             lang={loc}
             aria-current={active ? 'true' : undefined}
             onClick={() => writeLocaleCookie(loc)}
-            className="rounded px-2 py-1 transition-colors"
+            className={lg ? 'inline-flex min-h-[44px] items-center rounded px-3 transition-colors' : 'rounded px-2 py-1 transition-colors'}
             style={{
               color: active ? 'rgb(var(--ts-accent))' : 'rgb(var(--ts-text-2))',
               backgroundColor: active ? 'rgb(var(--ts-surface-2))' : 'transparent',
