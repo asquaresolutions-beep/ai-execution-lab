@@ -76,7 +76,7 @@ export function VerifyView({ locale = 'en' as Locale }: { locale?: Locale }) {
         <div className="mt-3 flex flex-wrap gap-3">
           <input id="ts-verify-domain" value={val} onChange={(e) => { setVal(e.target.value); setErr(null); setUnverified(null) }}
             inputMode="url" placeholder={x('verify.lookupPlaceholder')} aria-label={x('verify.lookupLabel')}
-            className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2 text-base outline-none md:text-sm"
+            className="min-w-0 flex-1 rounded-lg border bg-transparent px-3 py-2 text-base outline-none lg:text-sm"
             style={{ borderColor: 'rgba(120,160,255,0.25)', color: C.text1 }} />
           <button type="submit" disabled={busy} className="rounded-lg px-5 py-2 text-sm font-semibold disabled:opacity-60" style={{ background: C.cyan, color: '#06121e' }}>{busy ? nv.checking : x('verify.lookupCta')}</button>
         </div>
