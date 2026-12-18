@@ -10,6 +10,7 @@
 import { NextResponse } from 'next/server'
 import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
+import { billingRateLimited } from '@/lib/billing/route-limit'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement } from '@/lib/billing/entitlement'
 import { createPendingSubscription } from '@/lib/billing/writer'
@@ -30,6 +31,8 @@ export async function POST(req: Request) {
   if (PAID_BILLING_PAUSED) {
     return NextResponse.json({ error: BILLING_PAUSED_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })
   }
+  const limited = await billingRateLimited(user.uid, 'subscribe')
+  if (limited) return limited
 
   // Require a configured Razorpay key (test OR live); refuse only when unconfigured.
   if (!isRazorpayConfigured(process.env.RAZORPAY_KEY_ID)) {

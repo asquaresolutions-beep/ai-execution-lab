@@ -7,6 +7,7 @@
 // ─────────────────────────────────────────────────────────────────
 import { NextResponse } from 'next/server'
 import { requireUser } from '@/lib/trustseal/account'
+import { billingRateLimited } from '@/lib/billing/route-limit'
 import { getStore } from '@/lib/store/adapter'
 import { getSubscription } from '@/lib/billing/entitlement'
 import { setCancelScheduled } from '@/lib/billing/writer'
@@ -19,6 +20,8 @@ export const dynamic = 'force-dynamic'
 export async function POST(req: Request) {
   const user = await requireUser(req)
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  const limited = await billingRateLimited(user.uid, 'cancel')
+  if (limited) return limited
   if (!isRazorpayConfigured(process.env.RAZORPAY_KEY_ID)) {
     return NextResponse.json({ error: 'billing_not_configured' }, { status: 503 })
   }
