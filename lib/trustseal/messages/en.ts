@@ -334,6 +334,7 @@ export const en = {
     title: 'Pricing that pays for itself',
     subtitle: 'Verify free. The Pro badge costs less than one recovered sale — and you can cancel anytime. Prices include 18% GST.',
     compareHeading: 'Compare plans',
+    compareScrollHint: 'Swipe sideways to compare all plans',
     featureCol: 'Feature',
     domainsRow: 'Verified domains',
     sealPageRow: 'Public seal page',

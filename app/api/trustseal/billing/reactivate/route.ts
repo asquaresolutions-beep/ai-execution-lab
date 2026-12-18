@@ -17,6 +17,7 @@
 // ─────────────────────────────────────────────────────────────────
 import { NextResponse } from 'next/server'
 import { randomUUID } from 'node:crypto'
+import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
@@ -30,6 +31,11 @@ export const dynamic = 'force-dynamic'
 export async function POST(req: Request) {
   const user = await requireUser(req)
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  // Paid checkout pause (lib/billing/pause.ts): refuse before any store read,
+  // Razorpay call or subscription write.
+  if (PAID_BILLING_PAUSED) {
+    return NextResponse.json({ error: BILLING_PAUSED_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })
+  }
   if (!isRazorpayConfigured(process.env.RAZORPAY_KEY_ID)) {
     return NextResponse.json({ error: 'billing_not_configured' }, { status: 503 })
   }
