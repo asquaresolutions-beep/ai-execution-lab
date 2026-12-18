@@ -34,9 +34,10 @@ function NavInner({ locale }: { locale: Locale }) {
     { href: L('/about'), label: x('nav.about') },
   ]
   return (
-    <header className="sticky top-0 z-30 border-b" style={{ borderColor: 'rgb(var(--ts-border))', background: 'rgb(var(--ts-bg))' }}>
-      {/* Mobile UI (2026-12-17): below lg the row may wrap instead of overflowing; tighter gutter below sm. */}
-      <div className="mx-auto flex max-w-6xl items-center gap-4 px-6 py-3 max-lg:flex-wrap max-sm:px-4">
+    <header className="sticky top-0 z-30 border-b max-md:flex max-md:max-h-screen max-md:flex-col max-md:supports-[height:100dvh]:max-h-[100dvh]" style={{ borderColor: 'rgb(var(--ts-border))', background: 'rgb(var(--ts-bg))' }}>
+      {/* Mobile UI (2026-12-17): below lg the row may wrap instead of overflowing; tighter gutter below sm.
+          Below md the header is capped at the viewport height (dvh, vh fallback) and the open menu scrolls inside it. */}
+      <div className="mx-auto flex max-w-6xl items-center gap-4 px-6 py-3 max-lg:flex-wrap max-md:w-full max-sm:px-4">
         <a href={L('')} className="flex items-center gap-2 text-sm font-semibold" style={{ color: 'rgb(var(--ts-text-1))' }}>
           <HexMark />{x('common.product')}
         </a>
@@ -58,7 +59,7 @@ function NavInner({ locale }: { locale: Locale }) {
         </div>
       </div>
       {open && (
-        <nav className="border-t px-6 py-2 md:hidden" style={{ borderColor: 'rgb(var(--ts-border))' }} aria-label={x('nav.menu')}>
+        <nav className="min-h-0 overflow-y-auto overscroll-contain border-t px-6 py-2 md:hidden" style={{ borderColor: 'rgb(var(--ts-border))' }} aria-label={x('nav.menu')}>
           {links.map((l) => <a key={l.href} href={l.href} className="flex min-h-[44px] items-center py-2 text-sm" style={{ color: 'rgb(var(--ts-text-2))' }}>{l.label}</a>)}
           <div className="mt-1 border-t pt-2" style={{ borderColor: 'rgb(var(--ts-border))' }}>
             <LocaleSwitcher current={locale} size="lg" />
