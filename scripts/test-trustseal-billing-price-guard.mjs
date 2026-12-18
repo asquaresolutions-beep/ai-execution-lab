@@ -1,0 +1,77 @@
+// TrustSeal billing — webhook PRICE GUARD (trustseal-completion-2026-12-19).
+// Runtime coverage of lib/billing/plans.ts priceCheckedResolver and of the REAL production
+// writer (processSubscriptionEvent) with that resolver, against the shared fake store.
+// Plus a static check that the webhook route wires the guard in. No network, no Razorpay.
+// Run: node --experimental-strip-types scripts/test-trustseal-billing-price-guard.mjs
+import fs from 'node:fs'
+import { parseRazorpayEvent } from '../lib/billing/webhook.ts'
+import { processSubscriptionEvent, createPendingSubscription } from '../lib/billing/writer.ts'
+import { planIdentityForRazorpayPlanId, priceCheckedResolver } from '../lib/billing/plans.ts'
+import { deriveEntitlement, SUBSCRIPTIONS } from '../lib/billing/model.ts'
+import { makeFakeStore } from './lib/billing-test-store.mjs'
+
+let pass = 0, fail = 0
+const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
+const ENV = { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_pro_m', RAZORPAY_PLAN_PRO_YEARLY: 'plan_pro_y', RAZORPAY_PLAN_BUSINESS_MONTHLY: 'plan_biz_m' }
+const BASE = (id) => planIdentityForRazorpayPlanId(id, ENV)
+const FAST_RETRY = { sleep: () => new Promise((r) => setImmediate(r)), random: () => 0.5 }
+const T = 1_750_000_000, DAY = 86400
+
+// ── pure resolver ─────────────────────────────────────────────────
+{
+  const r = (type, amount, currency = 'INR') => priceCheckedResolver({ type, amount, currency }, BASE)
+  ok('activation at the exact Pro monthly price (₹499) resolves Pro', r('subscription.activated', 49900)('plan_pro_m')?.tier === 'pro')
+  ok('activation at a lower amount → no identity', r('subscription.activated', 100)('plan_pro_m') === null)
+  ok('activation above the price → no identity', r('subscription.activated', 50000)('plan_pro_m') === null)
+  ok('activation in USD → no identity', r('subscription.activated', 49900, 'USD')('plan_pro_m') === null)
+  ok('charge at the full price resolves', r('subscription.charged', 49900)('plan_pro_m')?.tier === 'pro')
+  ok('charge at a prorated amount (Pro → Business now) resolves Business', r('subscription.charged', 120000)('plan_biz_m')?.tier === 'business')
+  ok('charge above the plan price → no identity', r('subscription.charged', 199901)('plan_biz_m') === null)
+  ok('charge of 0 or a fraction → no identity', r('subscription.charged', 0)('plan_pro_m') === null && r('subscription.charged', 499.5)('plan_pro_m') === null)
+  ok('no payment in the event (updated / cancelled) → resolved as before', priceCheckedResolver({ type: 'subscription.updated', amount: null, currency: null }, BASE)('plan_pro_y')?.interval === 'yearly')
+  ok('unknown plan id stays unknown', r('subscription.activated', 49900)('plan_other') === null)
+  ok('yearly price checked against the yearly option (₹4,990)', r('subscription.activated', 499000)('plan_pro_y')?.interval === 'yearly' && r('subscription.activated', 49900)('plan_pro_y') === null)
+}
+
+// ── through the production writer ─────────────────────────────────
+const evt = (event, eventId, { sub = 'sub_1', plan = 'plan_pro_m', uid = 'user_P', at = T, amount, currency = 'INR' } = {}) => parseRazorpayEvent({
+  entity: 'event', event, created_at: at,
+  payload: {
+    subscription: { entity: { id: sub, plan_id: plan, status: 'active', current_start: at, current_end: at + 30 * DAY, paid_count: 1, notes: { uid } } },
+    ...(amount != null ? { payment: { entity: { id: `pay_${eventId}`, amount, currency, status: 'captured' } } } : {}),
+  },
+}, eventId)
+const ingest = (s, e) => processSubscriptionEvent(s, e, 'digest', { resolvePlan: priceCheckedResolver(e, BASE), retry: FAST_RETRY })
+const doc = async (s, uid = 'user_P') => (await s.get(SUBSCRIPTIONS, uid))?.data ?? null
+{
+  const s = makeFakeStore()
+  await createPendingSubscription(s, { uid: 'user_P', interval: 'monthly', razorpaySubscriptionId: 'sub_1', razorpayPlanId: 'plan_pro_m', plan: 'pro' }, T * 1000)
+  const res = await ingest(s, evt('subscription.activated', 'e1', { amount: 49900 }))
+  const d = await doc(s)
+  ok('writer: correct first payment → Pro active', res.applied === true && d.plan === 'pro' && deriveEntitlement(d, (T + 1) * 1000).active === true)
+}
+{
+  const s = makeFakeStore()
+  const res = await ingest(s, evt('subscription.activated', 'e2', { sub: 'sub_X', uid: 'user_Q', amount: 100 }))
+  const d = await doc(s, 'user_Q')
+  ok('writer: underpaid first payment → plan free, unmapped, review pending', d?.plan === 'free' && res.unmappedPlan === true && JSON.stringify(res.pendingReviews) === '["unmapped_plan"]')
+  ok('writer: underpaid first payment never entitles a paid tier', deriveEntitlement(d, (T + 1) * 1000).plan === 'free')
+}
+{
+  const s = makeFakeStore()
+  const res = await ingest(s, evt('subscription.activated', 'e3', { sub: 'sub_Y', uid: 'user_U', amount: 49900, currency: 'USD' }))
+  const d = await doc(s, 'user_U')
+  ok('writer: non-INR first payment → plan free', d?.plan === 'free')
+  ok('writer: non-INR payment is surfaced for review (unmapped_plan)', res.unmappedPlan === true && JSON.stringify(res.pendingReviews) === '["unmapped_plan"]')
+}
+
+// ── route wiring (static; `next build` is the integration proof) ──
+{
+  const route = fs.readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
+  ok('route: imports priceCheckedResolver', /import \{ priceCheckedResolver \} from '@\/lib\/billing\/plans'/.test(route))
+  ok('route: passes the guard to processSubscriptionEvent', /processSubscriptionEvent\(store, event, digest, \{ confirm: fetchSubscriptionSnapshot, resolvePlan: priceCheckedResolver\(event\) \}\)/.test(route))
+  ok('route: signature still verified before parsing', route.indexOf('verifyRazorpaySignature(rawBody') < route.indexOf('JSON.parse(rawBody)'))
+}
+
+console.log(`\nbilling price guard: ${pass} passed, ${fail} failed`)
+process.exit(fail ? 1 : 0)

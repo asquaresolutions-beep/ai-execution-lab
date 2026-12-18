@@ -13,6 +13,8 @@
 //     silent success
 //   • unsupported events → ACK 200 with NO mutation
 //   • replayed (already-processed) events → ACK 200 no-op
+//   • price guard (2026-12-19): a payment whose currency is not INR, or whose amount contradicts
+//     the configured plan, resolves to no plan identity → no tier granted, review warning
 //   • CR-3: the subscription transition and the ledger row (processed=true) commit
 //     in ONE atomic conditional commit (processSubscriptionEvent); concurrent
 //     deliveries re-read and re-decide instead of overwriting each other. If the
@@ -28,6 +30,7 @@ import { getStore } from '@/lib/store/adapter'
 import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor, isReviewDecision } from '@/lib/billing/webhook'
 import { processSubscriptionEvent, markReviewReported } from '@/lib/billing/writer'
 import { fetchSubscriptionSnapshot } from '@/lib/billing/razorpay'
+import { priceCheckedResolver } from '@/lib/billing/plans'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
 
@@ -72,7 +75,7 @@ export async function POST(req: Request) {
     // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
     // CodeRabbit I6/I12: a plan change or an active → past_due/halted downgrade is confirmed
     // against Razorpay's current state first (read-only GET); stale events are not applied.
-    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred, pendingReview, pendingReviews } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot })
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred, pendingReview, pendingReviews } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot, resolvePlan: priceCheckedResolver(event) })
     // CodeRabbit M14: a warning recorded with the original commit but never reported (lost
     // response → retry → duplicate) is reported now, exactly once.
     // CodeRabbit R4-3: EVERY pending reason is reported (a row can carry several — e.g. a reason that

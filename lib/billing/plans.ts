@@ -75,3 +75,30 @@ export function isTestModeKey(keyId: string | undefined | null): boolean {
 export function isRazorpayConfigured(keyId: string | undefined | null): boolean {
   return !!keyId && (keyId.startsWith('rzp_test_') || keyId.startsWith('rzp_live_'))
 }
+
+/**
+ * Price guard for webhook events (trustseal-completion-2026-12-19). Wraps a plan resolver so
+ * an event whose PAYMENT contradicts the configured plan resolves to NO identity — the
+ * existing "unmapped plan" path then grants no tier and records a review warning.
+ *  - currency, when present, must be INR (all plans are priced in INR);
+ *  - subscription.activated: the first charge must equal the plan price exactly;
+ *  - subscription.charged: 0 < amount ≤ plan price (an immediate Pro → Business change
+ *    charges a prorated amount, never more than the full price);
+ *  - events without payment evidence (amount null) are resolved as before.
+ */
+export function priceCheckedResolver(
+  event: { type: string; amount: number | null; currency: string | null },
+  base: (planId: string) => PlanIdentity | null = envPlanResolver,
+): (planId: string) => PlanIdentity | null {
+  return (planId: string) => {
+    const id = base(planId)
+    if (!id) return null
+    if (event.currency != null && event.currency !== 'INR') return null
+    if (event.amount == null) return id
+    const opt = planOption(id.interval, id.tier)
+    if (!opt) return null
+    if (!Number.isInteger(event.amount) || event.amount <= 0) return null
+    if (event.type === 'subscription.activated') return event.amount === opt.amountPaise ? id : null
+    return event.amount <= opt.amountPaise ? id : null
+  }
+}
