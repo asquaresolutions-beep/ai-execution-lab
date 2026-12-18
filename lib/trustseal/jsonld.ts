@@ -9,6 +9,7 @@
 // ─────────────────────────────────────────────────────────────────
 import { LOCALES, DEFAULT_LOCALE, type Locale } from './locales'
 import { t } from './messages'
+import { PAID_BILLING_PAUSED } from '@/lib/billing/pause'
 
 const BASE = (process.env.TRUSTSEAL_BASE_URL || 'https://trustseal.asquaresolution.com').replace(/\/$/, '')
 
@@ -75,6 +76,8 @@ export function buildTrustSealJsonLd(locale: Locale): string {
   // which would (wrongly) demand image/availability/shippingDetails/
   // hasMerchantReturnPolicy and a physical-goods brand. The pricing tiers live
   // here as Offers; `availability: InStock` simply means the plan is sign-up-able.
+  // While paid billing is paused (lib/billing/pause.ts) the Pro offer cannot be
+  // bought, so it is advertised as OutOfStock; the Free offer stays InStock.
   const application = {
     '@type': 'SoftwareApplication',
     '@id': APP_ID,
@@ -86,7 +89,7 @@ export function buildTrustSealJsonLd(locale: Locale): string {
     publisher: { '@id': ORG_ID },
     offers: [
       { '@type': 'Offer', name: t(lc, 'pricing.freeName'), price: '0', priceCurrency: 'INR', url: `${BASE}/${lc}/pricing`, availability: 'https://schema.org/InStock' },
-      { '@type': 'Offer', name: t(lc, 'pricing.proName'), price: '499', priceCurrency: 'INR', url: `${BASE}/${lc}/pricing`, availability: 'https://schema.org/InStock' },
+      { '@type': 'Offer', name: t(lc, 'pricing.proName'), price: '499', priceCurrency: 'INR', url: `${BASE}/${lc}/pricing`, availability: PAID_BILLING_PAUSED ? 'https://schema.org/OutOfStock' : 'https://schema.org/InStock' },
     ],
   }
 

@@ -213,7 +213,7 @@ export const es: Messages = {
     privacy: 'Privacidad',
     terms: 'Términos',
     acceptableUse: 'Uso aceptable',
-    dmca: 'DMCA / Copyright',
+    dmca: 'DMCA / Derechos de autor',
   },
 
   hero: {
@@ -323,6 +323,7 @@ export const es: Messages = {
     title: 'Precios',
     subtitle: 'Empieza gratis y mejora cuando necesites el sello y la inteligencia. Precios con 18% de GST incluido.',
     compareHeading: 'Comparar planes',
+    compareScrollHint: 'Desliza de lado para comparar todos los planes',
     featureCol: 'Función',
     domainsRow: 'Dominios verificados',
     sealPageRow: 'Página pública del sello',

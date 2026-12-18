@@ -7,10 +7,11 @@
 // band colour system shared with the Command Center.
 import { useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
-import type { Locale } from '@/lib/trustseal/locales'
+import { dirFor, type Locale } from '@/lib/trustseal/locales'
 import type { HomeMetrics, FeedItem } from '@/lib/trustseal/home-data'
 import { t } from '@/lib/trustseal/messages'
 import { customersContent } from '@/lib/trustseal/content/customers'
+import { PAID_BILLING_PAUSED, billingPausedNotice, BILLING_PAUSED_NOTICE_IDS } from '@/lib/billing/pause'
 
 const C = { bg: '#050811', text1: '#e6edf7', text2: '#9aa7c2', text3: '#5d6a86', cyan: '#22d3ee', violet: '#8b5cf6' }
 const BAND = { verified: '#34d399', established: '#22d3ee', limited: '#a78bfa', caution: '#fbbf24', risk: '#f87171' }
@@ -63,6 +64,68 @@ const CONV: Record<string, { apiH: string; apiS: string; apiCta: string; certH: 
   ar: { apiH: 'واجهة ثقة برمجية يمكن لأي أحد استدعاؤها', apiS: 'استعلم عن حالة ثقة أي نطاق مباشرةً بصيغة JSON — ادمج TrustSeal في الدفع أو التهيئة أو السوق لديك.', apiCta: 'اقرأ وثائق الواجهة', certH: 'شهادات قابلة للتحقق', certS: 'يحصل كل نطاق موثّق على شهادة قابلة للتنزيل ببصمة مقاومة للعبث ورمز QR.', certQr: 'امسح رمز QR لتأكيد الشهادة مقابل الختم العام الحيّ — لا يمكن تزويرها.', certCta: 'توثيق نطاق' },
 }
 
+// Illustrative preview sections (badge / seal page / certificate / dashboard mock-ups).
+// Self-contained like CONV; en fallback. Domain names, fingerprints and the JSON sample
+// stay literal (they are sample data, not copy).
+type Preview = {
+  seeH: string; seeS: string; badgeT: string; badgeLine: string; badgeSub: string; badgeS: string
+  pageT: string; pageScore: string; pageS: string; certT: string; certLine: string; certS: string
+  dashH: string; dashS: string; dashT: string; domains: string; pending: string; addT: string
+  add1: string; add2: string; add3: string; dashNote: string
+  tagSample: string; tagPreview: string; tagIllustrative: string; tagSampleData: string
+  certFull: string; certDomain: string; certLevel: string; certFp: string; pilotTag: string
+}
+const PREVIEW: Record<string, Preview> = {
+  en: {
+    seeH: 'What your customers will see', seeS: 'The trust signals visitors can check before they buy — here’s exactly what you publish.',
+    badgeT: 'Verified Badge', badgeLine: 'Verified by TrustSeal', badgeSub: 'example.com · live status', badgeS: 'Embed on your site. Visitors click it to confirm you’re verified.',
+    pageT: 'Public Verification Page', pageScore: 'Ownership confirmed · illustrative score', pageS: 'A public page anyone can open to independently verify you.',
+    certT: 'Certificate', certLine: 'Verification Certificate', certS: 'A downloadable, tamper-evident certificate with a QR to confirm it.',
+    dashH: 'Your TrustSeal dashboard', dashS: 'Verify domains, copy your badge, and track status — all in one place.', dashT: 'Dashboard',
+    domains: 'Your domains', pending: 'Pending DNS', addT: 'Add a domain',
+    add1: '1. Enter your domain', add2: '2. Add the DNS TXT record we show you', add3: '3. Click verify — your badge goes live',
+    dashNote: 'Interface preview — your real data appears after you sign in and verify.',
+    tagSample: 'Sample', tagPreview: 'Preview', tagIllustrative: 'Illustrative', tagSampleData: 'Preview · sample data',
+    certFull: 'TrustSeal · Verification Certificate', certDomain: 'Domain', certLevel: 'Trust level', certFp: 'Fingerprint', pilotTag: 'Limited · founder pilot',
+  },
+  hi: {
+    seeH: 'आपके ग्राहक क्या देखेंगे', seeS: 'वे भरोसे के संकेत जिन्हें विज़िटर खरीदने से पहले जाँच सकते हैं — आप ठीक यही प्रकाशित करते हैं।',
+    badgeT: 'सत्यापित बैज', badgeLine: 'TrustSeal द्वारा सत्यापित', badgeSub: 'example.com · लाइव स्थिति', badgeS: 'इसे अपनी साइट पर लगाएँ। विज़िटर क्लिक करके पुष्टि करते हैं कि आप सत्यापित हैं।',
+    pageT: 'सार्वजनिक सत्यापन पेज', pageScore: 'स्वामित्व की पुष्टि · उदाहरण स्कोर', pageS: 'एक सार्वजनिक पेज जिसे कोई भी खोलकर स्वतंत्र रूप से आपकी पुष्टि कर सकता है।',
+    certT: 'प्रमाणपत्र', certLine: 'सत्यापन प्रमाणपत्र', certS: 'पुष्टि के लिए QR वाला, डाउनलोड-योग्य, छेड़छाड़-रोधी प्रमाणपत्र।',
+    dashH: 'आपका TrustSeal डैशबोर्ड', dashS: 'डोमेन सत्यापित करें, अपना बैज कॉपी करें और स्थिति देखें — सब एक ही जगह।', dashT: 'डैशबोर्ड',
+    domains: 'आपके डोमेन', pending: 'DNS लंबित', addT: 'डोमेन जोड़ें',
+    add1: '1. अपना डोमेन दर्ज करें', add2: '2. हमारे दिखाए गए DNS TXT रिकॉर्ड को जोड़ें', add3: '3. सत्यापित करें पर क्लिक करें — आपका बैज लाइव हो जाता है',
+    dashNote: 'इंटरफ़ेस पूर्वावलोकन — साइन इन और सत्यापन के बाद आपका वास्तविक डेटा दिखता है।',
+    tagSample: 'नमूना', tagPreview: 'पूर्वावलोकन', tagIllustrative: 'उदाहरण', tagSampleData: 'पूर्वावलोकन · नमूना डेटा',
+    certFull: 'TrustSeal · सत्यापन प्रमाणपत्र', certDomain: 'डोमेन', certLevel: 'ट्रस्ट स्तर', certFp: 'फिंगरप्रिंट', pilotTag: 'सीमित · फ़ाउंडर पायलट',
+  },
+  es: {
+    seeH: 'Lo que verán tus clientes', seeS: 'Las señales de confianza que los visitantes pueden comprobar antes de comprar — exactamente lo que publicas.',
+    badgeT: 'Insignia verificada', badgeLine: 'Verificado por TrustSeal', badgeSub: 'example.com · estado en vivo', badgeS: 'Insértala en tu sitio. Los visitantes hacen clic para confirmar que estás verificado.',
+    pageT: 'Página pública de verificación', pageScore: 'Propiedad confirmada · puntaje ilustrativo', pageS: 'Una página pública que cualquiera puede abrir para verificarte de forma independiente.',
+    certT: 'Certificado', certLine: 'Certificado de verificación', certS: 'Un certificado descargable, a prueba de manipulaciones, con un QR para confirmarlo.',
+    dashH: 'Tu panel de TrustSeal', dashS: 'Verifica dominios, copia tu insignia y sigue el estado — todo en un solo lugar.', dashT: 'Panel',
+    domains: 'Tus dominios', pending: 'DNS pendiente', addT: 'Añadir un dominio',
+    add1: '1. Introduce tu dominio', add2: '2. Añade el registro DNS TXT que te mostramos', add3: '3. Haz clic en verificar — tu insignia se publica',
+    dashNote: 'Vista previa de la interfaz — tus datos reales aparecen tras iniciar sesión y verificar.',
+    tagSample: 'Muestra', tagPreview: 'Vista previa', tagIllustrative: 'Ilustrativo', tagSampleData: 'Vista previa · datos de muestra',
+    certFull: 'TrustSeal · Certificado de verificación', certDomain: 'Dominio', certLevel: 'Nivel de confianza', certFp: 'Huella', pilotTag: 'Limitado · piloto fundador',
+  },
+  ar: {
+    seeH: 'ما سيراه عملاؤك', seeS: 'إشارات الثقة التي يمكن للزوار التحقق منها قبل الشراء — هذا بالضبط ما تنشره.',
+    badgeT: 'شارة التوثيق', badgeLine: 'موثّق بواسطة TrustSeal', badgeSub: 'example.com · حالة مباشرة', badgeS: 'ضعها في موقعك. ينقر الزوار عليها للتأكد من أنك موثّق.',
+    pageT: 'صفحة التحقق العامة', pageScore: 'تم تأكيد الملكية · درجة توضيحية', pageS: 'صفحة عامة يمكن لأي أحد فتحها للتحقق منك بشكل مستقل.',
+    certT: 'الشهادة', certLine: 'شهادة التوثيق', certS: 'شهادة قابلة للتنزيل ومقاومة للعبث مع رمز QR لتأكيدها.',
+    dashH: 'لوحة تحكم TrustSeal الخاصة بك', dashS: 'وثّق النطاقات وانسخ شارتك وتابع الحالة — كل ذلك في مكان واحد.', dashT: 'لوحة التحكم',
+    domains: 'نطاقاتك', pending: 'DNS قيد الانتظار', addT: 'إضافة نطاق',
+    add1: '1. أدخل نطاقك', add2: '2. أضف سجل DNS TXT الذي نعرضه لك', add3: '3. انقر على توثيق — تصبح شارتك مباشرة',
+    dashNote: 'معاينة للواجهة — تظهر بياناتك الحقيقية بعد تسجيل الدخول والتوثيق.',
+    tagSample: 'عيّنة', tagPreview: 'معاينة', tagIllustrative: 'توضيحي', tagSampleData: 'معاينة · بيانات تجريبية',
+    certFull: 'TrustSeal · شهادة التوثيق', certDomain: 'النطاق', certLevel: 'مستوى الثقة', certFp: 'البصمة', pilotTag: 'محدود · برنامج المؤسسين التجريبي',
+  },
+}
+
 // Founder Pilot + risk-reversal (self-contained like CONV; en fallback). Honest:
 // no testimonials/logos/case studies/numbers — a real, risk-free early-adopter offer.
 const PILOT: Record<string, { h: string; s: string; b1: string; b2: string; b3: string; b4: string; cta: string }> = {
@@ -74,6 +137,33 @@ const PILOT: Record<string, { h: string; s: string; b1: string; b2: string; b3: 
     b3: 'Cancel anytime — access runs to period end',
     b4: 'Founder pricing locked for early adopters',
     cta: 'Join the founder pilot',
+  },
+  hi: {
+    h: 'फ़ाउंडर पायलट — हम आपके साथ सेटअप करते हैं',
+    s: 'वेबसाइट वाला कोई भी व्यवसाय शामिल हो सकता है। हम अपने पहले व्यवसायों को व्यक्तिगत रूप से जोड़ रहे हैं, इसलिए स्थान इस बात से सीमित हैं कि हम हर सप्ताह कितने सेटअप कर सकते हैं — कोई अन्य शर्त नहीं। फ़ाउंडर पायलट से जुड़ें और हम 30 दिनों के लिए मुफ़्त में आपके व्यवसाय का सत्यापन करेंगे और बैज कॉन्फ़िगर करेंगे। अगर यह उपयोगी न लगे, तो छोड़ दें: कोई लागत नहीं, कोई बंधन नहीं। शुरुआती व्यवसायों को फ़ाउंडर मूल्य मिलता रहता है।',
+    b1: 'मुफ़्त 30-दिन का पायलट — शुरू करने के लिए कार्ड नहीं',
+    b2: 'सेटअप और सत्यापन हम आपके लिए करते हैं',
+    b3: 'कभी भी रद्द करें — पहुँच अवधि के अंत तक रहती है',
+    b4: 'शुरुआती उपयोगकर्ताओं के लिए फ़ाउंडर मूल्य तय',
+    cta: 'फ़ाउंडर पायलट से जुड़ें',
+  },
+  es: {
+    h: 'Piloto fundador — lo configuramos contigo',
+    s: 'Abierto a cualquier negocio con sitio web. Estamos incorporando personalmente a nuestros primeros negocios, así que las plazas dependen de cuántos podemos configurar cada semana — sin otros requisitos. Únete al piloto fundador y verificaremos tu negocio y configuraremos la insignia por ti, gratis durante 30 días. Si no te aporta valor, déjalo: sin coste y sin permanencia. Los primeros negocios mantienen el precio fundador.',
+    b1: 'Piloto gratuito de 30 días — sin tarjeta para empezar',
+    b2: 'Nos encargamos de la configuración y la verificación',
+    b3: 'Cancela cuando quieras — el acceso dura hasta el fin del periodo',
+    b4: 'Precio fundador garantizado para los primeros clientes',
+    cta: 'Unirme al piloto fundador',
+  },
+  ar: {
+    h: 'برنامج المؤسسين التجريبي — نُعدّه معك',
+    s: 'متاح لأي نشاط تجاري لديه موقع إلكتروني. نضمّ أول الأنشطة التجارية بأنفسنا، لذا تقتصر الأماكن على عدد ما يمكننا إعداده كل أسبوع — دون أي شروط أخرى. انضم إلى البرنامج التجريبي وسنوثّق نشاطك ونهيّئ الشارة لك مجانًا لمدة 30 يومًا. إن لم تجد فيه فائدة، يمكنك المغادرة: بلا تكلفة وبلا التزام. تحتفظ الأنشطة المبكرة بسعر المؤسسين.',
+    b1: 'تجربة مجانية لمدة 30 يومًا — دون بطاقة للبدء',
+    b2: 'نتولى الإعداد والتوثيق نيابةً عنك',
+    b3: 'ألغِ في أي وقت — يستمر الوصول حتى نهاية الفترة',
+    b4: 'سعر المؤسسين مثبّت للمستخدمين الأوائل',
+    cta: 'انضم إلى البرنامج التجريبي',
   },
 }
 
@@ -147,6 +237,8 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
   const whoFor = WHOFOR[locale] ?? WHOFOR.en
   const diff = DIFF[locale] ?? DIFF.en
   const priceUsd = PRICE_USD[locale] ?? PRICE_USD.en
+  const pv = PREVIEW[locale] ?? PREVIEW.en
+  const fwd = dirFor(locale) === 'rtl' ? '←' : '→' // "onward" arrow follows reading direction
   const useCases = (customersContent[locale] ?? customersContent.en).useCases
   const L = (sub: string) => `/${locale}${sub}`
 
@@ -198,24 +290,24 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
 
       {/* 1b — WHAT YOUR CUSTOMERS WILL SEE (illustrative previews; clearly labeled) */}
       <section className="px-6 py-14">
-        <h2 className={`${H} text-2xl font-bold`}>What your customers will see</h2>
-        <p className={`${H} mt-2 text-sm`} style={{ color: C.text2 }}>The trust signals visitors can check before they buy — here’s exactly what you publish.</p>
+        <h2 className={`${H} text-2xl font-bold`}>{pv.seeH}</h2>
+        <p className={`${H} mt-2 text-sm`} style={{ color: C.text2 }}>{pv.seeS}</p>
         <div className="mx-auto mt-8 grid max-w-4xl gap-4 md:grid-cols-3">
           {/* Verified Badge */}
           <div className="p-5" style={card}>
-            <div className="flex items-center justify-between"><span className="text-xs font-semibold" style={{ color: C.text2 }}>Verified Badge</span><SampleTag label="Sample" /></div>
+            <div className="flex items-center justify-between"><span className="text-xs font-semibold" style={{ color: C.text2 }}>{pv.badgeT}</span><SampleTag label={pv.tagSample} /></div>
             <div className="mt-4 grid place-items-center rounded-xl py-6" style={{ background: 'rgba(255,255,255,0.03)' }}>
               <div className="inline-flex items-center gap-2 rounded-lg px-3 py-2" style={{ border: `1px solid ${BAND.verified}`, background: 'rgba(52,211,153,0.08)' }}>
                 <HexSeal size={22} />
-                <span className="text-left"><span className="block text-[11px] font-semibold" style={{ color: C.text1 }}>Verified by TrustSeal</span><span className="block text-[9px]" style={{ color: C.text3 }}>example.com · live status</span></span>
+                <span className="text-start"><span className="block text-[11px] font-semibold" style={{ color: C.text1 }}>{pv.badgeLine}</span><span className="block text-[9px]" style={{ color: C.text3 }}>{pv.badgeSub}</span></span>
                 <span aria-hidden style={{ color: BAND.verified }}>✓</span>
               </div>
             </div>
-            <p className="mt-3 text-xs" style={{ color: C.text3 }}>Embed on your site. Visitors click it to confirm you’re verified.</p>
+            <p className="mt-3 text-xs" style={{ color: C.text3 }}>{pv.badgeS}</p>
           </div>
           {/* Public Verification Page */}
           <div className="p-5" style={card}>
-            <div className="flex items-center justify-between"><span className="text-xs font-semibold" style={{ color: C.text2 }}>Public Verification Page</span><SampleTag label="Preview" /></div>
+            <div className="flex items-center justify-between"><span className="text-xs font-semibold" style={{ color: C.text2 }}>{pv.pageT}</span><SampleTag label={pv.tagPreview} /></div>
             <div className="mt-4 overflow-hidden rounded-xl" style={{ border: '1px solid rgba(120,160,255,0.14)' }}>
               <div className="flex items-center gap-1 px-2 py-1" style={{ background: 'rgba(255,255,255,0.04)' }}>
                 <span className="h-1.5 w-1.5 rounded-full" style={{ background: '#f87171' }} /><span className="h-1.5 w-1.5 rounded-full" style={{ background: '#fbbf24' }} /><span className="h-1.5 w-1.5 rounded-full" style={{ background: '#34d399' }} />
@@ -223,50 +315,50 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
               </div>
               <div className="p-3">
                 <div className="text-sm font-semibold" style={{ color: C.text1 }}>example.com</div>
-                <span className="mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: `${BAND.established}1a`, color: BAND.established }}>Established</span>
+                <span className="mt-1 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold" style={{ background: `${BAND.established}1a`, color: BAND.established }}>{x('levels.establishedName')}</span>
                 <div className="mt-2 h-1.5 w-full rounded-full" style={{ background: 'rgba(120,160,255,0.15)' }}><div className="h-1.5 rounded-full" style={{ width: '82%', background: BAND.established }} /></div>
-                <div className="mt-1 text-[9px]" style={{ color: C.text3 }}>Ownership confirmed · illustrative score</div>
+                <div className="mt-1 text-[9px]" style={{ color: C.text3 }}>{pv.pageScore}</div>
               </div>
             </div>
-            <p className="mt-3 text-xs" style={{ color: C.text3 }}>A public page anyone can open to independently verify you.</p>
+            <p className="mt-3 text-xs" style={{ color: C.text3 }}>{pv.pageS}</p>
           </div>
           {/* Certificate */}
           <div className="p-5" style={card}>
-            <div className="flex items-center justify-between"><span className="text-xs font-semibold" style={{ color: C.text2 }}>Certificate</span><SampleTag label="Illustrative" /></div>
+            <div className="flex items-center justify-between"><span className="text-xs font-semibold" style={{ color: C.text2 }}>{pv.certT}</span><SampleTag label={pv.tagIllustrative} /></div>
             <div className="mt-4 grid grid-cols-[1fr_auto] items-center gap-3 rounded-xl p-3" style={{ background: 'rgba(255,255,255,0.03)' }}>
               <div>
-                <div className="flex items-center gap-1.5"><span className="grid h-5 w-5 place-items-center rounded text-[10px] font-bold" style={{ background: BAND.established, color: '#06121e' }}>★</span><span className="text-[11px] font-semibold" style={{ color: C.text1 }}>Verification Certificate</span></div>
-                <div className="mt-1.5 text-[9px]" style={{ color: C.text3 }}>example.com · Established</div>
+                <div className="flex items-center gap-1.5"><span className="grid h-5 w-5 place-items-center rounded text-[10px] font-bold" style={{ background: BAND.established, color: '#06121e' }}>★</span><span className="text-[11px] font-semibold" style={{ color: C.text1 }}>{pv.certLine}</span></div>
+                <div className="mt-1.5 text-[9px]" style={{ color: C.text3 }}>example.com · {x('levels.establishedName')}</div>
                 <div className="break-all font-mono text-[9px]" style={{ color: C.text3 }}>773c107f…51c450</div>
               </div>
               <span aria-hidden className="grid h-12 w-12 grid-cols-4 grid-rows-4 gap-px rounded p-1" style={{ background: '#fff' }}>{Array.from({ length: 16 }).map((_, i) => <span key={i} style={{ background: [0, 1, 3, 5, 6, 9, 10, 12, 15].includes(i) ? '#0b0f17' : '#fff' }} />)}</span>
             </div>
-            <p className="mt-3 text-xs" style={{ color: C.text3 }}>A downloadable, tamper-evident certificate with a QR to confirm it.</p>
+            <p className="mt-3 text-xs" style={{ color: C.text3 }}>{pv.certS}</p>
           </div>
         </div>
       </section>
 
       {/* 1c — YOUR TRUSTSEAL DASHBOARD (interface preview; sample data) */}
       <section className="px-6 py-14">
-        <h2 className={`${H} text-2xl font-bold`}>Your TrustSeal dashboard</h2>
-        <p className={`${H} mt-2 text-sm`} style={{ color: C.text2 }}>Verify domains, copy your badge, and track status — all in one place.</p>
+        <h2 className={`${H} text-2xl font-bold`}>{pv.dashH}</h2>
+        <p className={`${H} mt-2 text-sm`} style={{ color: C.text2 }}>{pv.dashS}</p>
         <div className="mx-auto mt-8 max-w-3xl overflow-hidden" style={card}>
           <div className="flex items-center justify-between border-b px-4 py-2" style={{ borderColor: 'rgba(120,160,255,0.12)' }}>
-            <span className="text-xs font-semibold" style={{ color: C.text2 }}>Dashboard</span><SampleTag label="Preview · sample data" />
+            <span className="text-xs font-semibold" style={{ color: C.text2 }}>{pv.dashT}</span><SampleTag label={pv.tagSampleData} />
           </div>
           <div className="grid gap-3 p-4 sm:grid-cols-2">
             <div className="rounded-lg p-3" style={{ background: 'rgba(255,255,255,0.03)' }}>
-              <div className="text-[10px] uppercase tracking-wider" style={{ color: C.text3 }}>Your domains</div>
-              <div className="mt-2 flex items-center justify-between text-xs"><span style={{ color: C.text1 }}>example.com</span><span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: `${BAND.verified}1a`, color: BAND.verified }}>Verified</span></div>
-              <div className="mt-1 flex items-center justify-between text-xs"><span style={{ color: C.text1 }}>shop.example</span><span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: `${BAND.caution}1a`, color: BAND.caution }}>Pending DNS</span></div>
+              <div className="text-[10px] uppercase tracking-wider" style={{ color: C.text3 }}>{pv.domains}</div>
+              <div className="mt-2 flex items-center justify-between text-xs"><span style={{ color: C.text1 }}>example.com</span><span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: `${BAND.verified}1a`, color: BAND.verified }}>{x('levels.verifiedName')}</span></div>
+              <div className="mt-1 flex items-center justify-between text-xs"><span style={{ color: C.text1 }}>shop.example</span><span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: `${BAND.caution}1a`, color: BAND.caution }}>{pv.pending}</span></div>
             </div>
             <div className="rounded-lg p-3" style={{ background: 'rgba(255,255,255,0.03)' }}>
-              <div className="text-[10px] uppercase tracking-wider" style={{ color: C.text3 }}>Add a domain</div>
-              <p className="mt-2 text-[11px] leading-relaxed" style={{ color: C.text2 }}>1. Enter your domain<br />2. Add the DNS TXT record we show you<br />3. Click verify — your badge goes live</p>
+              <div className="text-[10px] uppercase tracking-wider" style={{ color: C.text3 }}>{pv.addT}</div>
+              <p className="mt-2 text-[11px] leading-relaxed" style={{ color: C.text2 }}>{pv.add1}<br />{pv.add2}<br />{pv.add3}</p>
             </div>
           </div>
         </div>
-        <p className={`${H} mt-3 text-xs`} style={{ color: C.text3 }}>Interface preview — your real data appears after you sign in and verify.</p>
+        <p className={`${H} mt-3 text-xs`} style={{ color: C.text3 }}>{pv.dashNote}</p>
       </section>
 
       {/* 2 — METRICS COUNTERS (real platform data; hidden when there is none) */}
@@ -311,7 +403,7 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
             </div>
           ))}
         </div>
-        <div className="mt-6 text-center"><a href={L('/customers')} className="text-sm font-semibold" style={{ color: C.cyan }}>{x('nav.customers')} →</a></div>
+        <div className="mt-6 text-center"><a href={L('/customers')} className="text-sm font-semibold" style={{ color: C.cyan }}>{x('nav.customers')} {fwd}</a></div>
       </section>
 
       {/* 3c — NOT JUST ANOTHER TRUST BADGE (differentiation for skeptical B2B buyers) */}
@@ -375,12 +467,12 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
           <div>
             <div className="flex items-center gap-2">
               <span aria-hidden className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-sm font-bold" style={{ background: BAND.established, color: '#06121e' }}>★</span>
-              <span className="text-sm font-semibold">TrustSeal · Verification Certificate</span>
+              <span className="text-sm font-semibold">{pv.certFull}</span>
             </div>
             <dl className="mt-3 space-y-1 text-xs" style={{ color: C.text2 }}>
-              <div>Domain · <span style={{ color: C.text1 }}>acme.com</span></div>
-              <div>Trust level · <span style={{ color: BAND.established }}>Established</span></div>
-              <div className="break-all">Fingerprint · <span className="font-mono">773c107f…51c450c80</span></div>
+              <div>{pv.certDomain} · <span style={{ color: C.text1 }}>acme.com</span></div>
+              <div>{pv.certLevel} · <span style={{ color: BAND.established }}>{x('levels.establishedName')}</span></div>
+              <div className="break-all">{pv.certFp} · <span className="font-mono">773c107f…51c450c80</span></div>
             </dl>
             <p className="mt-3 text-xs" style={{ color: C.text3 }}>{cv.certQr}</p>
           </div>
@@ -429,7 +521,7 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
       {/* 6b — FOUNDER PILOT + RISK REVERSAL (honest early-adopter offer) */}
       <section className="px-6 py-14">
         <div className="mx-auto max-w-3xl p-7" style={{ ...card, border: `2px solid ${C.cyan}` }}>
-          <span className="inline-block rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ background: 'rgba(34,211,238,0.12)', color: C.cyan }}>Limited · founder pilot</span>
+          <span className="inline-block rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ background: 'rgba(34,211,238,0.12)', color: C.cyan }}>{pv.pilotTag}</span>
           <h2 className="mt-3 text-2xl font-bold">{pilot.h}</h2>
           <p className="mt-2 text-sm" style={{ color: C.text2 }}>{pilot.s}</p>
           <ul className="mt-5 grid gap-2.5 sm:grid-cols-2">
@@ -467,7 +559,15 @@ export function TrustSealLanding({ locale = 'en' as Locale, metrics, feed = [] }
             <ul className="mt-4 space-y-2 text-sm" style={{ color: C.text2 }}>
               <li>{x('pricing.proF1')}</li><li>{x('pricing.proF2')}</li><li>{x('pricing.proF3')}</li><li>{x('pricing.proF4')}</li>
             </ul>
-            <a href={L('/dashboard')} className="mt-6 block rounded-lg px-4 py-2 text-center text-sm font-semibold" style={{ background: C.cyan, color: '#06121e' }}>{x('pricing.proCta')}</a>
+            {PAID_BILLING_PAUSED ? (
+              // Paid checkout pause (lib/billing/pause.ts): not a link, visibly unavailable.
+              <>
+                <span aria-disabled="true" data-paid-cta-disabled role="link" aria-describedby={BILLING_PAUSED_NOTICE_IDS.home} className="mt-6 block cursor-not-allowed rounded-lg px-4 py-2 text-center text-sm font-semibold opacity-50" style={{ background: C.cyan, color: '#06121e' }}>{x('pricing.proCta')}</span>
+                <p id={BILLING_PAUSED_NOTICE_IDS.home} data-billing-paused role="status" className="mt-2 text-center text-xs" style={{ color: C.text2 }}>{billingPausedNotice(locale)}</p>
+              </>
+            ) : (
+              <a href={L('/dashboard')} className="mt-6 block rounded-lg px-4 py-2 text-center text-sm font-semibold" style={{ background: C.cyan, color: '#06121e' }}>{x('pricing.proCta')}</a>
+            )}
           </div>
         </div>
         <p className={`${H} mt-4 text-xs`} style={{ color: C.text3 }}>{x('pricing.gstNote')}</p>
