@@ -35,7 +35,7 @@ process.env.RAZORPAY_PLAN_BUSINESS_MONTHLY = 'plan_dummy_biz_m'
 
 // ── Shared mock state ─────────────────────────────────────────────
 const S = (globalThis.__T = { user: null, ent: null, sub: null, rzp: [], reads: 0, writes: [], authUser: null })
-const reset = () => { S.rzp = []; S.reads = 0; S.writes = [] }
+const reset = () => { S.rzp = []; S.reads = 0; S.writes = []; S.newStore?.() }
 
 const MOCKS = {
   'next/server': `export const NextResponse = { json(body, init = {}) { return { status: init.status ?? 200, body, headers: init.headers ?? {} } } }`,
@@ -48,16 +48,31 @@ const MOCKS = {
     export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock', shortUrl: 'https://example.invalid/checkout', customerId: null } }
     export async function updateSubscriptionPlan(id, plan) { T().rzp.push(['updateSubscriptionPlan', plan]); return true }
     export async function cancelSubscription(id, atEnd) { T().rzp.push(['cancelSubscription', id]); return true }
-    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return null }`,
+    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return null }
+    // CHANGED 2026-12-19 (integration with billing-safety, PR #134): the merged routes also import
+    // findSubscriptionByOperation; it is recorded like every other Razorpay call, so the
+    // "zero Razorpay calls" assertions cover it too.
+    export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q?.planId]); return { status: 'not_found' } }`,
+  // CHANGED 2026-12-19 (integration with billing-safety, PR #134): the merged routes need the
+  // full DocumentStore (create / getVersioned / commitAtomic). The mock is now a REAL in-memory
+  // MemoryStore behind a recorder: every read and every write (including each write inside an
+  // atomic commit) is still counted, so the zero-read / zero-write assertions are unchanged.
   '@/lib/store/adapter': `
+    import { MemoryStore } from ${JSON.stringify(pathToFileURL(path.join(ROOT, 'lib/store/memory-store.ts')).href)}
     const T = () => globalThis.__T
+    T().newStore = () => { T().mem = new MemoryStore() }
+    T().newStore()
     const store = {
       name: 'mock',
-      async get(c, id) { T().reads++; return null },
-      async set(c, id, d) { T().writes.push(['set', c, id]); return id },
-      async update(c, id, p) { T().writes.push(['update', c, id]) },
-      async delete(c, id) { T().writes.push(['delete', c, id]) },
-      async query() { T().reads++; return [] }, async increment() { return 0 },
+      async get(c, id) { T().reads++; return T().mem.get(c, id) },
+      async getVersioned(c, id) { T().reads++; return T().mem.getVersioned(c, id) },
+      async query(c, o) { T().reads++; return T().mem.query(c, o) },
+      async set(c, id, d) { T().writes.push(['set', c, id]); return T().mem.set(c, id, d) },
+      async create(c, id, d) { T().writes.push(['create', c, id]); return T().mem.create(c, id, d) },
+      async update(c, id, p) { T().writes.push(['update', c, id]); return T().mem.update(c, id, p) },
+      async delete(c, id) { T().writes.push(['delete', c, id]); return T().mem.delete(c, id) },
+      async increment(c, id, f, by) { T().writes.push(['increment', c, id]); return T().mem.increment(c, id, f, by) },
+      async commitAtomic(ws) { for (const w of ws) T().writes.push(['commit', w.collection, w.id]); return T().mem.commitAtomic(ws) },
     }
     export function getStore() { return store }`,
   '@/components/auth/auth-provider': `export function useAuth() { return { user: globalThis.__T.authUser } }`,
@@ -110,7 +125,10 @@ ok('pause: error code', pause.BILLING_PAUSED_ERROR === 'billing_temporarily_unav
 const T0 = Date.now()
 const PRO = { active: true, plan: 'pro' }
 const FREE = { active: false, plan: 'free' }
-const CANCEL_SCHEDULED = { id: 'u1', plan: 'pro', interval: 'monthly', status: 'active', cancelAtCycleEnd: true, razorpaySubscriptionId: 'sub_old', currentEnd: T0 + 86400000 }
+// CHANGED 2026-12-19 (integration with billing-safety): the merged routes read the stored record,
+// so the fixtures are complete Subscription records and are seeded into the store (not counted).
+const CANCEL_SCHEDULED = { id: 'u1', accountId: 'u1', plan: 'pro', interval: 'monthly', status: 'active', cancelAtCycleEnd: true, razorpayCustomerId: null, razorpaySubscriptionId: 'sub_old', razorpayPlanId: 'plan_dummy_pro_m', currentStart: T0 - 86400000, currentEnd: T0 + 86400000, scheduledChange: null, lastEventId: null, lastEventAt: null, updatedAt: T0 }
+const seed = (sub) => { if (sub) S.mem.set('ts_subscriptions', 'u1', sub) }
 const ACTIVE_SUB = { ...CANCEL_SCHEDULED, cancelAtCycleEnd: false }
 const CASES = [
   { name: 'subscribe', body: { interval: 'monthly', plan: 'pro' }, ent: FREE, sub: null, expectRzp: 'createSubscription' },
@@ -138,24 +156,25 @@ for (const c of CASES) {
   // 3. Control: identical request with the pause lifted DOES reach the Razorpay mock,
   //    so the zero counts above are caused by the pause, not by the mocks.
   const off = await route(c.name, true)
-  reset()
+  reset(); await seed(c.sub)
   r = await off.POST(post(c.name, c.body))
   ok(`${L}: control (un-paused) reaches Razorpay mock (${c.expectRzp})`, r.status === 200 && S.rzp.some(([f]) => f === c.expectRzp))
 }
 { // subscribe control also writes the pending record (proves the write counter works)
   const off = await route('subscribe', true); reset(); S.user = { uid: 'u1' }; S.ent = FREE; S.sub = null
-  await off.POST(post('subscribe', { interval: 'monthly' }))
-  ok('subscribe: control (un-paused) writes the pending subscription', S.writes.some(([op, c]) => op === 'set' && c === 'ts_subscriptions'))
+  await off.POST(post('subscribe', { interval: 'monthly', plan: 'pro' })) // CHANGED 2026-12-19: billing-safety requires an explicit tier
+  // CHANGED 2026-12-19: billing-safety writes the pending record through an atomic commit.
+  ok('subscribe: control (un-paused) writes the pending subscription', S.writes.some(([op, c]) => (op === 'set' || op === 'commit') && c === 'ts_subscriptions'))
 }
 
 // ── cancel is NOT gated (runtime, pause on) ───────────────────────
 {
   const { POST } = await route('cancel')
-  reset(); S.user = { uid: 'u1' }; S.ent = PRO; S.sub = ACTIVE_SUB
+  reset(); S.user = { uid: 'u1' }; S.ent = PRO; S.sub = ACTIVE_SUB; await seed(ACTIVE_SUB)
   const r = await POST(post('cancel'))
   ok('cancel: works while paused (200)', r.status === 200 && r.body?.ok === true)
   ok('cancel: still calls Razorpay cancel', S.rzp.length === 1 && S.rzp[0][0] === 'cancelSubscription')
-  ok('cancel: still records cancel-scheduled', S.writes.some(([op]) => op === 'update' || op === 'set'))
+  ok('cancel: still records cancel-scheduled', S.writes.some(([op]) => op === 'update' || op === 'set' || op === 'commit'))
 }
 
 // ── webhook + reconcile are NOT gated (real modules, in-memory store) ──
@@ -175,13 +194,15 @@ function memStore() {
   const { reconcileAccount } = await import(pathToFileURL(path.join(ROOT, 'lib/billing/reconcile.ts')).href)
   const { SUBSCRIPTIONS } = await import(pathToFileURL(path.join(ROOT, 'lib/billing/model.ts')).href)
   const T = 1_750_000_000_000
-  const s = memStore()
-  await createPendingSubscription(s, { uid: 'u9', interval: 'monthly', razorpaySubscriptionId: 'sub_9', razorpayPlanId: 'plan_x' }, T)
+  // CHANGED 2026-12-19: the merged writer needs the atomic store API → the real MemoryStore.
+  const { MemoryStore } = await import(pathToFileURL(path.join(ROOT, 'lib/store/memory-store.ts')).href)
+  const s = new MemoryStore()
+  await createPendingSubscription(s, { uid: 'u9', interval: 'monthly', razorpaySubscriptionId: 'sub_9', razorpayPlanId: 'plan_dummy_pro_m', plan: 'pro' }, T)
   const evt = parseRazorpayEvent({ entity: 'event', event: 'subscription.activated', created_at: (T + 1000) / 1000,
-    payload: { subscription: { entity: { id: 'sub_9', plan_id: 'plan_x', status: 'active', current_start: T / 1000, current_end: T / 1000 + 30 * 86400, notes: { uid: 'u9' } } } } }, 'evt_9')
+    payload: { subscription: { entity: { id: 'sub_9', plan_id: 'plan_dummy_pro_m', status: 'active', current_start: T / 1000, current_end: T / 1000 + 30 * 86400, notes: { uid: 'u9' } } } } }, 'evt_9')
   const a = await applyAndUpsert(s, evt)
   ok('webhook: renewal/activation still applies while paused', a.applied && a.nextStatus === 'active')
-  const rec = await reconcileAccount(s, async () => ({ subscriptionId: 'sub_9', status: 'halted', uid: 'u9', planId: 'plan_x', currentStart: T, currentEnd: T + 30 * 86400000, cancelAtCycleEnd: false }), 'u9', T + 5000)
+  const rec = await reconcileAccount(s, async () => ({ subscriptionId: 'sub_9', status: 'halted', uid: 'u9', planId: 'plan_dummy_pro_m', currentStart: T, currentEnd: T + 30 * 86400000, cancelAtCycleEnd: false }), 'u9', T + 5000)
   ok('reconcile: still reconciles while paused', rec.to === 'halted' && (await s.get(SUBSCRIPTIONS, 'u9')).data.status === 'halted')
 }
 

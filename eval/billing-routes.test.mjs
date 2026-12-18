@@ -17,6 +17,10 @@ import { registerHooks } from 'node:module'
 const SHIMS = {
   'next/server': new URL('./shims/next-server-shim.mjs', import.meta.url).href,
   '@/lib/trustseal/account': new URL('./shims/trustseal-account-shim.mjs', import.meta.url).href,
+  // CHANGED 2026-12-19 (completion integration branch): lift the paid-checkout pause for this
+  // suite only, so the billing-safety logic is reached (see the shim's header). The real
+  // module's pause is asserted ON below; the pause behaviour is tested in test-trustseal-billing-pause.
+  '@/lib/billing/pause': new URL('./shims/billing-pause-off-shim.mjs', import.meta.url).href,
 }
 registerHooks({ resolve(specifier, context, nextResolve) { return SHIMS[specifier] ? { url: SHIMS[specifier], shortCircuit: true } : nextResolve(specifier, context) } })
 
@@ -42,6 +46,14 @@ const cron = await imp('app/api/cron/billing-reconcile/route.ts')
 const webhook = await imp('app/api/trustseal/webhooks/razorpay/route.ts')
 const { BILLING_EVENTS } = await imp('lib/billing/model.ts')
 const { createHmac } = await import('node:crypto')
+
+// CHANGED 2026-12-19: the suite runs with the pause lifted (shim); the REAL module must still pause.
+test('integration: the real lib/billing/pause module keeps paid checkout PAUSED', async () => {
+  const real = await imp('lib/billing/pause.ts')
+  assert.equal(real.PAID_BILLING_PAUSED, true)
+  const shim = await import(SHIMS['@/lib/billing/pause'])
+  assert.equal(shim.PAID_BILLING_PAUSED, false)
+})
 
 const UID = 'user_syn_route'
 const DAY = 86400_000
