@@ -12,8 +12,12 @@ import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement } from '@/lib/billing/entitlement'
 import { createPendingSubscription } from '@/lib/billing/writer'
-import { createSubscription } from '@/lib/billing/razorpay'
+import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
 import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
+import { isPaidTier } from '@/lib/billing/webhook'
+import { runCheckout } from '@/lib/billing/checkout'
+import { reportError } from '@/lib/observability/errors'
+import { storeReviewWarning } from '@/lib/billing/review-warnings'
 
 export const dynamic = 'force-dynamic'
 
@@ -27,12 +31,16 @@ export async function POST(req: Request) {
   }
 
   let interval = ''
-  let plan: 'pro' | 'business' = 'pro'
+  let plan: 'pro' | 'business' | null = null
   try {
     const body = (await req.json()) as { interval?: string; plan?: string }
     interval = String(body?.interval ?? '')
+    // The tier must be requested EXPLICITLY (the dashboard always sends it).
     if (body?.plan === 'business' || body?.plan === 'pro') plan = body.plan
   } catch { /* empty */ }
+  // Explicit tier validation BEFORE any Razorpay side effect: a missing or invalid
+  // plan is rejected — never silently substituted with Pro.
+  if (!isPaidTier(plan)) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
   const opt = planOption(interval, plan)
   if (!opt) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
 
@@ -42,24 +50,44 @@ export async function POST(req: Request) {
   const planId = process.env[opt.envVar]
   if (!planId) return NextResponse.json({ error: 'plan_not_configured', plan, interval }, { status: 503 })
 
-  // Server-authoritative guard: a currently-entitled account cannot double-subscribe.
+  // Server-authoritative fast path: a currently-entitled account cannot double-subscribe.
+  // (Re-checked by runCheckout with a read that surfaces store failures, and again inside
+  // the conditional write.)
   const ent = await getEntitlement(user.uid)
   if (ent.active) return NextResponse.json({ error: 'already_subscribed' }, { status: 409 })
 
-  const created = await createSubscription({ planId, uid: user.uid, totalCount: opt.totalCount })
-  if (!created) return NextResponse.json({ error: 'razorpay_error' }, { status: 502 })
-
-  await createPendingSubscription(getStore(), {
-    uid: user.uid,
-    interval: opt.interval,
-    razorpaySubscriptionId: created.id,
-    razorpayPlanId: planId,
-    razorpayCustomerId: created.customerId,
-    plan: opt.tier, // 'pro' | 'business' — preserved through all webhook transitions
-  })
-
-  return NextResponse.json(
-    { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl, keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ?? null },
-    { headers: { 'cache-control': 'private, no-store' } },
-  )
+  // CodeRabbit 8cd2e60 I3/I4/M12: resolve an open reactivation against Razorpay, reuse an
+  // existing valid checkout, retire a previous unpaid one AT RAZORPAY (verified) and let ONE
+  // conditional write pick the winner — lib/billing/checkout.ts. The Razorpay create and the
+  // pending write below are bound to the signed-in account.
+  const store = getStore()
+  let result: Awaited<ReturnType<typeof runCheckout>>
+  try {
+    result = await runCheckout(store, { uid: user.uid, planId, tier: opt.tier, interval: opt.interval }, {
+      createSubscription: ({ expireBySec }) => createSubscription({ planId, uid: user.uid, totalCount: opt.totalCount, expireBySec }),
+      persistPending: ({ id, customerId, expectPrevious }) => createPendingSubscription(store, {
+        uid: user.uid,
+        interval: opt.interval,
+        razorpaySubscriptionId: id,
+        razorpayPlanId: planId,
+        razorpayCustomerId: customerId,
+        plan: opt.tier, // 'pro' | 'business' — preserved through all webhook transitions
+      }, Date.now(), {}, { expectPrevious }),
+      fetchSnapshot: fetchSubscriptionSnapshot,
+      cancelSubscription,
+      findByOperation: findSubscriptionByOperation,
+      now: () => Date.now(),
+      // CodeRabbit R4-3: review warnings of replayed deferred events are stored durably (then marked)
+      report: storeReviewWarning,
+    })
+  } catch (err) {
+    const review = (err as { review?: string })?.review
+    await reportError('billing.subscribe', err, { severity: 'error', meta: { uid: user.uid, ...(review ? { review } : {}) } })
+    return NextResponse.json({ error: 'checkout_failed', retryable: true }, { status: 500 })
+  }
+  if (result.review) {
+    await reportError('billing.subscribe.review', new Error(result.review), { severity: 'warning', meta: { uid: user.uid, status: result.status } })
+  }
+  const body = result.body.shortUrl ? { ...result.body, keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID ?? null } : result.body
+  return NextResponse.json(body, { status: result.status, headers: { 'cache-control': 'private, no-store' } })
 }

@@ -33,6 +33,11 @@ export interface StoredDoc<T extends object = DocData> {
   data: T
 }
 
+import type { Versioned, AtomicWrite } from './conditional-commit'
+import { DOC_ID_FIELD } from './conditional-commit'
+export { DOC_ID_FIELD }
+export type { Versioned, AtomicWrite, WritePrecondition } from './conditional-commit'
+
 export interface DocumentStore {
   readonly name: string
   /** Create or fully overwrite a document. Generates an id when omitted. */
@@ -55,6 +60,18 @@ export interface DocumentStore {
   delete(collection: string, id: string): Promise<void>
   /** Atomic-ish numeric increment for counters (rate limits, metrics). */
   increment(collection: string, id: string, field: string, by: number): Promise<number>
+  /**
+   * Read a document together with its opaque version (Firestore `updateTime`). The
+   * version is only meaningful as a `commitAtomic` precondition; never parse it.
+   */
+  getVersioned<T extends object = DocData>(collection: string, id: string): Promise<Versioned<T> | null>
+  /**
+   * Apply every write ATOMICALLY (all or nothing), each guarded by its precondition.
+   * Resolves true when committed, false when any precondition failed or the commit
+   * contended (nothing written → caller re-reads and re-decides). Throws
+   * RetryableStoreError for transient failures and Error for anything else.
+   */
+  commitAtomic(writes: AtomicWrite[]): Promise<boolean>
 }
 
 // ── Shared query evaluation (used by every in-process backend) ─────
@@ -75,16 +92,23 @@ export function matchesFilters(data: object, filters: QueryFilter[] = []): boole
   })
 }
 
+/**
+ * DOC_ID_FIELD (`__name__`) addresses the DOCUMENT ID itself. Supported in where (string
+ * comparison of ids) and orderBy, so a collection can be paged by id with a cursor without
+ * any composite index (billing-safety: reconcile sweep checkpoint).
+ */
+const withId = (r: StoredDoc<object>): object => ({ ...r.data, [DOC_ID_FIELD]: r.id })
+
 export function applyQuery<T extends object = DocData>(
   rows: StoredDoc<T>[],
   opts: QueryOptions = {},
 ): StoredDoc<T>[] {
-  let out = rows.filter((r) => matchesFilters(r.data, opts.where))
+  let out = rows.filter((r) => matchesFilters(withId(r), opts.where))
   if (opts.orderBy) {
     const { field, dir = 'asc' } = opts.orderBy
     out = [...out].sort((a, b) => {
-      const av = getPath(a.data, field) as number | string
-      const bv = getPath(b.data, field) as number | string
+      const av = getPath(withId(a), field) as number | string
+      const bv = getPath(withId(b), field) as number | string
       if (av === bv) return 0
       const cmp = av < bv ? -1 : 1
       return dir === 'asc' ? cmp : -cmp
