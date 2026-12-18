@@ -85,6 +85,9 @@ export function isRazorpayConfigured(keyId: string | undefined | null): boolean 
  *  - subscription.charged: 0 < amount ≤ plan price (an immediate Pro → Business change
  *    charges a prorated amount, never more than the full price);
  *  - events without payment evidence (amount null) are resolved as before.
+ * LIMIT (finding PAY-1): this is consulted only when a plan id is resolved. A stored paid tier
+ * with the same plan id is kept by resolvePlanIdentity rules 1/2 without calling it, so an
+ * underpaid FIRST activation of a /subscribe-created record is not caught here.
  */
 export function priceCheckedResolver(
   event: { type: string; amount: number | null; currency: string | null },

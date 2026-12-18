@@ -15,6 +15,10 @@
 //   • replayed (already-processed) events → ACK 200 no-op
 //   • price guard (2026-12-19): a payment whose currency is not INR, or whose amount contradicts
 //     the configured plan, resolves to no plan identity → no tier granted, review warning
+//     LIMIT (finding PAY-1): the guard runs only when the plan id is RESOLVED (a new or changed
+//     plan id). A record that already stores the paid tier with the same plan id (e.g. the pending
+//     record /subscribe writes) keeps that tier whatever the amount, and reconcile (snapshots carry
+//     no amount) does not check prices. Fix proposed: verify the Razorpay plan's amount at checkout.
 //   • CR-3: the subscription transition and the ledger row (processed=true) commit
 //     in ONE atomic conditional commit (processSubscriptionEvent); concurrent
 //     deliveries re-read and re-decide instead of overwriting each other. If the
