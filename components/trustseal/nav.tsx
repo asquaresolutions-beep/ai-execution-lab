@@ -34,8 +34,10 @@ function NavInner({ locale }: { locale: Locale }) {
     { href: L('/about'), label: x('nav.about') },
   ]
   return (
-    <header className="sticky top-0 z-30 border-b" style={{ borderColor: 'rgb(var(--ts-border))', background: 'rgb(var(--ts-bg))' }}>
-      <div className="mx-auto flex max-w-6xl items-center gap-4 px-6 py-3">
+    <header className="sticky top-0 z-30 border-b max-md:flex max-md:max-h-screen max-md:flex-col max-md:supports-[height:100dvh]:max-h-[100dvh]" style={{ borderColor: 'rgb(var(--ts-border))', background: 'rgb(var(--ts-bg))' }}>
+      {/* Mobile UI (2026-12-17): below lg the row may wrap instead of overflowing; tighter gutter below sm.
+          Below md the header is capped at the viewport height (dvh, vh fallback) and the open menu scrolls inside it. */}
+      <div className="mx-auto flex max-w-6xl items-center gap-4 px-6 py-3 max-lg:flex-wrap max-md:w-full max-sm:px-4">
         <a href={L('')} className="flex items-center gap-2 text-sm font-semibold" style={{ color: 'rgb(var(--ts-text-1))' }}>
           <HexMark />{x('common.product')}
         </a>
@@ -43,21 +45,25 @@ function NavInner({ locale }: { locale: Locale }) {
           {links.map((l) => <a key={l.href} href={l.href} className="text-sm hover:opacity-80" style={{ color: 'rgb(var(--ts-text-2))' }}>{l.label}</a>)}
         </nav>
         <div className="ms-auto flex items-center gap-3">
-          <LocaleSwitcher current={locale} />
+          {/* Below md the switcher moves into the mobile menu (it overflowed the header row on phones). */}
+          <div className="hidden md:flex"><LocaleSwitcher current={locale} /></div>
           <a href={L('/dashboard')}
-            className="rounded-lg px-3 py-1.5 text-sm font-semibold"
+            className="rounded-lg px-3 py-1.5 text-sm font-semibold max-md:inline-flex max-md:min-h-[44px] max-md:items-center"
             style={user
               ? { background: 'rgb(var(--ts-accent))', color: '#06121e' }
               : { border: '1px solid rgb(var(--ts-border))', color: 'rgb(var(--ts-text-1))' }}>
             {user ? x('nav.dashboard') : x('nav.signIn')}
           </a>
           <button type="button" aria-label={x('nav.menu')} aria-expanded={open} onClick={() => setOpen((o) => !o)}
-            className="md:hidden" style={{ color: 'rgb(var(--ts-text-1))' }}>☰</button>
+            className="inline-flex h-11 w-11 items-center justify-center text-xl md:hidden" style={{ color: 'rgb(var(--ts-text-1))' }}>☰</button>
         </div>
       </div>
       {open && (
-        <nav className="border-t px-6 py-2 md:hidden" style={{ borderColor: 'rgb(var(--ts-border))' }} aria-label={x('nav.menu')}>
-          {links.map((l) => <a key={l.href} href={l.href} className="block py-2 text-sm" style={{ color: 'rgb(var(--ts-text-2))' }}>{l.label}</a>)}
+        <nav className="min-h-0 overflow-y-auto overscroll-contain border-t px-6 py-2 md:hidden" style={{ borderColor: 'rgb(var(--ts-border))' }} aria-label={x('nav.menu')}>
+          {links.map((l) => <a key={l.href} href={l.href} className="flex min-h-[44px] items-center py-2 text-sm" style={{ color: 'rgb(var(--ts-text-2))' }}>{l.label}</a>)}
+          <div className="mt-1 border-t pt-2" style={{ borderColor: 'rgb(var(--ts-border))' }}>
+            <LocaleSwitcher current={locale} size="lg" />
+          </div>
         </nav>
       )}
     </header>
