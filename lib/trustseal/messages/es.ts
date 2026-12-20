@@ -336,6 +336,23 @@ export const es: Messages = {
     yes: 'Sí',
     no: '—',
   },
+  consent: {
+    heading: "Opciones de privacidad",
+    description: "Elige si TrustSeal puede utilizar tecnologías de análisis y publicidad. El almacenamiento esencial siempre está activo.",
+    essential: "Esencial",
+    essentialDescription: "Seguridad, inicio de sesión y guardar tu elección de privacidad. Siempre activo.",
+    analytics: "Analítica",
+    analyticsDescription: "Ayúdanos a comprender el uso agregado y mejorar TrustSeal.",
+    advertising: "Publicidad",
+    advertisingDescription: "Permitir señales de almacenamiento y personalización relacionadas con la publicidad.",
+    acceptAll: "Aceptar todo",
+    reject: "Rechazar lo no esencial",
+    customize: "Personalizar",
+    save: "Guardar preferencias",
+    settings: "Configuración de privacidad",
+    privacy: "Política de privacidad",
+  },
+
   footer: {
     tagline: 'Confianza, reputación y verificación de empresas.',
     product: 'Producto',
