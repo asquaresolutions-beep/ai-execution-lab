@@ -43,6 +43,8 @@ export function TrustSealFooter({ locale }: { locale: Locale }) {
         <nav aria-label={x('legal.policies')} className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
           {legal.map((l) => <a key={l.href + l.label} href={l.href} className={tap} style={linkStyle}>{l.label}</a>)}
           <a href="mailto:contact@asquaresolution.com" className={tap} style={linkStyle}>{x('footer.contact')}</a>
+          <button type="button" onClick={() => window.dispatchEvent(new Event('sc-consent-open'))}
+            className={tap} style={linkStyle}>{x('consent.settings')}</button>
         </nav>
         {/* secondary — small ecosystem reference only */}
         <div className="mt-6 border-t pt-6 text-xs" style={{ borderColor: 'rgb(var(--ts-border))', color: 'rgb(var(--ts-text-3))' }}>
