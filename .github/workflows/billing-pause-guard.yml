@@ -1,0 +1,27 @@
+# PROPOSED: durable CI guard for the TrustSeal paid-checkout pause (PR #137 / lib/billing/pause.ts).
+# Offline test: no secrets, no network, no npm install. Runs on every PR to master and every push
+# to master (no path filter, so a new route anywhere is always checked).
+# After it has run once, add the check name "billing-pause-guard" to the "Protect master" ruleset
+# as a required status check (a repository settings change: separate owner approval).
+name: billing-pause-guard
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  billing-pause-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+      - name: Paid-checkout pause guard
+        run: node --experimental-strip-types --test eval/billing-pause-guard.test.mjs

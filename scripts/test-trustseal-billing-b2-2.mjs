@@ -6,9 +6,9 @@
 // contract; `next build` is the integration proof.
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-b2-2.mjs
 import fs from 'node:fs'
-import { persistEventOnce, applyAndUpsert, markProcessed } from '../lib/billing/writer.ts'
+import { persistEventOnce, applyAndUpsert as applyAndUpsert0, markProcessed, processSubscriptionEvent as processSubscriptionEvent0 } from '../lib/billing/writer.ts'
 import { parseRazorpayEvent, auditActionFor } from '../lib/billing/webhook.ts'
-import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
+import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -17,20 +17,27 @@ const read = (p) => fs.readFileSync(new URL('../' + p, import.meta.url), 'utf8')
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 
 // ── minimal fake DocumentStore (clones in/out, like Firestore) ────
-function fakeStore() {
-  const m = new Map()
-  const k = (c, id) => `${c}/${id}`
-  return {
-    name: 'fake',
-    _dump: () => m,
-    async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
-    async set(c, id, data) { m.set(k(c, id), clone(data)); return id },
-    async update(c, id, patch) { m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(patch) }) },
-    async delete(c, id) { m.delete(k(c, id)) },
-    async query() { return [] },
-    async increment(c, id, f, by) { const d = m.get(k(c, id)) || {}; d[f] = (d[f] || 0) + by; m.set(k(c, id), d); return d[f] },
-  }
-}
+// billing-safety CR-3: every billing writer now requires conditional atomic commits
+// (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
+// versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
+import { makeFakeStore } from "./lib/billing-test-store.mjs"
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now requires a first payment
+// verified with Razorpay (lib/billing/first-payment.ts). This suite tests other properties on
+// customers who DID pay, so its billing entry points get the fixture verifier
+// (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
+// Refusals decided before verification are unaffected; every assertion is unchanged.
+import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #14): without RAZORPAY_PLAN_* values the default
+// envPlanResolver cannot map the fixture's 'plan_pro_monthly', so the "paid" customer was stored as
+// plan 'free' (unmappedPlan), FP_VERIFIED was never consulted and the status-only assertions passed on
+// the free path. Both wrappers now pass a synthetic resolver for exactly that fixture plan id (no
+// environment read), and the paid entitlement is asserted before the renewal and recovery checks.
+const FIXTURE_PLANS = { plan_pro_monthly: { tier: 'pro', interval: 'monthly' } }
+const PLAN = (planId) => FIXTURE_PLANS[planId] ?? null
+const applyAndUpsert = (s, e, r = PLAN, retry, v = FP_VERIFIED) => applyAndUpsert0(s, e, r, retry, v)
+const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { resolvePlan: PLAN, verifyFirstPayment: FP_VERIFIED, ...o })
+const paidPro = async (s, atSec) => { const d = (await s.get(SUBSCRIPTIONS, 'user_1'))?.data; const e = deriveEntitlement(d, atSec * 1000); return d?.plan === 'pro' && e.plan === 'pro' && e.active === true }
+const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000
 const payload = (event, over = {}, createdAtSec = T) => ({
@@ -66,6 +73,7 @@ const E = (event, eventId, over = {}, createdAtSec = T) => parseRazorpayEvent(pa
   const r1 = await applyAndUpsert(s, E('subscription.activated', 'e1'))
   ok('apply: activated → applied, none→active', r1.applied && r1.previousStatus === 'none' && r1.nextStatus === 'active')
   ok('apply: subscription persisted active pro', (await s.get(SUBSCRIPTIONS, 'user_1')).data.status === 'active')
+  ok('apply: activation granted the PAID Pro entitlement (mapped plan, verified first payment)', !r1.unmappedPlan && await paidPro(s, T))
 
   const r2 = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 55 * 86400 }, T + 1))
   ok('apply: charged renewal → applied active→active', r2.applied && r2.previousStatus === 'active' && r2.nextStatus === 'active')
@@ -73,6 +81,7 @@ const E = (event, eventId, over = {}, createdAtSec = T) => parseRazorpayEvent(pa
   const rIdem = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1))
   ok('apply: same eventId again → applied=false (idempotent state machine)', rIdem.applied === false)
   ok('apply: idempotent no-op did NOT change currentEnd', (await s.get(SUBSCRIPTIONS, 'user_1')).data.currentEnd === (T + 55 * 86400) * 1000)
+  ok('apply: renewal kept the paid Pro entitlement', await paidPro(s, T + 30 * 86400))
 
   const rStale = await applyAndUpsert(s, E('subscription.pending', 'e_old', {}, T - 100))
   ok('apply: out-of-order older event → applied=false', rStale.applied === false)
@@ -93,18 +102,21 @@ eq('audit: →expired', auditActionFor('active', 'expired'), 'billing.expire')
 eq('audit: →created = null (not audited)', auditActionFor('none', 'created'), null)
 
 // ── FULL ingest flow (mirrors the route) — idempotency + replay ───
+// CodeRabbit 5ddb5cc R2-22: route-behaviour assertions run the PRODUCTION writer
+// (processSubscriptionEvent: receipt + decision + ONE atomic commit; an existing but
+// unprocessed receipt is re-processed). The legacy helpers keep their own blocks above.
+const FAST_RETRY = { sleep: () => new Promise((r) => setImmediate(r)), random: () => 0.5 }
 async function ingest(store, event, digest = 'd') {
-  const { firstSeen } = await persistEventOnce(store, event, digest)
-  if (!firstSeen) return { duplicate: true }
-  const r = await applyAndUpsert(store, event)
-  await markProcessed(store, event.eventId, r.applied ? `applied:${r.nextStatus}` : 'noop')
+  const r = await processSubscriptionEvent(store, event, digest, { retry: FAST_RETRY })
+  if (r.duplicate) return { duplicate: true }
   const action = r.applied && r.nextStatus !== 'none' ? auditActionFor(r.previousStatus, r.nextStatus) : null
-  return { duplicate: false, ...r, action }
+  return { ...r, duplicate: false, action }
 }
 {
   const s = fakeStore()
   const first = await ingest(s, E('subscription.activated', 'A1'))
   ok('ingest: first activate applied + billing.activate', first.applied && first.action === 'billing.activate')
+  ok('ingest: first activate granted the PAID Pro entitlement before renewal/recovery checks', !first.unmappedPlan && await paidPro(s, T))
 
   // REPLAY: identical event id again → duplicate, no mutation, no audit
   const replay = await ingest(s, E('subscription.activated', 'A1', { current_end: T + 500 * 86400 }))
@@ -115,6 +127,7 @@ async function ingest(store, event, digest = 'd') {
   eq('ingest: charged → renew', (await ingest(s, E('subscription.charged', 'A2', { current_end: T + 55 * 86400 }, T + 1))).action, 'billing.renew')
   eq('ingest: pending → past_due', (await ingest(s, E('subscription.pending', 'A3', {}, T + 2))).action, 'billing.past_due')
   eq('ingest: recovery charge → renew', (await ingest(s, E('subscription.charged', 'A4', { current_end: T + 85 * 86400 }, T + 3))).action, 'billing.renew')
+  ok('ingest: recovery restored the paid Pro entitlement through the new period', await paidPro(s, T + 80 * 86400))
   const cancelled = await ingest(s, E('subscription.cancelled', 'A5', { current_end: T + 100 * 86400 }, T + 4))
   eq('ingest: cancel → billing.cancel', cancelled.action, 'billing.cancel')
   ok('ingest: cancelAtCycleEnd persisted', (await s.get(SUBSCRIPTIONS, 'user_1')).data.cancelAtCycleEnd === true)
@@ -131,8 +144,13 @@ ok('route: raw body via req.text() BEFORE JSON.parse', route.indexOf('req.text()
 ok('route: verifies signature, 401 on invalid', /verifyRazorpaySignature\(rawBody, signature, secret\)/.test(route) && /status: 401/.test(route))
 ok('route: 503 when secret missing (fail-closed config)', /RAZORPAY_WEBHOOK_SECRET/.test(route) && /status: 503/.test(route))
 ok('route: unsupported event → ACK, no mutation', /parseRazorpayEvent/.test(route) && /ignored: true/.test(route))
-ok('route: dedupe → ACK no-op on replay', /persistEventOnce/.test(route) && /duplicate: true/.test(route))
-ok('route: applies + marks processed', /applyAndUpsert/.test(route) && /markProcessed/.test(route))
+// billing-safety CR-3: the route no longer runs persistEventOnce → applyAndUpsert →
+// markProcessed as three separate writes (an event could be marked processed apart
+// from its transition). It calls processSubscriptionEvent, which records the receipt,
+// decides on fresh state and commits the transition + ledger row in ONE atomic commit
+// (runtime-proven in scripts/test-trustseal-billing-cr3.mjs).
+ok('route: dedupe → ACK no-op on replay', /processSubscriptionEvent\(/.test(route) && /if \(duplicate\) return NextResponse\.json\(\{ ok: true, duplicate: true \}\)/.test(route))
+ok('route: applies + marks processed (atomically, one commit)', /processSubscriptionEvent\(store, event, digest[,)]/.test(route) && !/markProcessed|applyAndUpsert/.test(route))
 ok('route: audits via auditActionFor', /auditActionFor\(previousStatus, nextStatus\)/.test(route) && /actor: 'public:razorpay'/.test(route))
 ok('route: fail-closed → 500 on processing error', /catch \(err\)/.test(route) && /status: 500/.test(route) && /reportError\('webhook\.razorpay'/.test(route))
 ok('route: writes go ONLY through writer (no direct store.set of subscriptions)', !/getStore\(\)\.set/.test(route))
@@ -146,7 +164,12 @@ for (const a of ['billing.activate', 'billing.renew', 'billing.past_due', 'billi
 // ── scope guard: B2.2's deliverable stays focused ─────────────────
 // Durable: the webhook route ingests events only — it never schedules/reconciles
 // or calls the Razorpay API (those land in B2.3's cron + client elsewhere).
-ok('scope: webhook route does not reconcile / schedule / call Razorpay', !/reconcile|isAuthorizedCron|fetchSubscriptionSnapshot|from ['"]razorpay['"]/.test(route))
+// Owner decision 6 (3 Dec 2026, CodeRabbit 8cd2e60 I6/I12): the route may READ Razorpay's current
+// snapshot to confirm an ambiguous event before applying it — passed only as the `confirm` port.
+// It still never reconciles, schedules, or changes anything at Razorpay.
+ok('scope: webhook route does not reconcile / schedule', !/reconcile|isAuthorizedCron/.test(route))
+ok('scope: webhook route never mutates at Razorpay (create / cancel / update)', !/createSubscription|cancelSubscription|updateSubscriptionPlan/.test(route))
+ok('scope: webhook route reads Razorpay only as the read-only confirm port', (route.match(/fetchSubscriptionSnapshot/g) || []).length === 2 && /confirm: fetchSubscriptionSnapshot/.test(route))
 
 console.log(`\nBilling B2.2 ingestion tests: ${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

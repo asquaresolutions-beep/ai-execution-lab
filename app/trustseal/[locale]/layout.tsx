@@ -22,6 +22,7 @@ import { TrustSealNav } from '@/components/trustseal/nav'
 import { TrustSealFooter } from '@/components/trustseal/site-footer'
 import { localeFontClass, localeFontFamily } from '@/lib/trustseal/fonts'
 import { buildTrustSealJsonLd } from '@/lib/trustseal/jsonld'
+import { HtmlLang } from '@/components/trustseal/html-lang'
 
 export const dynamicParams = false
 
@@ -55,6 +56,15 @@ export default async function TrustSealLocaleLayout({
       {/* Clean, self-contained TrustSeal entity graph (no AI Execution Lab /
           ScamCheck references) — Organization, WebSite, Product, SoftwareApplication, FAQPage. */}
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: buildTrustSealJsonLd(lc) }} />
+      {/* Document language: the shared root renders lang="en"; set the TrustSeal
+          locale before first paint (inline, value is a validated Locale) and keep
+          it in sync on client navigation (HtmlLang restores the root value on exit).
+          The development-only <html> hydration warning this causes (root lang="en"
+          vs. the locale set here) is intentionally accepted: it preserves the correct
+          language before first paint without changing the shared root layout
+          (production React does not compare these attributes). */}
+      <script dangerouslySetInnerHTML={{ __html: `document.documentElement.setAttribute('lang',${JSON.stringify(lc)})` }} />
+      <HtmlLang lang={lc} />
       <TrustSealNav locale={lc} />
       <div className="flex-1">{children}</div>
       <TrustSealFooter locale={lc} />

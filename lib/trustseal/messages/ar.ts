@@ -323,6 +323,7 @@ export const ar: Messages = {
     title: 'الأسعار',
     subtitle: 'ابدأ مجانًا، وارتقِ عندما تحتاج إلى الشارة والذكاء. الأسعار شاملة ضريبة GST بنسبة 18%.',
     compareHeading: 'قارن الخطط',
+    compareScrollHint: 'اسحب جانبيًا لمقارنة جميع الخطط',
     featureCol: 'الميزة',
     domainsRow: 'النطاقات الموثّقة',
     sealPageRow: 'صفحة ختم عامة',
