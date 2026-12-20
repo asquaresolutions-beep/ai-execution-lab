@@ -348,6 +348,23 @@ export const en = {
     no: '—',
   },
 
+  consent: {
+    heading: "Privacy choices",
+    description: "Choose whether TrustSeal may use analytics and advertising technologies. Essential storage is always on.",
+    essential: "Essential",
+    essentialDescription: "Security, sign-in, and saving your privacy choice. Always on.",
+    analytics: "Analytics",
+    analyticsDescription: "Help us understand aggregate usage and improve TrustSeal.",
+    advertising: "Advertising",
+    advertisingDescription: "Allow advertising-related storage and personalisation signals.",
+    acceptAll: "Accept all",
+    reject: "Reject non-essential",
+    customize: "Customize",
+    save: "Save preferences",
+    settings: "Privacy settings",
+    privacy: "Privacy policy",
+  },
+
   footer: {
     tagline: 'Business trust, reputation & verification.',
     product: 'Product',
