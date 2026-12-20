@@ -77,11 +77,7 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    // suppressHydrationWarning (PR #136, CodeRabbit #1): on TrustSeal pages an inline script in
-    // app/trustseal/[locale]/layout.tsx sets <html lang> to the page locale BEFORE hydration, so
-    // the first paint is announced in the right language. It suppresses only the warning for this
-    // element's own attributes (not its children) and changes no rendered output.
-    <html lang="en" className={`dark ${fontSans.variable} ${fontMono.variable}`} suppressHydrationWarning>
+    <html lang="en" className={`dark ${fontSans.variable} ${fontMono.variable}`}>
       <head>
         {/* Consent Mode v2 defaults — MUST run before AdSense/analytics load. */}
         <script dangerouslySetInnerHTML={{ __html: CONSENT_DEFAULT }} />

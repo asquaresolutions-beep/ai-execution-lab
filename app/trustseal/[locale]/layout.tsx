@@ -58,7 +58,11 @@ export default async function TrustSealLocaleLayout({
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: buildTrustSealJsonLd(lc) }} />
       {/* Document language: the shared root renders lang="en"; set the TrustSeal
           locale before first paint (inline, value is a validated Locale) and keep
-          it in sync on client navigation (HtmlLang restores the root value on exit). */}
+          it in sync on client navigation (HtmlLang restores the root value on exit).
+          The development-only <html> hydration warning this causes (root lang="en"
+          vs. the locale set here) is intentionally accepted: it preserves the correct
+          language before first paint without changing the shared root layout
+          (production React does not compare these attributes). */}
       <script dangerouslySetInnerHTML={{ __html: `document.documentElement.setAttribute('lang',${JSON.stringify(lc)})` }} />
       <HtmlLang lang={lc} />
       <TrustSealNav locale={lc} />

@@ -1,7 +1,8 @@
 // eval/trustseal-locale-ui.test.mjs   (added 2026-12-20, CodeRabbit review 6429833365 of PR #136, #1 #2 #3)
 //
-//  #1  The root <html> tolerates the intentional pre-hydration lang change (suppressHydrationWarning),
-//      and the TrustSeal locale layout still sets the locale before first paint.
+//  #1  The shared root <html> is NOT changed for TrustSeal (no suppressHydrationWarning): the
+//      development-only <html lang> hydration warning is accepted (owner decision 2026-12-20), and the
+//      TrustSeal locale layout still sets the locale before first paint.
 //  #2  Leaving TrustSeal restores the ROOT layout's language, not the value read at mount (which on a
 //      direct load is already the TrustSeal locale set by the inline script).
 //  #3  Untranslated Latin SSL/DNS status transitions are an isolated LTR run with "→" in every locale;
@@ -47,12 +48,12 @@ test('#2: ROOT_HTML_LANG mirrors <html lang> of the root layout; HtmlLang uses t
   assert.doesNotMatch(comp, /getAttribute\('lang'\)/, 'must not restore the value read at mount')
 })
 
-test('#1: root <html> suppresses only its own intentional attribute difference; localized first paint kept', () => {
+test('#1: shared root <html> unchanged (no suppressHydrationWarning); localized first paint kept and the accepted warning documented', () => {
   const root = read('app/layout.tsx')
-  assert.match(root, /<html lang="en" [^>]*\bsuppressHydrationWarning\b[^>]*>/)
-  const code = root.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1') // strip comments
-  assert.equal((code.match(/suppressHydrationWarning/g) || []).length, 1, 'suppression is limited to <html>')
+  assert.doesNotMatch(root, /suppressHydrationWarning/, 'the shared root layout must not suppress hydration warnings')
+  assert.match(root, /<html lang="en" className=\{`dark \$\{fontSans\.variable\} \$\{fontMono\.variable\}`\}>/, 'root <html> as before PR #136')
   const layout = read('app/trustseal/[locale]/layout.tsx')
+  assert.match(layout, /development-only <html> hydration warning[\s\S]*intentionally accepted/, 'accepted warning documented')
   assert.match(layout, /document\.documentElement\.setAttribute\('lang',\$\{JSON\.stringify\(lc\)\}\)/, 'pre-paint inline script kept')
   assert.match(layout, /<HtmlLang lang=\{lc\} \/>/)
 })
