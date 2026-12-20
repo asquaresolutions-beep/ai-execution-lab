@@ -336,6 +336,23 @@ export const ar: Messages = {
     yes: 'نعم',
     no: '—',
   },
+  consent: {
+    heading: "خيارات الخصوصية",
+    description: "اختر ما إذا كنت تسمح لـ TrustSeal باستخدام تقنيات التحليلات والإعلانات. يظل التخزين الأساسي مفعّلًا دائمًا.",
+    essential: "أساسي",
+    essentialDescription: "الأمان وتسجيل الدخول وحفظ اختيارك للخصوصية. مفعّل دائمًا.",
+    analytics: "التحليلات",
+    analyticsDescription: "ساعدنا على فهم الاستخدام الإجمالي وتحسين TrustSeal.",
+    advertising: "الإعلانات",
+    advertisingDescription: "السماح بإشارات التخزين والتخصيص المتعلقة بالإعلانات.",
+    acceptAll: "قبول الكل",
+    reject: "رفض غير الضروري",
+    customize: "تخصيص",
+    save: "حفظ التفضيلات",
+    settings: "إعدادات الخصوصية",
+    privacy: "سياسة الخصوصية",
+  },
+
   footer: {
     tagline: 'ثقة الأعمال والسمعة والتحقق.',
     product: 'المنتج',
