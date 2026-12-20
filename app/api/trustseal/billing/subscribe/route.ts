@@ -14,7 +14,7 @@ import { billingRateLimited } from '@/lib/billing/route-limit'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement } from '@/lib/billing/entitlement'
 import { createPendingSubscription } from '@/lib/billing/writer'
-import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
+import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription, verifyFirstPaymentWithRazorpay } from '@/lib/billing/razorpay'
 import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
 import { isPaidTier } from '@/lib/billing/webhook'
 import { runCheckout } from '@/lib/billing/checkout'
@@ -88,6 +88,8 @@ export async function POST(req: Request) {
       now: () => Date.now(),
       // CodeRabbit R4-3: review warnings of replayed deferred events are stored durably (then marked)
       report: storeReviewWarning,
+      // first-payment evidence: a replacement is adopted only on a provider-verified first payment
+      verifyFirstPayment: verifyFirstPaymentWithRazorpay,
     })
   } catch (err) {
     const review = (err as { review?: string })?.review

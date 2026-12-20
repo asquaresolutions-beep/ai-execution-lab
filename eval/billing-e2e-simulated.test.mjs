@@ -19,6 +19,12 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now needs Razorpay to confirm the
+// first payment (lib/billing/first-payment.ts → GET /v1/invoices?subscription_id, GET /v1/payments/:id).
+// The fake Razorpay now also serves those two read endpoints (eval/shims/first-payment-fixtures.mjs), and
+// every payment an event carries is the payment Razorpay holds (same id, amount, currency).
+// No assertion changed.
+import { providerEvidence } from './shims/first-payment-fixtures.mjs'
 
 const SHIMS = {
   'next/server': new URL('./shims/next-server-shim.mjs', import.meta.url).href,
@@ -52,11 +58,12 @@ const sec = (ms) => Math.floor(ms / 1000)
 /** Synthetic Razorpay: subscriptions API only, state kept in memory. */
 function fakeRazorpay() {
   const subs = new Map(); let seq = 0
-  const rz = { subs, calls: [] }
+  const rz = { subs, calls: [], evidence: providerEvidence() }
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url); const method = init.method ?? 'GET'
     rz.calls.push(`${method} ${u.pathname}`)
     if (u.hostname !== 'api.razorpay.com') throw new Error(`unexpected host ${u.hostname}`)
+    const fx = rz.evidence.handle(url, method); if (fx) return fx // first-payment evidence reads
     if (method === 'GET' && u.pathname === '/v1/subscriptions') {
       return Response.json({ entity: 'collection', count: subs.size, items: [...subs.values()] })
     }
@@ -93,7 +100,11 @@ function deliver(payload, { eventId = `evt_syn_e2e_${++evtSeq}`, secret = proces
 function event(rz, sid, type, { amount, currency = 'INR', payId } = {}) {
   const s = rz.subs.get(sid)
   const payload = { subscription: { entity: { ...s } } }
-  if (amount !== undefined) payload.payment = { entity: { id: payId ?? `pay_syn_${++evtSeq}`, entity: 'payment', amount, currency, status: 'captured' } }
+  if (amount !== undefined) {
+    const id = payId ?? `pay_syn_${++evtSeq}`
+    rz.evidence.pay(sid, amount, { paymentId: id, invoiceCurrency: currency, paymentCurrency: currency }) // Razorpay holds this payment
+    payload.payment = { entity: { id, entity: 'payment', amount, currency, status: 'captured' } }
+  }
   return { entity: 'event', event: type, created_at: sec(Date.now()), contains: Object.keys(payload), payload }
 }
 /** The customer completes checkout / a cycle renews: the fake moves the subscription on. */
@@ -184,13 +195,10 @@ test('E2E (simulated): checkout → paid activation → renewal → failure → 
   assert.equal(deriveEntitlement(rec, periodEnd + 31 * DAY).plan, 'free')
 })
 
-// KNOWN GAP (reported as TODO, not as a pass): /subscribe stores the paid tier with the plan id, and
-// resolvePlanIdentity rule 2 keeps a stored tier for the same plan id, so the webhook price guard
-// (plans.priceCheckedResolver) is not consulted on this path; reconcile (snapshots carry no amount)
-// would re-grant it anyway. Only a Razorpay plan configured at the wrong price can cause it.
-// Proposed fix: verify the Razorpay plan amount/currency against the displayed price before checkout
-// (PAYMENT_IMPLEMENTATION.md, finding PAY-1). The assertions are unchanged; remove `todo` once fixed.
-test('E2E (simulated): underpaid or non-INR activation never grants a paid plan', { todo: 'PAY-1: price guard bypassed when the pending record already stores the plan id' }, async () => {
+// PAY-1 (fixed): the payment of an activation / charge is checked against the price of the tier it
+// would grant, also when /subscribe already stored the tier with the same plan id
+// (webhook.paymentContradictsGrant); the refused subscription is held, so reconcile cannot re-grant it.
+test('E2E (simulated): underpaid or non-INR activation never grants a paid plan', async () => {
   for (const [amount, currency] of [[100, 'INR'], [49900, 'USD'], [49899, 'INR']]) {
     const s = new MemoryStore(); setStore(s); const rz = fakeRazorpay(); const UID = `u_bad_${amount}_${currency}`
     assert.equal((await subscribe.POST(authed(UID, 'POST', { interval: 'monthly', plan: 'pro' }))).status, 200)

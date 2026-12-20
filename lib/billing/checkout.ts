@@ -24,6 +24,7 @@ import type { FindResult } from './reconcile.ts'
 import { retireUnpaidCheckout, snapshotPaid } from './retirement.ts'
 import { clearReplacementIntent, markRetirePending, resolveRetirePending, SubscriptionConflictError } from './writer.ts'
 import type { RetryOptions, ReviewReporter } from './writer.ts'
+import type { FirstPaymentVerifier } from './first-payment.ts'
 import { checkoutExpireBy } from './razorpay.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 
@@ -46,6 +47,8 @@ export interface CheckoutPorts {
   retry?: RetryOptions
   /** Durable store of review warnings of replayed deferred rows (CodeRabbit R4-3). */
   report?: ReviewReporter
+  /** First-payment verification (lib/billing/first-payment.ts): absent → a replacement is never adopted from a snapshot here. */
+  verifyFirstPayment?: FirstPaymentVerifier
 }
 
 export interface CheckoutResponse {
@@ -78,7 +81,7 @@ export async function runCheckout(store: DocumentStore, req: CheckoutRequest, po
 
   // 2. an open reactivation intent is resolved against Razorpay FIRST (I3) — whatever its age
   if (cur?.replacementIntent) {
-    const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, req.uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription, report: ports.report }, ports.retry)
+    const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, req.uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription, report: ports.report, verifyFirstPayment: ports.verifyFirstPayment }, ports.retry)
     switch (r.outcome) {
       case 'adopted':
       case 'adopted_elsewhere':

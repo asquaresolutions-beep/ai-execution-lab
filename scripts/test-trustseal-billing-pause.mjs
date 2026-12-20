@@ -52,7 +52,11 @@ const MOCKS = {
     // CHANGED 2026-12-19 (integration with billing-safety, PR #134): the merged routes also import
     // findSubscriptionByOperation; it is recorded like every other Razorpay call, so the
     // "zero Razorpay calls" assertions cover it too.
-    export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q?.planId]); return { status: 'not_found' } }`,
+    export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q?.planId]); return { status: 'not_found' } }
+    // CHANGED 2026-12-19 (first-payment evidence): the routes also import the read-only first-payment
+    // verifier; it is recorded like every other Razorpay call, so the "zero Razorpay calls" assertions
+    // cover it too (it answers 'unavailable': a paused route must never reach it anyway).
+    export async function verifyFirstPaymentWithRazorpay(q) { T().rzp.push(['verifyFirstPaymentWithRazorpay', q?.subscriptionId]); return { status: 'unavailable', reason: 'mock' } }`,
   // CHANGED 2026-12-19 (integration with billing-safety, PR #134): the merged routes need the
   // full DocumentStore (create / getVersioned / commitAtomic). The mock is now a REAL in-memory
   // MemoryStore behind a recorder: every read and every write (including each write inside an
@@ -200,7 +204,11 @@ function memStore() {
   await createPendingSubscription(s, { uid: 'u9', interval: 'monthly', razorpaySubscriptionId: 'sub_9', razorpayPlanId: 'plan_dummy_pro_m', plan: 'pro' }, T)
   const evt = parseRazorpayEvent({ entity: 'event', event: 'subscription.activated', created_at: (T + 1000) / 1000,
     payload: { subscription: { entity: { id: 'sub_9', plan_id: 'plan_dummy_pro_m', status: 'active', current_start: T / 1000, current_end: T / 1000 + 30 * 86400, notes: { uid: 'u9' } } } } }, 'evt_9')
-  const a = await applyAndUpsert(s, evt)
+  // CHANGED 2026-12-19 (first-payment evidence): a FIRST activation is granted only on a provider-verified
+  // first payment; this check ("the pause does not block activations") supplies that precondition with the
+  // fixture verifier (eval/shims/first-payment-fixtures.mjs). The assertion is unchanged.
+  const { providerConfirmsFirstPayment } = await import(pathToFileURL(path.join(ROOT, 'eval/shims/first-payment-fixtures.mjs')).href)
+  const a = await applyAndUpsert(s, evt, undefined, undefined, providerConfirmsFirstPayment)
   ok('webhook: renewal/activation still applies while paused', a.applied && a.nextStatus === 'active')
   const rec = await reconcileAccount(s, async () => ({ subscriptionId: 'sub_9', status: 'halted', uid: 'u9', planId: 'plan_dummy_pro_m', currentStart: T, currentEnd: T + 30 * 86400000, cancelAtCycleEnd: false }), 'u9', T + 5000)
   ok('reconcile: still reconciles while paused', rec.to === 'halted' && (await s.get(SUBSCRIPTIONS, 'u9')).data.status === 'halted')

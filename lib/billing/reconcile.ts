@@ -25,6 +25,8 @@ import { withConditionalRetry, attachReplacementSubscription, clearUnattachedInt
 import type { RetryOptions, ReviewReporter } from './writer.ts'
 import { AtomicStoreRequiredError, DOC_ID_FIELD } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
+import { gateFirstPayment, isFirstPaidGrant, materiallyChanged } from './first-payment.ts'
+import type { FirstPaymentVerifier, FirstPaymentCheck, GateOutcome } from './first-payment.ts'
 
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent). `deadlineAt`
 // (server ms) bounds the request when the caller runs under a time budget.
@@ -57,6 +59,19 @@ export interface ReconcilePorts {
   cancel?: SubscriptionCanceller
   /** Durable store of review warnings found while replaying deferred rows (CodeRabbit R4-3). */
   report?: ReviewReporter
+  /**
+   * First-payment evidence (lib/billing/first-payment.ts): read-only verification of a FIRST
+   * payment before a snapshot may grant a first paid entitlement (heal or replacement adoption).
+   * Absent → a snapshot never grants a first paid entitlement (fail-closed; the account waits).
+   */
+  verifyFirstPayment?: FirstPaymentVerifier
+}
+
+/** First-payment gate outcome of one reconcile, when a first paid grant was at stake. */
+export interface FirstPaymentOutcome {
+  outcome: Exclude<GateOutcome, 'not_first'>
+  subscriptionId: string
+  reason?: string
 }
 
 interface IntentResult {
@@ -67,6 +82,7 @@ interface IntentResult {
   replacementId?: string
   /** For 'waiting': the replacement's checkout link (stored, or from the fresh snapshot). */
   checkoutUrl?: string | null
+  firstPayment?: FirstPaymentOutcome
 }
 
 export interface ReconcileOutcome {
@@ -90,6 +106,12 @@ export interface ReconcileOutcome {
   deferredReplay?: { reprocessed: number; applied: number; stillDeferred: number; failed: number; reviewsReported?: number; reviewsUnreported?: number; error?: string }
   /** The account's reconcile threw (isolated by the sweep; retried next run). */
   error?: string
+  /**
+   * A first paid grant was at stake (heal of a never-paid record, or a replacement adoption):
+   * 'verified' (granted with provider evidence), 'mismatch' (held), 'pending' (not granted —
+   * evidence not available yet; retried, bounded) or 'exhausted' (retries used up: review).
+   */
+  firstPayment?: FirstPaymentOutcome
 }
 
 /**
@@ -160,6 +182,7 @@ async function reconcileIntent(
   }
   if (!intentId) return { outcome: 'gone', blockOldHeal: false }
   const expectedId = intentId
+  const memo = new Map<string, FirstPaymentCheck>()
 
   return withConditionalRetry<IntentResult>(`replacement ${uid}`, async () => {
     const cur = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
@@ -185,6 +208,22 @@ async function reconcileIntent(
     }
     if (dec.kind === 'wait') return { done: true, value: { outcome: 'waiting' as const, blockOldHeal: false, reason: dec.reason, replacementId: expectedId, checkoutUrl: live.shortUrl ?? snap.shortUrl ?? null } }
     if (dec.kind === 'mismatch') return { done: true, value: { outcome: 'mismatch' as const, blockOldHeal: false, reason: dec.reason } }
+    // First-payment evidence: a snapshot (paid_count / status) is not proof of payment. Adopting a
+    // replacement is its FIRST paid grant → its first payment is verified with Razorpay first.
+    if (dec.kind === 'adopt' && isFirstPaidGrant(local, dec.next)) {
+      const g = await gateFirstPayment(local, dec.next, { verify: ports.verifyFirstPayment, now, memo })
+      if (g.outcome !== 'verified' && g.outcome !== 'not_first') {
+        const firstPayment: FirstPaymentOutcome = { outcome: g.outcome, subscriptionId: expectedId, ...(g.reason ? { reason: g.reason } : {}) }
+        if (materiallyChanged(local, g.next)) {
+          const ok = await store.commitAtomic([{ collection: SUBSCRIPTIONS, id: uid, data: g.next as unknown as Record<string, unknown>, precondition: { version: cur.version } }])
+          if (!ok) return { done: false }
+        }
+        return g.outcome === 'mismatch'
+          ? { done: true, value: { outcome: 'mismatch' as const, blockOldHeal: false, reason: 'payment_mismatch', replacementId: expectedId, firstPayment } }
+          : { done: true, value: { outcome: 'waiting' as const, blockOldHeal: false, reason: 'payment_unverified', replacementId: expectedId, checkoutUrl: live.shortUrl ?? snap.shortUrl ?? null, firstPayment } }
+      }
+      dec = { kind: 'adopt', next: g.next }
+    }
     // CodeRabbit R4-2: the adoption's audit entry is part of the adoption's own commit (all or
     // nothing; deterministic id), so nothing after the commit can lose or duplicate it.
     const audit = dec.kind === 'adopt'
@@ -196,7 +235,7 @@ async function reconcileIntent(
     const ok = await store.commitAtomic([{ collection: SUBSCRIPTIONS, id: uid, data: dec.next as unknown as Record<string, unknown>, precondition: { version: cur.version } }, ...audit])
     if (!ok) return { done: false }
     return dec.kind === 'adopt'
-      ? { done: true, value: { outcome: 'adopted' as const, blockOldHeal: false, to: dec.next.status, replacementId: expectedId } }
+      ? { done: true, value: { outcome: 'adopted' as const, blockOldHeal: false, to: dec.next.status, replacementId: expectedId, ...(dec.next.firstPaymentVerified?.subscriptionId === expectedId && local.firstPaymentVerified?.subscriptionId !== expectedId ? { firstPayment: { outcome: 'verified' as const, subscriptionId: expectedId } } : {}) } }
       : { done: true, value: { outcome: 'abandoned' as const, blockOldHeal: false, reason: dec.reason } }
   }, retry)
 }
@@ -233,11 +272,13 @@ export async function reconcileAccount(
   const intent = pre?.data?.replacementIntent ?? null
   let replacement: ReplacementOutcome | undefined
   let replacementReason: string | undefined
+  let intentFirstPayment: FirstPaymentOutcome | undefined
   let out: ReconcileOutcome | null = null
   if (pre && intent) {
     const r = await reconcileIntent(store, fetcher, uid, intent, now, ports, retry)
     replacement = r.outcome
     replacementReason = r.reason
+    intentFirstPayment = r.firstPayment
     if (r.outcome === 'adopted') {
       out = { uid, changed: true, healed: true, from: pre.data.status, to: r.to ?? 'active' }
     } else if (r.blockOldHeal) {
@@ -245,7 +286,8 @@ export async function reconcileAccount(
       out = { uid, changed: false, healed: false, from: st, to: st, skipped: 'replacement_unknown' }
     }
   }
-  if (!out) out = await healStored(store, fetcher, uid, now, resolvePlan, retry)
+  if (!out) out = await healStored(store, fetcher, uid, now, resolvePlan, retry, ports)
+  if (intentFirstPayment && !out.firstPayment) out = { ...out, firstPayment: intentFirstPayment }
   // CodeRabbit I14: deferred events of the CURRENT subscription are replayed on EVERY run
   // (not only right after an adoption), each row isolated — a failed row is retried next run.
   let deferredReplay: ReconcileOutcome['deferredReplay']
@@ -263,7 +305,7 @@ export async function reconcileAccount(
     // CodeRabbit R3-4: best-effort — a failed replay is REPORTED with the heal / adoption result
     // (never turns it into an error); the sweep queues the account for a priority retry.
     // CodeRabbit R4-3: review warnings of these rows (carried or new) are stored durably via `report`.
-    const d = await replayDeferredEvents(store, currentId, { resolvePlan, retry, confirm: fetcher, report: ports.report })
+    const d = await replayDeferredEvents(store, currentId, { resolvePlan, retry, confirm: fetcher, report: ports.report, verifyFirstPayment: ports.verifyFirstPayment })
     if (d.reprocessed > 0 || d.failed > 0 || d.error || (d.reviewsReported ?? 0) > 0 || (d.reviewsUnreported ?? 0) > 0) deferredReplay = d
   }
   return {
@@ -295,7 +337,7 @@ export async function reconcileReplacementIntent(
   if (r.replacementId && (r.outcome === 'adopted' || r.outcome === 'adopted_elsewhere')) {
     // CodeRabbit R3-4: best-effort — the adoption above is already committed and stays successful;
     // a failed replay is returned (rows kept deferred; the daily reconcile replays them).
-    replayError = replayReview(r.replacementId, await replayDeferredEvents(store, r.replacementId, { retry, confirm: fetcher, report: ports.report }))
+    replayError = replayReview(r.replacementId, await replayDeferredEvents(store, r.replacementId, { retry, confirm: fetcher, report: ports.report, verifyFirstPayment: ports.verifyFirstPayment }))
   }
   return { outcome: r.outcome, reason: r.reason, replacementId: r.replacementId, checkoutUrl: r.checkoutUrl, ...(replayError ? { replayError } : {}) }
 }
@@ -308,11 +350,14 @@ async function healStored(
   now: number,
   resolvePlan: PlanResolver,
   retry: RetryOptions,
+  ports: ReconcilePorts = {},
 ): Promise<ReconcileOutcome> {
   // CR-3: one ATTEMPT = versioned read → Razorpay snapshot fetched AFTER that read →
   // decision → conditional commit. A conflict (a webhook committed meanwhile) re-runs
   // the whole attempt, INCLUDING a fresh snapshot, so a heal is never decided from a
   // snapshot older than the record it would overwrite (no cross-clock comparisons).
+  // First-payment evidence: at most one provider verification per subscription for all attempts.
+  const memo = new Map<string, FirstPaymentCheck>()
   return withConditionalRetry<ReconcileOutcome>(`reconcile ${uid}`, async () => {
     const cur = await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid)
     const local = cur?.data ?? null
@@ -334,12 +379,29 @@ async function healStored(
     if (r.identityMismatch) return { done: true, value: { uid, changed: false, healed: false, from, to: from, skipped: 'identity_mismatch' } }
     if (!r.changed || !r.next) return { done: true, value: { uid, changed: false, healed: false, from: r.from, to: r.to } }
 
+    // First-payment evidence: a snapshot (status / paid_count) is NOT proof of payment. Healing a
+    // never-paid record into a paid state is its FIRST paid grant → verified with Razorpay first
+    // (paid invoice + captured payment, exact price, INR, this account, subscription and plan).
+    let next = r.next
+    let firstPayment: FirstPaymentOutcome | undefined
+    if (isFirstPaidGrant(local, next)) {
+      const g = await gateFirstPayment(local, next, { verify: ports.verifyFirstPayment, now, memo })
+      next = g.next
+      if (g.outcome !== 'not_first') firstPayment = { outcome: g.outcome, subscriptionId: local.razorpaySubscriptionId, ...(g.reason ? { reason: g.reason } : {}) }
+      // refused and nothing else changed (e.g. retries exhausted): no write
+      if (g.outcome !== 'verified' && !materiallyChanged(local, next)) {
+        return { done: true, value: { uid, changed: false, healed: false, from, to: from, ...(firstPayment ? { firstPayment } : {}) } }
+      }
+    }
+
     const ok = await store.commitAtomic([{
-      collection: SUBSCRIPTIONS, id: uid, data: r.next as unknown as Record<string, unknown>,
+      collection: SUBSCRIPTIONS, id: uid, data: next as unknown as Record<string, unknown>,
       precondition: { version: cur.version },
     }])
     if (!ok) return { done: false }
-    return { done: true, value: { uid, changed: true, healed: true, from: r.from, to: r.to, ...(r.unmappedPlan ? { unmappedPlan: true } : {}) } }
+    // a refused first grant writes only its review state (status unchanged): not a heal
+    const healed = !firstPayment || firstPayment.outcome === 'verified'
+    return { done: true, value: { uid, changed: true, healed, from: r.from, to: next.status, ...(r.unmappedPlan ? { unmappedPlan: true } : {}), ...(firstPayment ? { firstPayment } : {}) } }
   }, retry)
 }
 
@@ -445,6 +507,8 @@ export async function reconcileDue(
     budgetMs?: number; clock?: () => number; runId?: string; leaseMs?: number; checkpointEvery?: number
     /** Durable store of review warnings of replayed deferred rows (CodeRabbit R4-3). */
     report?: ReviewReporter
+    /** First-payment verification (read-only); bounded by the run's hard deadline like every provider call. */
+    verifyFirstPayment?: FirstPaymentVerifier
   } = {},
 ): Promise<ReconcileSweep> {
   const clock = opts.clock ?? Date.now
@@ -462,7 +526,7 @@ export async function reconcileDue(
   let deadlineHit = false
   const beforeCall = () => { if (clock() >= hardDeadline) { deadlineHit = true; throw new ReconcileDeadlineError() } }
   const timedFetcher: SubscriptionFetcher = async (id) => { beforeCall(); return fetcher(id, { deadlineAt: hardDeadline }) }
-  const userFinder = opts.finder, userCancel = opts.cancel, userReport = opts.report
+  const userFinder = opts.finder, userCancel = opts.cancel, userReport = opts.report, userVerify = opts.verifyFirstPayment
   // CodeRabbit R5-3: review-warning writes are bounded by the same hard deadline. The deadline is checked
   // before EACH write starts; a write already running is allowed to finish (and its warning is then marked
   // reported as usual). A warning not started is "not stored" → it stays pending on its ledger row and
@@ -471,6 +535,8 @@ export async function reconcileDue(
   const ports: ReconcilePorts = {
     finder: userFinder ? async (q) => { beforeCall(); return userFinder({ ...q, deadlineAt: hardDeadline }) } : undefined,
     cancel: userCancel ? async (id, atCycleEnd) => { beforeCall(); return userCancel(id, atCycleEnd, { deadlineAt: hardDeadline }) } : undefined,
+    // the verification makes up to three read-only GETs; none starts after the hard deadline
+    verifyFirstPayment: userVerify ? async (q) => { beforeCall(); return userVerify({ ...q, deadlineAt: Math.min(q.deadlineAt ?? hardDeadline, hardDeadline) }) } : undefined,
     report: userReport ? async (w) => {
       if (clock() >= hardDeadline) { deadlineHit = true; reportsSkipped++; return false }
       return userReport(w)

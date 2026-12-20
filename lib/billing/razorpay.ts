@@ -7,6 +7,8 @@
 // downgrades local state on a transient API failure.
 // ─────────────────────────────────────────────────────────────────
 import type { RazorpaySnapshot } from '@/lib/billing/webhook'
+import { evaluateFirstPayment, selectFirstPaymentId } from './first-payment.ts'
+import type { FirstPaymentQuery, FirstPaymentCheck, ProviderInvoice, PaymentLookup } from './first-payment.ts'
 
 const API_BASE = 'https://api.razorpay.com/v1'
 
@@ -275,4 +277,110 @@ export async function cancelSubscription(subscriptionId: string, atCycleEnd = tr
   } catch {
     return false
   }
+}
+
+// ── First-payment evidence (billing-safety follow-up 2026-12-19, workstream B) ──
+// READ-ONLY lookups used before a FIRST paid entitlement is granted (lib/billing/first-payment.ts).
+// Documented endpoints and fields only (Razorpay API; razorpay-node 2.9.6 type definitions):
+//   GET /v1/invoices?subscription_id=…&count=… → { entity: 'collection', count, items: invoice[] }
+//       invoice: id, status (draft|issued|partially_paid|paid|cancelled|expired|deleted),
+//       payment_id, amount_paid, currency, created_at, paid_at (+ subscription_id when present)
+//   GET /v1/payments/:id → payment: id, entity 'payment', status (created|authorized|captured|
+//       refunded|failed), captured, invoice_id, amount, currency, amount_refunded
+// Nothing here creates, captures, refunds or changes anything. Fail-closed: any error →
+// null / 'error' (the first grant then waits; it is never assumed).
+
+/** Page size of the invoice lookup (Razorpay's documented maximum `count`). */
+export const INVOICE_LOOKUP_PAGE_SIZE = 100
+
+/**
+ * The invoices of a subscription (server-side `subscription_id` filter, one page). null on any
+ * error or a malformed response; 'incomplete' when the page is full (more may exist — a first
+ * payment is then never decided from a partial list).
+ */
+export async function listSubscriptionInvoices(subscriptionId: string, opts: { deadlineAt?: number } = {}): Promise<ProviderInvoice[] | null | 'incomplete'> {
+  const auth = authHeader()
+  if (!auth || !subscriptionId) return null
+  if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return null
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/invoices?subscription_id=${encodeURIComponent(subscriptionId)}&count=${INVOICE_LOOKUP_PAGE_SIZE}`, {
+      headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
+    })
+  } catch {
+    return null
+  }
+  if (!res.ok) return null
+  let j: unknown
+  try { j = await res.json() } catch { return null }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null
+  const o = j as Record<string, unknown>
+  if (o.entity !== undefined && o.entity !== 'collection') return null
+  if (!Array.isArray(o.items) || o.items.length > INVOICE_LOOKUP_PAGE_SIZE) return null
+  if (o.count !== undefined && o.count !== o.items.length) return null
+  const items: ProviderInvoice[] = []
+  for (const it of o.items) {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return null
+    const r = it as Record<string, unknown>
+    const id = str(r.id)
+    if (!id) return null
+    if (r.entity !== undefined && r.entity !== 'invoice') return null
+    items.push({
+      id,
+      status: str(r.status),
+      subscriptionId: str(r.subscription_id),
+      paymentId: str(r.payment_id),
+      amountPaid: typeof r.amount_paid === 'number' && Number.isFinite(r.amount_paid) ? r.amount_paid : null,
+      currency: str(r.currency),
+      createdAt: numToMs(r.created_at),
+      paidAt: numToMs(r.paid_at),
+    })
+  }
+  return items.length === INVOICE_LOOKUP_PAGE_SIZE ? 'incomplete' : items
+}
+
+/** GET /v1/payments/:id → normalized payment, 'not_found' (404) or 'error'. */
+export async function fetchPaymentEntity(paymentId: string, opts: { deadlineAt?: number } = {}): Promise<PaymentLookup> {
+  const auth = authHeader()
+  if (!auth || !paymentId) return 'error'
+  if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return 'error'
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/payments/${encodeURIComponent(paymentId)}`, {
+      headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
+    })
+  } catch {
+    return 'error'
+  }
+  if (res.status === 404) return 'not_found'
+  if (!res.ok) return 'error'
+  let j: Record<string, unknown>
+  try { j = (await res.json()) as Record<string, unknown> } catch { return 'error' }
+  if (!j || typeof j !== 'object') return 'error'
+  const id = str(j.id)
+  if (!id) return 'error'
+  return {
+    id,
+    entity: str(j.entity),
+    status: str(j.status),
+    captured: typeof j.captured === 'boolean' ? j.captured : null,
+    invoiceId: str(j.invoice_id),
+    amount: typeof j.amount === 'number' && Number.isFinite(j.amount) ? j.amount : null,
+    currency: str(j.currency),
+    amountRefunded: typeof j.amount_refunded === 'number' && Number.isFinite(j.amount_refunded) ? j.amount_refunded : null,
+  }
+}
+
+/**
+ * Production FirstPaymentVerifier: subscription (identity + plan) → its invoices → the selected
+ * payment, decided by the PURE evaluateFirstPayment. At most three read-only GETs per call.
+ */
+export async function verifyFirstPaymentWithRazorpay(q: FirstPaymentQuery): Promise<FirstPaymentCheck> {
+  const o = q.deadlineAt != null ? { deadlineAt: q.deadlineAt } : {}
+  const snap = await fetchSubscriptionSnapshot(q.subscriptionId, o)
+  if (!snap) return evaluateFirstPayment(q, null, null, null, Date.now())
+  const invoices = await listSubscriptionInvoices(q.subscriptionId, o)
+  const pid = selectFirstPaymentId(q, invoices)
+  const payment = pid && Array.isArray(invoices) ? await fetchPaymentEntity(pid, o) : null
+  return evaluateFirstPayment(q, snap, invoices, payment, Date.now())
 }

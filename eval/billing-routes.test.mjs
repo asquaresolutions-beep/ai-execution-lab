@@ -13,6 +13,12 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 import { registerHooks } from 'node:module'
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now needs Razorpay to confirm the
+// first payment (lib/billing/first-payment.ts → GET /v1/invoices?subscription_id, GET /v1/payments/:id).
+// The fake Razorpay now also serves those two read endpoints (eval/shims/first-payment-fixtures.mjs); the
+// tests whose replacement Razorpay reports PAID now also record that paid invoice + captured payment.
+// No assertion changed.
+import { providerEvidence } from './shims/first-payment-fixtures.mjs'
 
 const SHIMS = {
   'next/server': new URL('./shims/next-server-shim.mjs', import.meta.url).href,
@@ -62,10 +68,11 @@ const NOW = Date.now()
 /** Synthetic Razorpay behind a mocked global fetch. */
 function razorpay() {
   const subs = new Map(); let seq = 0
-  const rz = { subs, calls: [], onPatch: null, onCancel: null }
+  const rz = { subs, calls: [], onPatch: null, onCancel: null, evidence: providerEvidence() }
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url); const method = init.method ?? 'GET'
     rz.calls.push(`${method} ${u.pathname}`)
+    const fx = rz.evidence.handle(url, method); if (fx) return fx // first-payment evidence reads
     const m = u.pathname.match(/^\/v1\/subscriptions(?:\/([^/]+))?(\/cancel)?$/)
     if (!m) return new Response('{}', { status: 404 })
     const [, id, isCancel] = m
@@ -329,6 +336,7 @@ test('cron (R4-2): an adoption followed by a failed read stays adopted, is audit
   const rz = razorpay()
   await s.set(SUBSCRIPTIONS, uid, activePro({ id: uid, accountId: uid, razorpaySubscriptionId: oldSid, cancelAtCycleEnd: true, replacementIntent: { operationId: 'op_syn_r42', state: 'awaiting_payment', razorpaySubscriptionId: newSid, shortUrl: null, razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', replacesSubscriptionId: oldSid, createdAt: NOW - 3600_000, updatedAt: NOW - 3600_000 } }))
   rz.subs.set(newSid, { id: newSid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid, op: 'op_syn_r42' }, current_start: sec(NOW - 60_000), current_end: sec(NOW + 30 * DAY) })
+  rz.evidence.pay(newSid, 49900, { at: NOW - 60_000 }) // CHANGED 2026-12-19: Razorpay's paid invoice + captured payment
   // the FIRST subscription read after the adoption commit fails (store blip)
   const commit = s.commitAtomic.bind(s), readV = s.getVersioned.bind(s); let armed = false, hits = 0
   s.commitAtomic = async (ws) => { const r = await commit(ws); if (r && ws.some((w) => w.collection === SUBSCRIPTIONS && w.data?.razorpaySubscriptionId === newSid)) armed = true; return r }
@@ -574,6 +582,7 @@ async function adoptableAccount(tag) {
   const rz = razorpay()
   await s.set(SUBSCRIPTIONS, uid, activePro({ id: uid, accountId: uid, razorpaySubscriptionId: oldSid, cancelAtCycleEnd: true, replacementIntent: { operationId: `op_syn_r55${tag}`, state: 'awaiting_payment', razorpaySubscriptionId: newSid, shortUrl: null, razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', replacesSubscriptionId: oldSid, createdAt: NOW - 3600_000, updatedAt: NOW - 3600_000 } }))
   rz.subs.set(newSid, { id: newSid, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 1, notes: { uid, op: `op_syn_r55${tag}` }, current_start: sec(NOW - 60_000), current_end: sec(NOW + 30 * DAY) })
+  rz.evidence.pay(newSid, 49900, { at: NOW - 60_000 }) // CHANGED 2026-12-19: Razorpay's paid invoice + captured payment
   return { s, rz, uid, oldSid, newSid, auditId: `billing-adopt:${uid}:${newSid}` }
 }
 const cronRun = () => cron.GET(new Request('http://local.test/api/cron/billing-reconcile', { headers: { authorization: 'Bearer synthetic-cron-secret' } }))

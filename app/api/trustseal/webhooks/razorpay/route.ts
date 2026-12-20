@@ -15,25 +15,29 @@
 //   • replayed (already-processed) events → ACK 200 no-op
 //   • price guard (2026-12-19): a payment whose currency is not INR, or whose amount contradicts
 //     the configured plan, resolves to no plan identity → no tier granted, review warning
-//     LIMIT (finding PAY-1): the guard runs only when the plan id is RESOLVED (a new or changed
-//     plan id). A record that already stores the paid tier with the same plan id (e.g. the pending
-//     record /subscribe writes) keeps that tier whatever the amount, and the daily cron (snapshots carry
-//     no amount) does not check prices. Fix proposed: verify the Razorpay plan's amount at checkout.
+//   • PAY-1 (2026-12-19): the payload's payment is also checked against the price of the tier the
+//     record would be GRANTED (incl. a stored tier kept for the same plan id); a refused first
+//     payment is held (paymentHold), so neither a later event nor the daily cron re-grants it
+//   • first-payment evidence (2026-12-19): a FIRST paid grant (never-paid record, or an adopted
+//     replacement) is made only on a first payment VERIFIED with Razorpay (read-only: subscription
+//     identity + plan, its paid invoice, the captured payment — exact price, INR). Not verifiable
+//     yet → no grant, durable firstPaymentPending + review warning, bounded retries (later events,
+//     daily cron). Payload amounts / ids alone never grant.
 //   • CR-3: the subscription transition and the ledger row (processed=true) commit
 //     in ONE atomic conditional commit (processSubscriptionEvent); concurrent
 //     deliveries re-read and re-decide instead of overwriting each other. If the
 //     bounded retries are exhausted NOTHING is written, the row stays unprocessed
 //     and we answer 500 so Razorpay redelivers.
 //
-// Writes happen ONLY via lib/billing/writer.ts. The only Razorpay call is a read-only
-// GET to confirm an ambiguous event (plan change / downgrade) against the provider.
+// Writes happen ONLY via lib/billing/writer.ts. Razorpay calls are read-only GETs: one to confirm
+// an ambiguous event (plan change / downgrade), and the first-payment verification above.
 // ─────────────────────────────────────────────────────────────────
 import { NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { getStore } from '@/lib/store/adapter'
 import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor, isReviewDecision } from '@/lib/billing/webhook'
 import { processSubscriptionEvent, markReviewReported } from '@/lib/billing/writer'
-import { fetchSubscriptionSnapshot } from '@/lib/billing/razorpay'
+import { fetchSubscriptionSnapshot, verifyFirstPaymentWithRazorpay } from '@/lib/billing/razorpay'
 import { priceCheckedResolver } from '@/lib/billing/plans'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
@@ -79,7 +83,7 @@ export async function POST(req: Request) {
     // e.g. noop:stale_subscription). A replay of a processed event is a duplicate.
     // CodeRabbit I6/I12: a plan change or an active → past_due/halted downgrade is confirmed
     // against Razorpay's current state first (read-only GET); stale events are not applied.
-    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, deferred, pendingReview, pendingReviews } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot, resolvePlan: priceCheckedResolver(event) })
+    const { duplicate, applied, previousStatus, nextStatus, decision, unmappedPlan, paymentMismatch, paymentUnverified, deferred, pendingReview, pendingReviews } = await processSubscriptionEvent(store, event, digest, { confirm: fetchSubscriptionSnapshot, resolvePlan: priceCheckedResolver(event), verifyFirstPayment: verifyFirstPaymentWithRazorpay })
     // CodeRabbit M14: a warning recorded with the original commit but never reported (lost
     // response → retry → duplicate) is reported now, exactly once.
     // CodeRabbit R4-3: EVERY pending reason is reported (a row can carry several — e.g. a reason that
@@ -118,14 +122,14 @@ export async function POST(req: Request) {
     // processes it first neither loses an unstored warning nor repeats a stored one.
     let reviewLost = false
     // the same reason the ledger marker records (`;review=<reason>`), so a redelivery deduplicates with it
-    const current = (decision && isReviewDecision(decision)) || unmappedPlan ? (unmappedPlan ? 'unmapped_plan' : String(decision)) : null
+    const current = paymentMismatch ? 'payment_mismatch' : paymentUnverified ? 'payment_unverified' : (decision && isReviewDecision(decision)) || unmappedPlan ? (unmappedPlan ? 'unmapped_plan' : String(decision)) : null
     // CodeRabbit R5-2: ONLY the reasons the committed ledger row still holds as NOT stored — this delivery's
     // own reason (added by the commit when new) and every reason carried from an earlier delivery (R4-3).
     // A reason already stored and marked is never reported again, so a store outage cannot turn an
     // already-recorded warning into a retry. `current` only words the message.
     const reasons = pendingReviews ?? []
     for (const reason of reasons) {
-      const reportId = await reportError('webhook.razorpay.review', new Error(reason !== current ? `${reason} (carried from an earlier delivery)` : unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
+      const reportId = await reportError('webhook.razorpay.review', new Error(reason !== current ? `${reason} (carried from an earlier delivery)` : paymentMismatch ? 'payment amount or currency does not match the plan price (no paid plan granted)' : paymentUnverified ? 'first payment not verified with Razorpay yet (no paid plan granted; retried by later events and the daily cron)' : unmappedPlan ? 'unmapped Razorpay plan id' : `subscription event refused: ${decision}`), {
         severity: 'warning',
         meta: { eventId: event.eventId, type: event.type, subscriptionId: event.subscriptionId, planId: event.planId, decision, review: reason, deferred: deferred === true },
         dedupeKey: reviewKey(event.eventId, reason),

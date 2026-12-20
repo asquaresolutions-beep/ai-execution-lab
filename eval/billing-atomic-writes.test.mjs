@@ -19,7 +19,14 @@ import { registerHooks } from 'node:module'
 // `next/server` → minimal shim (see eval/shims/next-server-shim.mjs for why). Registered
 // after eval/hooks.mjs, so it runs first and only intercepts this one specifier.
 const SHIM = new URL('./shims/next-server-shim.mjs', import.meta.url).href
-registerHooks({ resolve(specifier, context, nextResolve) { return specifier === 'next/server' ? { url: SHIM, shortCircuit: true } : nextResolve(specifier, context) } })
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now needs Razorpay to confirm the
+// first payment (lib/billing/first-payment.ts → GET /v1/invoices?subscription_id, GET /v1/payments/:id).
+// This suite runs the real route with NO Razorpay (no keys: confirmation skipped, as before), so the real
+// verifier would refuse every first grant. `@/lib/billing/razorpay` → the real module with only the verifier
+// replaced by the explicit fixture "Razorpay confirms the first payment" (eval/shims/razorpay-first-payment-confirmed-shim.mjs).
+// No assertion changed.
+const RZP_SHIM = new URL('./shims/razorpay-first-payment-confirmed-shim.mjs', import.meta.url).href
+registerHooks({ resolve(specifier, context, nextResolve) { return specifier === 'next/server' ? { url: SHIM, shortCircuit: true } : specifier === '@/lib/billing/razorpay' ? { url: RZP_SHIM, shortCircuit: true } : nextResolve(specifier, context) } })
 
 // CodeRabbit 8cd2e60 M1: never read or write a developer's STORE_FILE from this suite.
 delete process.env.STORE_FILE

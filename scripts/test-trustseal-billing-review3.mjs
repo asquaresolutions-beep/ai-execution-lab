@@ -7,12 +7,23 @@
 import fs from 'node:fs'
 import { makeFakeStore, yieldTicks, barrier } from './lib/billing-test-store.mjs'
 import { parseRazorpayEvent, isReviewDecision, REPLACEMENT_TTL_MS } from '../lib/billing/webhook.ts'
-import { processSubscriptionEvent, createPendingSubscription, casMutateSubscription } from '../lib/billing/writer.ts'
-import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
-import { runReactivation } from '../lib/billing/reactivation.ts'
-import { runCheckout } from '../lib/billing/checkout.ts'
+import { processSubscriptionEvent as processSubscriptionEvent0, createPendingSubscription, casMutateSubscription } from '../lib/billing/writer.ts'
+import { reconcileAccount as reconcileAccount0, reconcileDue as reconcileDue0 } from '../lib/billing/reconcile.ts'
+import { runReactivation as runReactivation0 } from '../lib/billing/reactivation.ts'
+import { runCheckout as runCheckout0 } from '../lib/billing/checkout.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
 import { RetryableStoreError } from '../lib/store/conditional-commit.ts'
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now requires a first payment
+// verified with Razorpay (lib/billing/first-payment.ts). This suite tests other properties on
+// customers who DID pay, so its billing entry points get the fixture verifier
+// (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
+// Refusals decided before verification are unaffected; every assertion is unchanged.
+import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
+const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { verifyFirstPayment: FP_VERIFIED, ...o })
+const reconcileAccount = (s, f, u, n, r, retry, p = {}) => reconcileAccount0(s, f, u, n, r, retry, { verifyFirstPayment: FP_VERIFIED, ...p })
+const reconcileDue = (s, f, o = {}) => reconcileDue0(s, f, { verifyFirstPayment: FP_VERIFIED, ...o })
+const runReactivation = (s, u, p) => runReactivation0(s, u, { verifyFirstPayment: FP_VERIFIED, ...p })
+const runCheckout = (s, r, p) => runCheckout0(s, r, { verifyFirstPayment: FP_VERIFIED, ...p })
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }

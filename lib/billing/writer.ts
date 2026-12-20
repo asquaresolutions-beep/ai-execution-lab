@@ -28,7 +28,9 @@ import { retireUnpaidCheckout } from './retirement.ts'
 import type { RetirementPorts } from './retirement.ts'
 import type { NormalizedSubEvent, PlanResolver, EventDecision, RazorpaySnapshot } from './webhook.ts'
 import type { ReplacementIntent } from './model.ts'
-import { envPlanResolver } from './plans.ts'
+import { envPlanResolver, priceCheckedResolver } from './plans.ts'
+import { gateFirstPayment, applyFirstPaymentGate, isFirstPaidGrant, firstPaymentMemoKey, refuseHeld } from './first-payment.ts'
+import type { FirstPaymentVerifier, FirstPaymentCheck, GateResult } from './first-payment.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, adoptionAuditId, deriveEntitlement } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
@@ -455,6 +457,35 @@ export interface ApplyResult {
   decision?: EventDecision
   /** Applied, but the plan id has no configured identity → tier set to 'free'. */
   unmappedPlan?: boolean
+  /** PAY-1: applied without a paid tier because the payment contradicted the plan's price. */
+  paymentMismatch?: boolean
+  /**
+   * First-payment evidence: a first paid grant was REFUSED because the first payment could not
+   * be verified with Razorpay yet (kept unpaid; firstPaymentPending; retried, bounded).
+   */
+  paymentUnverified?: boolean
+}
+
+/**
+ * PURE: fold a first-payment gate result into a decision. A refused grant still commits (the
+ * record is kept unpaid / held and the review note is durable); a verified grant commits the
+ * evidence with it.
+ */
+function withGate(d: { decision: EventDecision; next: Subscription | null; result: ApplyResult }, current: Subscription | null, g: GateResult): { decision: EventDecision; next: Subscription | null; result: ApplyResult } {
+  if (g.outcome === 'not_first') return d
+  const next = g.next
+  return {
+    decision: d.decision,
+    next,
+    result: {
+      ...d.result,
+      applied: true,
+      previousStatus: current?.status ?? 'none',
+      nextStatus: next.status,
+      paymentMismatch: g.outcome === 'mismatch' || d.result.paymentMismatch || undefined,
+      paymentUnverified: g.outcome === 'pending' || g.outcome === 'exhausted' || undefined,
+    },
+  }
 }
 
 export interface ProcessResult extends ApplyResult {
@@ -610,7 +641,7 @@ function decide(current: Subscription | null, event: NormalizedSubEvent, resolve
     ? { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none', decision }
     : !changed
       ? { applied: false, previousStatus: current!.status, nextStatus: current!.status, decision }
-      : { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status, decision, unmappedPlan: unmappedPlan || undefined }
+      : { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status, decision, unmappedPlan: unmappedPlan || undefined, paymentMismatch: next.lastPaymentReview?.eventId === event.eventId || undefined }
   return { decision, next: changed ? next : null, result }
 }
 
@@ -629,11 +660,30 @@ export async function applyAndUpsert(
   event: NormalizedSubEvent,
   resolvePlan: PlanResolver = envPlanResolver,
   retry: RetryOptions = {},
+  /** First-payment evidence: without it a FIRST paid grant is never made here (fail-closed). */
+  verifyFirstPayment?: FirstPaymentVerifier,
 ): Promise<ApplyResult> {
   const uid = event.uid
   if (!uid) return { applied: false, previousStatus: 'none', nextStatus: 'none', decision: classifyEvent(null, event) }
+  requireAtomic(store)
+  // The conditional mutate below is synchronous, so a first payment is verified BEFORE it (on a
+  // fresh read) and the result is looked up per attempt. If the attempt's fresh state needs a
+  // check that was not made, the grant is refused (fail-closed), never assumed.
+  const memo = new Map<string, FirstPaymentCheck>()
+  const refs = { paymentId: event.paymentId, invoiceId: event.invoiceId }
+  if (verifyFirstPayment) {
+    const pre = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
+    const d0 = decide(pre, event, resolvePlan)
+    if (d0.next && isFirstPaidGrant(pre, d0.next)) await gateFirstPayment(pre, d0.next, { verify: verifyFirstPayment, now: event.createdAt, eventId: event.eventId, refs, memo })
+  }
   const { result } = await casMutateSubscription<ApplyResult>(store, uid, (current) => {
-    const d = decide(current, event, resolvePlan) // runs on this attempt's FRESH record
+    let d = decide(current, event, resolvePlan) // runs on this attempt's FRESH record
+    if (d.next && isFirstPaidGrant(current, d.next)) {
+      const check = d.next.razorpaySubscriptionId ? memo.get(firstPaymentMemoKey(d.next.razorpaySubscriptionId, refs)) ?? null : null
+      d = withGate(d, current, current && current.paymentHold?.subscriptionId === d.next.razorpaySubscriptionId
+        ? refuseHeld(current, d.next, event.createdAt)
+        : applyFirstPaymentGate(current, d.next, check, { now: event.createdAt, eventId: event.eventId, attempted: !!check }))
+    }
     return { next: d.next, result: d.result }
   }, retry)
   return result
@@ -660,11 +710,18 @@ export async function processSubscriptionEvent(
     retry?: RetryOptions
     /** Read Razorpay's current snapshot to confirm a plan change / downgrade (CodeRabbit I6/I12). */
     confirm?: (subscriptionId: string) => Promise<RazorpaySnapshot | null>
+    /**
+     * First-payment evidence (lib/billing/first-payment.ts): verifies a FIRST payment with Razorpay
+     * before a first paid grant. Absent → no first paid grant is ever made (fail-closed).
+     */
+    verifyFirstPayment?: FirstPaymentVerifier
   } = {},
 ): Promise<ProcessResult> {
   requireAtomic(store)
   const resolvePlan = opts.resolvePlan ?? envPlanResolver
   const now = opts.now ?? Date.now
+  // one provider verification per subscription for all conflict retries of this delivery
+  const memo = new Map<string, FirstPaymentCheck>()
   const receipt = await ensureReceipt(store, event, payloadDigest, opts.retry)
   if (receipt.processed) {
     const pendingReviews = pendingReviewsOf(receipt.result)
@@ -696,6 +753,16 @@ export async function processSubscriptionEvent(
         d = { decision: 'stale_vs_provider', next: null, result: { applied: false, previousStatus: current.status, nextStatus: current.status, decision: 'stale_vs_provider' } }
       }
     }
+    // First-payment evidence: a FIRST paid grant (a never-paid record, or an adopted replacement)
+    // needs a verified first payment of THAT subscription (paid invoice + captured payment, exact
+    // price, INR, this account and plan). Webhook payment / invoice ids only select what is verified.
+    if (uid && d.next && isFirstPaidGrant(current, d.next)) {
+      const g = await gateFirstPayment(current, d.next, {
+        verify: opts.verifyFirstPayment, now: now(), eventId: event.eventId,
+        refs: { paymentId: event.paymentId, invoiceId: event.invoiceId }, memo,
+      })
+      d = withGate(d, current, g)
+    }
 
     const writes: AtomicWrite[] = []
     if (uid && d.next) {
@@ -712,7 +779,7 @@ export async function processSubscriptionEvent(
     // CodeRabbit R4-3: every reason an EARLIER processing of this row recorded is CARRIED (with its
     // stored / not-stored state), so a warning that was never stored survives a replay or a
     // redelivery that reaches a different decision; a new reason is added, never substituted.
-    const review = d.result.unmappedPlan ? 'unmapped_plan' : isReviewDecision(d.decision) ? d.decision : null
+    const review = d.result.paymentMismatch ? 'payment_mismatch' : d.result.paymentUnverified ? 'payment_unverified' : d.result.unmappedPlan ? 'unmapped_plan' : isReviewDecision(d.decision) ? d.decision : null
     const carried = reviewMarkersOf(led.data.result).markers
     const markers = review && !carried.some((m) => m.reason === review) ? [...carried, { reason: review, reported: false }] : carried
     const pendingReviews = markers.filter((m) => !m.reported).map((m) => m.reason)
@@ -728,7 +795,8 @@ export async function processSubscriptionEvent(
     writes.push({ collection: BILLING_EVENTS, id: event.eventId, data: ledgerPatch, mask: Object.keys(ledgerPatch), precondition: { version: led.version } })
     // CodeRabbit R4-2: an adoption by its own webhook is audited IN the same commit (durable with
     // it, deterministic id → never duplicated by a redelivery, a replay or the reconcile cron).
-    if (uid && d.next && d.decision === 'adopt_replacement') {
+    // PAY-1: a replacement refused for its payment is not adopted → no adoption audit entry.
+    if (uid && d.next && d.decision === 'adopt_replacement' && d.next.razorpaySubscriptionId === event.subscriptionId) {
       const from = current?.status ?? 'none'
       writes.push(...await adoptionAuditWrites(store, {
         uid, subscriptionId: event.subscriptionId, at: now(),
@@ -767,6 +835,8 @@ export async function processDeferredEvents(
     confirm?: (subscriptionId: string) => Promise<RazorpaySnapshot | null>
     /** Durable, idempotent store of review warnings (CodeRabbit R4-3); production: storeReviewWarning. */
     report?: ReviewReporter
+    /** Same first-payment verification as live webhooks (absent → no first paid grant). */
+    verifyFirstPayment?: FirstPaymentVerifier
   } = {},
 ): Promise<{ reprocessed: number; applied: number; stillDeferred: number; failed: number; reviewsReported: number; reviewsUnreported: number }> {
   const rows = await store.query<BillingEvent>(BILLING_EVENTS, { where: [{ field: 'subscriptionId', op: '==', value: subscriptionId }] })
@@ -794,7 +864,9 @@ export async function processDeferredEvents(
     // and is retried by the next reconcile run (which replays the stored subscription's rows).
     let r: ProcessResult
     try {
-      r = await processSubscriptionEvent(store, row.normalized as unknown as NormalizedSubEvent, row.payloadDigest, opts)
+      const ev = row.normalized as unknown as NormalizedSubEvent
+      // PAY-1: a replayed payment is price-checked exactly like a live webhook delivery.
+      r = await processSubscriptionEvent(store, ev, row.payloadDigest, { ...opts, resolvePlan: priceCheckedResolver(ev, opts.resolvePlan ?? envPlanResolver) })
     } catch {
       failed++
       continue

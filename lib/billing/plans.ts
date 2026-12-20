@@ -85,23 +85,41 @@ export function isRazorpayConfigured(keyId: string | undefined | null): boolean 
  *  - subscription.charged: 0 < amount ≤ plan price (an immediate Pro → Business change
  *    charges a prorated amount, never more than the full price);
  *  - events without payment evidence (amount null) are resolved as before.
- * LIMIT (finding PAY-1): this is consulted only when a plan id is resolved. A stored paid tier
- * with the same plan id is kept by resolvePlanIdentity rules 1/2 without calling it, so an
- * underpaid FIRST activation of a /subscribe-created record is not caught here.
+ * PAY-1: the resolver also carries `paymentMatches`, which applyTransition applies to the tier it
+ * would grant when resolvePlanIdentity keeps a stored tier (rules 1/2) without calling the resolver.
  */
 export function priceCheckedResolver(
   event: { type: string; amount: number | null; currency: string | null },
   base: (planId: string) => PlanIdentity | null = envPlanResolver,
-): (planId: string) => PlanIdentity | null {
-  return (planId: string) => {
+): ((planId: string) => PlanIdentity | null) & { paymentMatches: (identity: PlanIdentity, firstPayment: boolean) => boolean } {
+  const resolver = (planId: string) => {
     const id = base(planId)
     if (!id) return null
-    if (event.currency != null && event.currency !== 'INR') return null
-    if (event.amount == null) return id
-    const opt = planOption(id.interval, id.tier)
-    if (!opt) return null
-    if (!Number.isInteger(event.amount) || event.amount <= 0) return null
-    if (event.type === 'subscription.activated') return event.amount === opt.amountPaise ? id : null
-    return event.amount <= opt.amountPaise ? id : null
+    return paymentMatchesPlan(event, id, false) ? id : null
   }
+  // PAY-1: the same rule, applied by the state machine to the tier it would actually grant
+  // (also a stored tier kept for the same plan id), with the first payment held to the exact price.
+  return Object.assign(resolver, { paymentMatches: (identity: PlanIdentity, firstPayment: boolean) => paymentMatchesPlan(event, identity, firstPayment) })
+}
+
+/**
+ * PURE (PAY-1): does the payment of an event match the catalog price of `identity`?
+ *  - currency, when present, must be INR;
+ *  - no amount in the payload → nothing more to compare (currency only);
+ *  - amount must be a positive integer (paise);
+ *  - subscription.activated, or the FIRST payment of a never-paid record: exactly the price;
+ *  - any later charge: 0 < amount ≤ price (a Pro → Business change charges a prorated amount).
+ */
+export function paymentMatchesPlan(
+  event: { type: string; amount: number | null; currency: string | null },
+  identity: PlanIdentity,
+  firstPayment: boolean,
+): boolean {
+  if (event.currency != null && event.currency !== 'INR') return false
+  if (event.amount == null) return true
+  const opt = planOption(identity.interval, identity.tier)
+  if (!opt) return false
+  if (!Number.isInteger(event.amount) || event.amount <= 0) return false
+  if (firstPayment || event.type === 'subscription.activated') return event.amount === opt.amountPaise
+  return event.amount <= opt.amountPaise
 }

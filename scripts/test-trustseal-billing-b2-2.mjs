@@ -6,7 +6,7 @@
 // contract; `next build` is the integration proof.
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-b2-2.mjs
 import fs from 'node:fs'
-import { persistEventOnce, applyAndUpsert, markProcessed, processSubscriptionEvent } from '../lib/billing/writer.ts'
+import { persistEventOnce, applyAndUpsert as applyAndUpsert0, markProcessed, processSubscriptionEvent as processSubscriptionEvent0 } from '../lib/billing/writer.ts'
 import { parseRazorpayEvent, auditActionFor } from '../lib/billing/webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
 
@@ -21,6 +21,14 @@ const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 // (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
 // versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
 import { makeFakeStore } from "./lib/billing-test-store.mjs"
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now requires a first payment
+// verified with Razorpay (lib/billing/first-payment.ts). This suite tests other properties on
+// customers who DID pay, so its billing entry points get the fixture verifier
+// (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
+// Refusals decided before verification are unaffected; every assertion is unchanged.
+import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
+const applyAndUpsert = (s, e, r, retry, v = FP_VERIFIED) => applyAndUpsert0(s, e, r, retry, v)
+const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { verifyFirstPayment: FP_VERIFIED, ...o })
 const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000

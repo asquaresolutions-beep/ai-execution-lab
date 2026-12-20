@@ -21,7 +21,7 @@ import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
 import { billingRateLimited } from '@/lib/billing/route-limit'
 import { getStore } from '@/lib/store/adapter'
-import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
+import { createSubscription, fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription, verifyFirstPaymentWithRazorpay } from '@/lib/billing/razorpay'
 import { isRazorpayConfigured } from '@/lib/billing/plans'
 import { runReactivation } from '@/lib/billing/reactivation'
 import { reportError } from '@/lib/observability/errors'
@@ -53,6 +53,8 @@ export async function POST(req: Request) {
     now: () => Date.now(),
     // CodeRabbit R4-3: review warnings of replayed deferred events are stored durably (then marked)
     report: storeReviewWarning,
+    // first-payment evidence: a replacement is adopted only on a provider-verified first payment
+    verifyFirstPayment: verifyFirstPaymentWithRazorpay,
   })
   // CodeRabbit R3-3 / R3-4: e.g. a deferred-event replay that could not complete after a
   // successful attach / adoption (the success stands; rows stay deferred for the daily reconcile)

@@ -5,10 +5,17 @@
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-price-guard.mjs
 import fs from 'node:fs'
 import { parseRazorpayEvent } from '../lib/billing/webhook.ts'
-import { processSubscriptionEvent, createPendingSubscription } from '../lib/billing/writer.ts'
+import { processSubscriptionEvent as processSubscriptionEvent0, createPendingSubscription } from '../lib/billing/writer.ts'
 import { planIdentityForRazorpayPlanId, priceCheckedResolver } from '../lib/billing/plans.ts'
 import { deriveEntitlement, SUBSCRIPTIONS } from '../lib/billing/model.ts'
 import { makeFakeStore } from './lib/billing-test-store.mjs'
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now requires a first payment
+// verified with Razorpay (lib/billing/first-payment.ts). This suite tests other properties on
+// customers who DID pay, so its billing entry points get the fixture verifier
+// (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
+// Refusals decided before verification are unaffected; every assertion is unchanged.
+import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
+const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { verifyFirstPayment: FP_VERIFIED, ...o })
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -69,7 +76,9 @@ const doc = async (s, uid = 'user_P') => (await s.get(SUBSCRIPTIONS, uid))?.data
 {
   const route = fs.readFileSync(new URL('../app/api/trustseal/webhooks/razorpay/route.ts', import.meta.url), 'utf8')
   ok('route: imports priceCheckedResolver', /import \{ priceCheckedResolver \} from '@\/lib\/billing\/plans'/.test(route))
-  ok('route: passes the guard to processSubscriptionEvent', /processSubscriptionEvent\(store, event, digest, \{ confirm: fetchSubscriptionSnapshot, resolvePlan: priceCheckedResolver\(event\) \}\)/.test(route))
+  // CHANGED 2026-12-19 (first-payment evidence): the call now also passes the first-payment verifier;
+  // the price guard and provider confirmation are still required verbatim, and so is the verifier.
+  ok('route: passes the guard to processSubscriptionEvent', /processSubscriptionEvent\(store, event, digest, \{ confirm: fetchSubscriptionSnapshot, resolvePlan: priceCheckedResolver\(event\), verifyFirstPayment: verifyFirstPaymentWithRazorpay \}\)/.test(route))
   ok('route: signature still verified before parsing', route.indexOf('verifyRazorpaySignature(rawBody') < route.indexOf('JSON.parse(rawBody)'))
 }
 

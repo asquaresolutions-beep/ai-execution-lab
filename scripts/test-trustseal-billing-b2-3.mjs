@@ -8,7 +8,7 @@
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-b2-3.mjs
 import fs from 'node:fs'
 import { reconcileSubscription, mapRazorpayStatus, parseRazorpayEvent } from '../lib/billing/webhook.ts'
-import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
+import { reconcileAccount as reconcileAccount0, reconcileDue as reconcileDue0 } from '../lib/billing/reconcile.ts'
 import { deriveEntitlement, SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
 
 let pass = 0, fail = 0
@@ -21,6 +21,14 @@ const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 // (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
 // versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
 import { makeFakeStore } from "./lib/billing-test-store.mjs"
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now requires a first payment
+// verified with Razorpay (lib/billing/first-payment.ts). This suite tests other properties on
+// customers who DID pay, so its billing entry points get the fixture verifier
+// (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
+// Refusals decided before verification are unaffected; every assertion is unchanged.
+import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
+const reconcileAccount = (s, f, u, n, r, retry, p = {}) => reconcileAccount0(s, f, u, n, r, retry, { verifyFirstPayment: FP_VERIFIED, ...p })
+const reconcileDue = (s, f, o = {}) => reconcileDue0(s, f, { verifyFirstPayment: FP_VERIFIED, ...o })
 const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000_000 // ms

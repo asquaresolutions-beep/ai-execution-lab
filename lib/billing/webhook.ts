@@ -201,7 +201,16 @@ function skeleton(uid: string, subscriptionId: string): Subscription {
  * unknown / unconfigured. Production injects plans.envPlanResolver; the default
  * here knows NO plans, so an unconfigured caller can never grant a paid tier.
  */
-export type PlanResolver = (planId: string) => PlanIdentity | null
+export type PlanResolver = ((planId: string) => PlanIdentity | null) & {
+  /**
+   * PAY-1: optional payment check for the ONE event this resolver was built for
+   * (plans.priceCheckedResolver). Called with the tier + interval the record would be
+   * granted, whichever way it was resolved (stored tier kept, configured plan id, or an
+   * adopted replacement). `firstPayment` = the record had never been confirmed paid.
+   * false → the payment contradicts the plan: no paid state is granted (paymentHold).
+   */
+  paymentMatches?: (identity: PlanIdentity, firstPayment: boolean) => boolean
+}
 const NO_PLANS: PlanResolver = () => null
 
 export interface ResolvedPlan {
@@ -340,6 +349,11 @@ export function neverPaidRecord(record: Subscription | null | undefined): boolea
 /** Statuses deriveEntitlement grants on (with a period): never entered without payment evidence. */
 const PAID_STATES: ReadonlySet<SubscriptionStatus> = new Set(['active', 'past_due', 'halted'])
 
+/** PURE: is `status` one deriveEntitlement grants a paid tier on (with a period)? */
+export function isPaidState(status: SubscriptionStatus): boolean {
+  return PAID_STATES.has(status)
+}
+
 /**
  * PURE (CodeRabbit R3-1): keep a never-paid record unpaid when the event / snapshot applied to it
  * carries no payment evidence. Its status never moves into a paid state (it keeps the status it
@@ -348,7 +362,7 @@ const PAID_STATES: ReadonlySet<SubscriptionStatus> = new Set(['active', 'past_du
  * nor the cancelled / halted "rest of the paid period" can ever grant access. Records that were
  * paid before are never passed here (their behaviour is unchanged).
  */
-function holdUnpaid(prevStatus: SubscriptionStatus, next: Subscription): Subscription {
+export function holdUnpaid(prevStatus: SubscriptionStatus, next: Subscription): Subscription {
   return {
     ...next,
     status: PAID_STATES.has(next.status) ? prevStatus : next.status,
@@ -377,6 +391,38 @@ function keepUnpaidEvidence(prev: Subscription, next: Subscription): Subscriptio
     currentEnd: prev.currentEnd,
     cancelAtCycleEnd: prev.cancelAtCycleEnd,
   }
+}
+
+/**
+ * PURE (PAY-1): would this activation / charge grant a paid tier whose price its own payment
+ * contradicts? Only consulted when the resolver carries a payment check (the webhook path) and
+ * the event carries payment data. Pure: the check itself is injected.
+ */
+function paymentContradictsGrant(current: Subscription | null, event: NormalizedSubEvent, granted: Subscription, resolvePlan: PlanResolver): boolean {
+  if (!resolvePlan.paymentMatches || !ACTIVATION.has(event.type)) return false
+  if (event.amount == null && event.currency == null) return false // no payment data in this payload
+  if (!isPaidTier(granted.plan) || !PAID_STATES.has(granted.status)) return false // grants nothing anyway
+  if (!granted.interval) return true // fail closed: no catalog price to compare with
+  return !resolvePlan.paymentMatches({ tier: granted.plan, interval: granted.interval }, neverPaidRecord(current))
+}
+
+/** PURE (PAY-1): the payment facts recorded with a refusal (for review; never a secret). */
+function paymentNote(event: NormalizedSubEvent) {
+  return { subscriptionId: event.subscriptionId, eventId: event.eventId, amount: event.amount, currency: event.currency, at: event.createdAt }
+}
+
+/**
+ * PURE (PAY-1): refuse the grant and record why.
+ *  - FIRST payment of a never-paid record: no paid state, no paid period, and a durable
+ *    paymentHold on that subscription (deriveEntitlement then grants nothing for it, so a later
+ *    snapshot-based heal cannot re-grant it).
+ *  - charge of a record that was already paid: the paid state and period it ALREADY had are
+ *    kept (not extended, not revoked); flagged for review, no hold.
+ */
+function refuseForPayment(current: Subscription | null, event: NormalizedSubEvent, granted: Subscription): Subscription {
+  const note = paymentNote(event)
+  if (neverPaidRecord(current)) return { ...holdUnpaid(current?.status ?? 'created', granted), paymentHold: note, lastPaymentReview: note }
+  return { ...keepUnpaidEvidence(current as Subscription, granted), lastPaymentReview: note }
 }
 
 /** PURE: has this account explicitly moved away from subscription `id`? */
@@ -611,7 +657,7 @@ export function applyTransition(
 
   if (current && decision === 'adopt_replacement') {
     const intent = current.replacementIntent as ReplacementIntent
-    return adoptReplacement(current, intent, {
+    const adopted = adoptReplacement(current, intent, {
       subscriptionId: event.subscriptionId,
       status: STATUS_BY_EVENT[event.type] ?? 'active',
       currentStart: event.currentStart,
@@ -621,6 +667,14 @@ export function applyTransition(
       lastEventAt: event.createdAt,
       at: event.createdAt,
     })
+    // PAY-1: the replacement's FIRST payment must match its catalog price. On a mismatch it is NOT
+    // adopted: the record keeps the subscription (and paid period) it had, and the replacement is
+    // held, so no later heal can adopt it into a paid tier.
+    if (paymentContradictsGrant(null, event, adopted, resolvePlan)) {
+      const note = paymentNote(event)
+      return { ...current, paymentHold: note, lastPaymentReview: note, updatedAt: event.createdAt }
+    }
+    return adopted
   }
   if (current && decision === 'correlate_replacement') {
     const intent = current.replacementIntent as ReplacementIntent
@@ -678,11 +732,14 @@ export function applyTransition(
   const held = neverPaidRecord(current) && !eventShowsPayment(event) ? holdUnpaid(current?.status ?? 'created', next)
     : current && explicitlyUnpaid(event) ? keepUnpaidEvidence(current, next)
       : next
+  // PAY-1: the payment of an activation / charge must match the price of the tier it would grant,
+  // also when the stored tier is kept (same plan id, resolvePlanIdentity rules 1/2).
+  const out = paymentContradictsGrant(current, event, held, resolvePlan) ? refuseForPayment(current, event, held) : held
 
-  held.lastEventId = event.eventId
-  held.lastEventAt = event.createdAt
-  held.updatedAt = event.createdAt
-  return held
+  out.lastEventId = event.eventId
+  out.lastEventAt = event.createdAt
+  out.updatedAt = event.createdAt
+  return out
 }
 
 // ── Reconciliation (snapshot-based healing) ───────────────────────
@@ -807,7 +864,7 @@ export function reconcileSubscription(
 // ── Replacement recovery from a Razorpay snapshot (CR-2) ──────────
 export type ReplacementDecision =
   | { kind: 'adopt'; next: Subscription }
-  | { kind: 'wait'; reason: 'not_paid_yet' | 'charge_pending' | 'unknown_status' | 'halted_unpaid' }
+  | { kind: 'wait'; reason: 'not_paid_yet' | 'charge_pending' | 'unknown_status' | 'halted_unpaid' | 'payment_hold' }
   /** Ended at Razorpay (cancelled/expired/completed) and unpaid: provider-confirmed, retire locally. */
   | { kind: 'abandon'; next: Subscription; reason: 'ended_unpaid' }
   /**
@@ -842,6 +899,8 @@ export function reconcileReplacement(local: Subscription, snap: RazorpaySnapshot
   if (snap.planId !== intent.razorpayPlanId) return { kind: 'mismatch', reason: 'plan' }
 
   const paid = typeof snap.paidCount === 'number' ? snap.paidCount >= 1 : snap.status === 'active'
+  // PAY-1: its first payment contradicted the plan price → never adopted from a snapshot (no amount there).
+  if (paid && local.paymentHold?.subscriptionId === intent.razorpaySubscriptionId) return { kind: 'wait', reason: 'payment_hold' }
   if (paid) {
     const mapped = mapRazorpayStatus(snap.status)
     if (!mapped || mapped === 'created') return { kind: 'wait', reason: 'unknown_status' }

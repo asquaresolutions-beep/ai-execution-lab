@@ -68,6 +68,54 @@ export interface Subscription {
   replacementIntent?: ReplacementIntent | null
   /** Subscriptions this record has moved away from — their events can never take over again. */
   supersededSubscriptions?: SupersededSubscription[]
+  // ── PAY-1 (optional; absent on older records) ──
+  /**
+   * A payment of `subscriptionId` contradicted its plan's catalog price or currency. While it
+   * names the stored subscription, deriveEntitlement grants NO paid tier, whatever any later
+   * event or reconcile snapshot sets. Cleared only by a reviewed manual correction.
+   */
+  paymentHold?: PaymentNote | null
+  /** PAY-1: the last payment refused for a price / currency mismatch (review trail; grants nothing by itself). */
+  lastPaymentReview?: PaymentNote | null
+  // ── First-payment evidence (optional; absent on older records) ──
+  /**
+   * The provider-verified FIRST payment of `subscriptionId` (lib/billing/first-payment.ts):
+   * a paid invoice of that subscription and its captured payment, at the plan's exact price,
+   * in INR. Recorded when the first paid entitlement is granted; a first paid entitlement is
+   * never granted without it.
+   */
+  firstPaymentVerified?: FirstPaymentEvidence | null
+  /**
+   * A first payment of `subscriptionId` that could not be verified yet (invoice / payment not
+   * available, lookup failed). While it names the stored subscription, deriveEntitlement grants
+   * NO paid tier. Retried a bounded number of times (FIRST_PAYMENT_MAX_ATTEMPTS / window).
+   */
+  firstPaymentPending?: FirstPaymentPending | null
+}
+
+/** PAY-1: facts of a refused payment (ids, amount in paise, currency, event time). */
+export interface PaymentNote { subscriptionId: string; eventId: string; amount: number | null; currency: string | null; at: number }
+
+/** Provider-verified first payment (ids from Razorpay; amount in paise). */
+export interface FirstPaymentEvidence {
+  subscriptionId: string
+  invoiceId: string
+  paymentId: string
+  amount: number
+  currency: 'INR'
+  planId: string
+  verifiedAt: number
+}
+
+/** A first payment awaiting verification (no paid tier meanwhile). */
+export interface FirstPaymentPending {
+  subscriptionId: string
+  /** Why it is not verified yet (e.g. invoice_missing, payment_not_captured, lookup_failed). */
+  reason: string
+  /** Provider verification attempts made so far (bounded). */
+  attempts: number
+  firstAt: number
+  lastAt: number
 }
 
 /**
@@ -230,6 +278,11 @@ function paidEntitlement(plan: 'pro' | 'business', status: SubscriptionStatus, c
 export function deriveEntitlement(sub: Subscription | null | undefined, now: number): Entitlement {
   const plan = sub?.plan
   if (!sub || (plan !== 'pro' && plan !== 'business')) return freeEntitlement(sub?.status ?? 'none')
+  // PAY-1: a payment of the stored subscription contradicted its price → no paid tier.
+  if (sub.paymentHold && sub.paymentHold.subscriptionId === sub.razorpaySubscriptionId) return freeEntitlement(sub.status)
+  // First-payment evidence: a first payment of the stored subscription still awaiting
+  // verification grants nothing (defence in depth: such a record is also kept unpaid).
+  if (sub.firstPaymentPending && sub.firstPaymentPending.subscriptionId === sub.razorpaySubscriptionId) return freeEntitlement(sub.status)
 
   const end = sub.currentEnd
   if (typeof end !== 'number') return freeEntitlement(sub.status) // fail-closed: no period boundary

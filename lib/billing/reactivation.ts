@@ -27,6 +27,7 @@ import type { Subscription } from './model.ts'
 import type { RazorpaySnapshot } from './webhook.ts'
 import { beginReplacementIntent, attachReplacementSubscription, replayDeferredEvents, replayReview } from './writer.ts'
 import type { RetryOptions, ReviewReporter } from './writer.ts'
+import type { FirstPaymentVerifier } from './first-payment.ts'
 import { reconcileReplacementIntent } from './reconcile.ts'
 import { checkoutExpireBy } from './razorpay.ts'
 import type { FindResult } from './reconcile.ts'
@@ -44,6 +45,8 @@ export interface ReactivationPorts {
   retry?: RetryOptions
   /** Durable store of review warnings of replayed deferred rows (CodeRabbit R4-3). */
   report?: ReviewReporter
+  /** First-payment verification (lib/billing/first-payment.ts): absent → a replacement is never adopted from a snapshot here. */
+  verifyFirstPayment?: FirstPaymentVerifier
 }
 
 export interface ReactivationResponse {
@@ -55,7 +58,7 @@ export interface ReactivationResponse {
 
 /** Resolve an EXISTING intent. Returns a response, or null when it ended and a new one may be created. */
 async function resumeIntent(store: DocumentStore, uid: string, ports: ReactivationPorts, now: number): Promise<ReactivationResponse | null> {
-  const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription, report: ports.report }, ports.retry)
+  const r = await reconcileReplacementIntent(store, ports.fetchSnapshot, uid, now, { finder: ports.findByOperation, cancel: ports.cancelSubscription, report: ports.report, verifyFirstPayment: ports.verifyFirstPayment }, ports.retry)
   switch (r.outcome) {
     case 'adopted':
     case 'adopted_elsewhere':
@@ -162,6 +165,6 @@ export async function runReactivation(store: DocumentStore, uid: string, ports: 
   // R2-4: replayed events get the provider confirmation. CodeRabbit R3-3: BEST-EFFORT — the attach
   // above succeeded and its checkout link is returned whatever the replay does; rows not replayed
   // stay 'deferred' and are replayed by the daily reconcile (see replayDeferredEvents).
-  const review = replayReview(created.id, await replayDeferredEvents(store, created.id, { retry: ports.retry, confirm: ports.fetchSnapshot, report: ports.report }))
+  const review = replayReview(created.id, await replayDeferredEvents(store, created.id, { retry: ports.retry, confirm: ports.fetchSnapshot, report: ports.report, verifyFirstPayment: ports.verifyFirstPayment }))
   return { status: 200, body: { ok: true, subscriptionId: created.id, shortUrl: created.shortUrl }, ...(review ? { review } : {}) }
 }

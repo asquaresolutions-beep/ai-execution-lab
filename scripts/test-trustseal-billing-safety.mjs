@@ -7,8 +7,8 @@
 import fs from 'node:fs'
 import { createHmac } from 'node:crypto'
 import { verifyRazorpaySignature, parseRazorpayEvent, applyTransition, classifyEvent, reconcileSubscription, resolvePlanIdentity, pendingSubscription, isPaidTier, InvalidPlanTierError } from '../lib/billing/webhook.ts'
-import { persistEventOnce, applyAndUpsert, markProcessed, processSubscriptionEvent, processDeferredEvents, createPendingSubscription, beginReplacementIntent, attachReplacementSubscription } from '../lib/billing/writer.ts'
-import { reconcileAccount, reconcileDue } from '../lib/billing/reconcile.ts'
+import { persistEventOnce, applyAndUpsert as applyAndUpsert0, markProcessed, processSubscriptionEvent as processSubscriptionEvent0, processDeferredEvents as processDeferredEvents0, createPendingSubscription, beginReplacementIntent, attachReplacementSubscription } from '../lib/billing/writer.ts'
+import { reconcileAccount as reconcileAccount0, reconcileDue as reconcileDue0 } from '../lib/billing/reconcile.ts'
 import { planIdentityForRazorpayPlanId, planTierForRazorpayPlanId, planOption, PLAN_OPTIONS } from '../lib/billing/plans.ts'
 import { deriveEntitlement, SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
 
@@ -21,6 +21,17 @@ const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 // (getVersioned/commitAtomic). The shared fake enforces that contract (per-document
 // versions, all-or-nothing commits) with the same Map semantics as the old inline fake.
 import { makeFakeStore } from "./lib/billing-test-store.mjs"
+// CHANGED 2026-12-19 (first-payment evidence): a FIRST paid grant now requires a first payment
+// verified with Razorpay (lib/billing/first-payment.ts). This suite tests other properties on
+// customers who DID pay, so its billing entry points get the fixture verifier
+// (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
+// Refusals decided before verification are unaffected; every assertion is unchanged.
+import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
+const applyAndUpsert = (s, e, r, retry, v = FP_VERIFIED) => applyAndUpsert0(s, e, r, retry, v)
+const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { verifyFirstPayment: FP_VERIFIED, ...o })
+const processDeferredEvents = (s, id, o = {}) => processDeferredEvents0(s, id, { verifyFirstPayment: FP_VERIFIED, ...o })
+const reconcileAccount = (s, f, u, n, r, retry, p = {}) => reconcileAccount0(s, f, u, n, r, retry, { verifyFirstPayment: FP_VERIFIED, ...p })
+const reconcileDue = (s, f, o = {}) => reconcileDue0(s, f, { verifyFirstPayment: FP_VERIFIED, ...o })
 const fakeStore = () => makeFakeStore()
 
 // ── configured plans (what the RAZORPAY_PLAN_* env vars hold) ─────

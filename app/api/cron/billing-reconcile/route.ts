@@ -9,7 +9,7 @@ import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { getStore } from '@/lib/store/adapter'
 import { reconcileDue } from '@/lib/billing/reconcile'
-import { fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription } from '@/lib/billing/razorpay'
+import { fetchSubscriptionSnapshot, findSubscriptionByOperation, cancelSubscription, verifyFirstPaymentWithRazorpay } from '@/lib/billing/razorpay'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
 import { storeReviewWarning } from '@/lib/billing/review-warnings'
@@ -31,7 +31,7 @@ export async function GET(req: Request) {
     // CodeRabbit 8cd2e60 I1/X2/O1 + 5ddb5cc R2-6/R2-7: the sweep is bounded (45 s budget, one
     // shared deadline for provider calls), resumable (singleton checkpoint with a cursor + retry
     // list), single-run (lease), and isolates every account.
-    const { scanned, healed, outcomes, errors, truncated, locked, completedCycle, retryOverflow } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 50, finder: findSubscriptionByOperation, cancel: cancelSubscription, report: storeReviewWarning })
+    const { scanned, healed, outcomes, errors, truncated, locked, completedCycle, retryOverflow } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 50, finder: findSubscriptionByOperation, cancel: cancelSubscription, report: storeReviewWarning, verifyFirstPayment: verifyFirstPaymentWithRazorpay })
     if (locked) return NextResponse.json({ ok: true, locked: true })
 
     // CodeRabbit R2-8: reporting is BOUNDED. Audits of healed accounts are written while time
@@ -60,8 +60,13 @@ export async function GET(req: Request) {
       const replayIssue = (o.deferredReplay?.failed ?? 0) > 0 || !!o.deferredReplay?.error
       // CodeRabbit R4-3: a review warning of a replayed row that could not be stored (kept pending, retried)
       const reviewIssue = (o.deferredReplay?.reviewsUnreported ?? 0) > 0
-      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || replayIssue || reviewIssue) {
+      // first-payment evidence: a first paid grant refused (held, not verifiable yet, or retries used up)
+      const firstPaymentIssue = !!o.firstPayment && o.firstPayment.outcome !== 'verified'
+      if (o.skipped === 'identity_mismatch' || o.unmappedPlan || o.replacement === 'mismatch' || o.skipped === 'replacement_unknown' || o.replacement === 'retire_unresolved' || o.skipped === 'error' || retireIssue || replayIssue || reviewIssue || firstPaymentIssue) {
         const what = o.skipped === 'error' ? 'account reconcile failed (isolated; retried next run)'
+          : firstPaymentIssue ? (o.firstPayment?.outcome === 'mismatch' ? 'first payment contradicts the plan (held; no paid plan granted)'
+            : o.firstPayment?.outcome === 'exhausted' ? 'first payment still unverified after the bounded retries (no paid plan granted; manual review)'
+              : 'first payment not verified with Razorpay yet (no paid plan granted; retried next run)')
           : o.skipped === 'identity_mismatch' ? 'snapshot identity mismatch (skipped)'
           : o.replacement === 'mismatch' ? 'replacement subscription identity mismatch (not adopted)'
             : o.replacement === 'retire_unresolved' ? 'expired replacement could not be retired at Razorpay yet (kept, retried)'
@@ -70,7 +75,7 @@ export async function GET(req: Request) {
                 : replayIssue ? 'deferred event replay failed (retried next run)'
                   : reviewIssue ? 'review warning of a replayed deferred event not stored yet (kept pending, retried next run)'
                   : 'unmapped Razorpay plan id'
-        warnings.push({ uid: o.uid, what, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? o.deferredReplay?.error ?? null, retirePending: o.retirePending ?? null })
+        warnings.push({ uid: o.uid, what, skipped: o.skipped ?? null, replacement: o.replacement ?? null, reason: o.replacementReason ?? null, error: o.error ?? o.deferredReplay?.error ?? null, retirePending: o.retirePending ?? null, firstPayment: o.firstPayment ?? null })
       }
     }
     if (warnings.length || unaudited.length || truncated || retryOverflow.length) {
