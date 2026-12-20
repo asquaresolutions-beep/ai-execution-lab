@@ -14,6 +14,7 @@
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan } from '@/lib/billing/model'
+import { billingHoldFor } from './model.ts'
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
 export type BillingAuditAction =
@@ -186,6 +187,17 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
     if (current.lastEventAt != null && event.createdAt < current.lastEventAt) return current // out-of-order
   }
 
+  // Release 1: never grant or adopt a HELD subscription (paymentHold / firstPaymentPending).
+  if (current && billingHoldFor(current, event.subscriptionId)) {
+    const mapped = STATUS_BY_EVENT[event.type]
+    const held = heldTransition(current, event.subscriptionId, mapped)
+    if (!held) return current
+    held.lastEventId = event.eventId
+    held.lastEventAt = event.createdAt
+    held.updatedAt = event.createdAt
+    return held
+  }
+
   const next: Subscription = { ...(current ?? skeleton(uid, event.subscriptionId)) }
   // Preserve the tier set at /subscribe time (pro/business); only default to 'pro'
   // when there's no prior record (e.g. an event seen before the pending write).
@@ -233,6 +245,23 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
 // authoritative now — but it deliberately leaves lastEventId/lastEventAt untouched
 // so the webhook ordering guard still protects against post-reconcile stale events.
 
+/**
+ * Release 1 — PURE: the next record for a change to a HELD subscription `subscriptionId`
+ * (billingHoldFor(current, subscriptionId) is set), or null = keep `current` unchanged:
+ *  - a held subscription that is NOT the stored one (an unverified / refused replacement) is never
+ *    adopted: nothing changes, so the stored subscription and its paid period stay as they are;
+ *  - the stored subscription never moves into a paid state (active / past_due) and never gains a
+ *    period here (activated / charged / pending / updated are ignored);
+ *  - a move to a non-paid state (created / halted / cancelled / expired) records the STATUS only —
+ *    the period and the scheduled-cancel flag are kept, the hold fields are kept.
+ * deriveEntitlement grants nothing for a held stored subscription in any case (defence in depth).
+ */
+export function heldTransition(current: Subscription, subscriptionId: string, mapped: SubscriptionStatus | null): Subscription | null {
+  if (subscriptionId !== current.razorpaySubscriptionId) return null
+  if (!mapped || mapped === 'active' || mapped === 'past_due' || mapped === current.status) return null
+  return { ...current, status: mapped }
+}
+
 // A normalized Razorpay subscription snapshot (from GET /subscriptions/:id).
 export interface RazorpaySnapshot {
   subscriptionId: string
@@ -279,6 +308,14 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
 
   const mapped = mapRazorpayStatus(snap.status)
   if (!mapped) return { changed: false, next: local, from: local?.status ?? 'none', to: local?.status ?? 'none' }
+
+  // Release 1: a HELD subscription is never healed into a paid state, given a period, or adopted.
+  if (local && billingHoldFor(local, snap.subscriptionId)) {
+    const held = heldTransition(local, snap.subscriptionId, mapped)
+    if (!held) return { changed: false, next: local, from: local.status, to: local.status }
+    held.updatedAt = now
+    return { changed: true, next: held, from: local.status, to: held.status }
+  }
 
   const base = local ?? skeleton(uid, snap.subscriptionId)
   const next: Subscription = { ...base }

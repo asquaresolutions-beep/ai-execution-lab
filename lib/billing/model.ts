@@ -42,6 +42,35 @@ export interface Subscription {
   lastEventId: string | null
   lastEventAt: number | null
   updatedAt: number
+  // ── Release 1 (forward compatibility with the first-payment / PAY-1 release, PR #136) ──
+  // Written only by that newer release; absent on every record this release writes. This release
+  // READS them so that a rollback below that release never grants what it refused. Every write
+  // here spreads the existing record, so these fields are also preserved as they are.
+  /** PAY-1: this subscription's payment contradicted its price → it grants nothing. */
+  paymentHold?: PaymentNote | null
+  /** PAY-1 review trail (grants nothing by itself; preserved, not interpreted here). */
+  lastPaymentReview?: PaymentNote | null
+  /** Provider-verified first payment (preserved, not required here: older paid records have none). */
+  firstPaymentVerified?: FirstPaymentEvidence | null
+  /** A first payment of this subscription still awaiting provider verification → it grants nothing. */
+  firstPaymentPending?: FirstPaymentPending | null
+}
+
+/** Release 1: shapes written by the first-payment / PAY-1 release (read-only here). */
+export interface PaymentNote { subscriptionId: string; eventId: string; amount: number | null; currency: string | null; at: number }
+export interface FirstPaymentEvidence { subscriptionId: string; invoiceId: string; paymentId: string; amount: number; currency: 'INR'; planId: string; verifiedAt: number }
+export interface FirstPaymentPending { subscriptionId: string; reason: string; attempts: number; firstAt: number; lastAt: number; lastCheckId?: string | null }
+
+/**
+ * Release 1 — PURE: is subscription `subscriptionId` HELD on this record (PAY-1 paymentHold) or
+ * awaiting first-payment verification (firstPaymentPending)? A held subscription must never be
+ * granted a paid state or period, or adopted, by this release (rollback floor of PR #136).
+ */
+export function billingHoldFor(sub: Subscription | null | undefined, subscriptionId: string | null | undefined): 'payment_hold' | 'first_payment_pending' | null {
+  if (!sub || !subscriptionId) return null
+  if (sub.paymentHold?.subscriptionId === subscriptionId) return 'payment_hold'
+  if (sub.firstPaymentPending?.subscriptionId === subscriptionId) return 'first_payment_pending'
+  return null
 }
 
 // Append-only webhook log; doc id = Razorpay event id (the idempotency key).
@@ -160,6 +189,9 @@ function paidEntitlement(plan: 'pro' | 'business', status: SubscriptionStatus, c
 export function deriveEntitlement(sub: Subscription | null | undefined, now: number): Entitlement {
   const plan = sub?.plan
   if (!sub || (plan !== 'pro' && plan !== 'business')) return freeEntitlement(sub?.status ?? 'none')
+  // Release 1: a stored subscription that is HELD (PAY-1) or whose first payment is still awaiting
+  // verification grants nothing — whatever its status or period (same rule as the PR #136 release).
+  if (billingHoldFor(sub, sub.razorpaySubscriptionId)) return freeEntitlement(sub.status)
 
   const end = sub.currentEnd
   if (typeof end !== 'number') return freeEntitlement(sub.status) // fail-closed: no period boundary
