@@ -8,6 +8,7 @@
 // No entitlement enforcement here (B4); no invoicing (B5).
 // ─────────────────────────────────────────────────────────────────
 import { NextResponse } from 'next/server'
+import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement } from '@/lib/billing/entitlement'
@@ -20,6 +21,11 @@ export const dynamic = 'force-dynamic'
 export async function POST(req: Request) {
   const user = await requireUser(req)
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+  // Emergency containment (lib/billing/pause.ts): refuse before any store read,
+  // Razorpay call or write.
+  if (PAID_BILLING_PAUSED) {
+    return NextResponse.json({ error: BILLING_PAUSED_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })
+  }
 
   // Require a configured Razorpay key (test OR live); refuse only when unconfigured.
   if (!isRazorpayConfigured(process.env.RAZORPAY_KEY_ID)) {
