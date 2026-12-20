@@ -61,15 +61,19 @@ const doc = async (s, uid = 'user_P') => (await s.get(SUBSCRIPTIONS, uid))?.data
   const s = makeFakeStore()
   const res = await ingest(s, evt('subscription.activated', 'e2', { sub: 'sub_X', uid: 'user_Q', amount: 100 }))
   const d = await doc(s, 'user_Q')
-  ok('writer: underpaid first payment → plan free, unmapped, review pending', d?.plan === 'free' && res.unmappedPlan === true && JSON.stringify(res.pendingReviews) === '["unmapped_plan"]')
+  // CHANGED 2026-12-20 (CodeRabbit PR136 #12): plan identity no longer depends on payment validity, so a
+  // contradictory first payment is no longer represented as an unmapped 'free' plan. It is REFUSED and
+  // durably HELD instead (stricter: no paid state, no paid period, paymentHold, payment_mismatch review).
+  ok('writer: underpaid first payment → held (paymentHold), no paid state or period, payment_mismatch review pending', d?.paymentHold?.subscriptionId === 'sub_X' && d.status === 'created' && d.currentEnd == null && res.paymentMismatch === true && !res.unmappedPlan && JSON.stringify(res.pendingReviews) === '["payment_mismatch"]')
   ok('writer: underpaid first payment never entitles a paid tier', deriveEntitlement(d, (T + 1) * 1000).plan === 'free')
 }
 {
   const s = makeFakeStore()
   const res = await ingest(s, evt('subscription.activated', 'e3', { sub: 'sub_Y', uid: 'user_U', amount: 49900, currency: 'USD' }))
   const d = await doc(s, 'user_U')
-  ok('writer: non-INR first payment → plan free', d?.plan === 'free')
-  ok('writer: non-INR payment is surfaced for review (unmapped_plan)', res.unmappedPlan === true && JSON.stringify(res.pendingReviews) === '["unmapped_plan"]')
+  // CHANGED 2026-12-20 (CodeRabbit PR136 #12): held instead of 'free'/unmapped (see above); still no paid tier.
+  ok('writer: non-INR first payment → held, no paid state or period, never entitled', d?.paymentHold?.subscriptionId === 'sub_Y' && d.status === 'created' && d.currentEnd == null && deriveEntitlement(d, (T + 1) * 1000).plan === 'free')
+  ok('writer: non-INR payment is surfaced for review (payment_mismatch)', res.paymentMismatch === true && !res.unmappedPlan && JSON.stringify(res.pendingReviews) === '["payment_mismatch"]')
 }
 
 // ── route wiring (static; `next build` is the integration proof) ──

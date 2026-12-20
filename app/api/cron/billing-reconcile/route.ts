@@ -45,7 +45,9 @@ export async function GET(req: Request) {
       if (o.healed) {
         // CodeRabbit R4-2: an adoption is audited atomically WITH its commit (lib/billing/reconcile.ts);
         // a second entry here would duplicate it.
-        if (o.replacement !== 'adopted') {
+        // CodeRabbit PR136 (architecture, minor): an ordinary heal is audited atomically WITH its commit
+        // (o.audited) — this fallback only covers outcomes that were not.
+        if (o.replacement !== 'adopted' && !o.audited) {
           if (Date.now() < reportDeadline) {
             await audit({ action: 'billing.reconcile', actor: 'system', subject: o.uid, ok: true, meta: { from: o.from, to: o.to, ...(o.unmappedPlan ? { unmappedPlan: true } : {}), ...(o.replacement ? { replacement: o.replacement } : {}) } })
           } else {

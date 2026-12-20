@@ -101,7 +101,7 @@ test('memory mode: two commits on the same version → exactly one wins (no inte
 
 const FIXTURE = path.join(B, 'eval/fixtures/memory-store-file-mode.mjs')
 const runFileMode = (scenario, storeFile) => JSON.parse(execFileSync(process.execPath, ['--import', './eval/hooks.mjs', FIXTURE], {
-  cwd: B, encoding: 'utf8', env: { ...process.env, STORE_FILE: storeFile, SCENARIO: scenario },
+  cwd: B, encoding: 'utf8', env: { ...process.env, STORE_FILE: storeFile, SCENARIO: scenario, EVAL_STORE_FILE_OPT_IN: '1' }, // CHANGED 2026-12-20: opt in (eval/hooks.mjs clears STORE_FILE otherwise)
 }).trim().split('\n').pop())
 
 test('O3: concurrent cold loads never drop a committed write (file mode, 20 runs)', () => {
@@ -131,6 +131,29 @@ test('M7: a commit whose file write fails is NOT visible (never acknowledged as 
     const notADir = path.join(dir, 'afile'); fs.writeFileSync(notADir, 'x')
     const r = runFileMode('persist-failure', path.join(notADir, 'store.json'))
     assert.deepEqual(r, { rejected: true, visible: false, version: null })
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('PR136 #13: a commit whose file write FAILS AFTER IT BEGAN leaves the previous snapshot intact (and no temp file)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-store-pr136-13-'))
+  try {
+    const file = path.join(dir, 'store.json')
+    fs.writeFileSync(file, JSON.stringify({ c: { seed: { id: 'seed', v: 0 } } }))
+    const r = runFileMode('partial-write-failure', file)
+    assert.deepEqual(r, { rejected: true, visible: false, snapshotIntact: true, reloadedSeed: 0 })
+    assert.deepEqual(fs.readdirSync(dir), ['store.json'], 'no temporary file is left behind after the failure')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('PR136 #13: a successful file commit replaces the snapshot atomically (complete JSON, no temp file left)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-store-pr136-13b-'))
+  try {
+    const file = path.join(dir, 'store.json')
+    fs.writeFileSync(file, JSON.stringify({ c: { seed: { id: 'seed', v: 0 } } }))
+    assert.deepEqual(runFileMode('cold-load-race', file), { committed: true, visible: true, seedLoaded: true })
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert.equal(parsed.c.w.v, 1); assert.equal(parsed.c.seed.v, 0)
+    assert.deepEqual(fs.readdirSync(dir), ['store.json'])
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 

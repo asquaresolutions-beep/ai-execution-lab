@@ -29,6 +29,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import { registerHooks } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -95,57 +96,106 @@ function request(uid, body = { interval: 'monthly', plan: 'pro' }) {
 }
 
 // ── 1 + 2: static discovery over the current tree ──
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8')
-const walk = (dir) => fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).flatMap((d) => {
-  const rel = path.posix.join(dir, d.name)
-  if (d.isDirectory()) return d.name === 'node_modules' || d.name.startsWith('.') ? [] : walk(rel)
-  return /\.(ts|tsx|mjs|js)$/.test(d.name) ? [rel] : []
-})
-const IMPORT_RE = /(?:^|[;\n])\s*(?:import|export)\s+(type\s+)?(?:[\s\S]*?\sfrom\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g
-function importsOf(rel) {
-  const out = []
-  for (const m of read(rel).matchAll(IMPORT_RE)) {
-    if (m[1]) continue // `import type` is erased at runtime
-    const spec = m[2] ?? m[3]
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #4): discovery is built per root (the real tree, and the
+// synthetic fixture trees of the "discovery fixtures" test below). The paid-side-effect check, which
+// used to see only `import { … } from '…/razorpay'`, now also treats as paid-capable a module that
+//   • re-exports a paid side effect: `export { createSubscription } from …`, `export * from …`,
+//     `export * as R from …` (a barrel: its importers reach the call through it), and
+//   • dynamically imports the Razorpay module with a literal specifier: `import('…/razorpay')`
+//     (the destructured names are not visible statically, so the whole module is assumed).
+// The previous rule is unchanged (a strict superset): no route that failed before can pass now.
+function makeDiscovery(root) {
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8')
+  const walk = (dir) => fs.readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((d) => {
+    const rel = path.posix.join(dir, d.name)
+    if (d.isDirectory()) return d.name === 'node_modules' || d.name.startsWith('.') ? [] : walk(rel)
+    return /\.(ts|tsx|mjs|js)$/.test(d.name) ? [rel] : []
+  })
+  const IMPORT_RE = /(?:^|[;\n])\s*(?:import|export)\s+(type\s+)?(?:[\s\S]*?\sfrom\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g
+  const target = (rel, spec) => {
     let base = null
-    if (spec.startsWith('@/')) base = path.join(ROOT, spec.slice(2))
-    else if (spec.startsWith('.')) base = path.resolve(path.dirname(path.join(ROOT, rel)), spec)
+    if (spec.startsWith('@/')) base = path.join(root, spec.slice(2))
+    else if (spec.startsWith('.')) base = path.resolve(path.dirname(path.join(root, rel)), spec)
     const f = base && resolveFile(base)
-    if (f) out.push(path.relative(ROOT, f).split(path.sep).join('/'))
+    return f ? path.relative(root, f).split(path.sep).join('/') : null
   }
-  return out
-}
-function callsPaidSideEffect(rel) {
-  if (rel === RAZORPAY_MODULE) return false
-  const src = read(rel)
-  const re = /import\s+(?!type\b)([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g
-  for (const m of src.matchAll(re)) {
-    const spec = m[2]
-    let base = null
-    if (spec.startsWith('@/')) base = path.join(ROOT, spec.slice(2))
-    else if (spec.startsWith('.')) base = path.resolve(path.dirname(path.join(ROOT, rel)), spec)
-    const f = base && resolveFile(base)
-    if (!f || path.relative(ROOT, f).split(path.sep).join('/') !== RAZORPAY_MODULE) continue
-    if (/\*\s+as\s+/.test(m[1])) return true // whole module: assume it can create
-    if (PAID_SIDE_EFFECTS.some((n) => new RegExp(`\\b${n}\\b`).test(m[1]))) return true
+  function importsOf(rel) {
+    const out = []
+    for (const m of read(rel).matchAll(IMPORT_RE)) {
+      if (m[1]) continue // `import type` is erased at runtime
+      const t = target(rel, m[2] ?? m[3])
+      if (t) out.push(t)
+    }
+    return out
   }
-  return false
+  const namesPaid = (clause) => PAID_SIDE_EFFECTS.some((n) => new RegExp(`\\b${n}\\b`).test(clause))
+  function callsPaidSideEffect(rel) {
+    if (rel === RAZORPAY_MODULE) return false
+    const src = read(rel)
+    // static import (unchanged rule)
+    for (const m of src.matchAll(/import\s+(?!type\b)([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g)) {
+      if (target(rel, m[2]) !== RAZORPAY_MODULE) continue
+      if (/\*\s+as\s+/.test(m[1])) return true // whole module: assume it can create
+      if (namesPaid(m[1])) return true
+    }
+    // re-export (barrel): export { … } from / export * from / export * as X from
+    for (const m of src.matchAll(/export\s+(?!type\b)(\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s+['"]([^'"]+)['"]/g)) {
+      if (target(rel, m[2]) !== RAZORPAY_MODULE) continue
+      if (m[1].startsWith('*') || namesPaid(m[1])) return true
+    }
+    // literal dynamic import of the Razorpay module
+    for (const m of src.matchAll(/import\(\s*['"]([^'"]+)['"]\s*\)/g)) if (target(rel, m[1]) === RAZORPAY_MODULE) return true
+    return false
+  }
+  function closure(rel, seen = new Set()) {
+    if (seen.has(rel)) return seen
+    seen.add(rel)
+    for (const d of importsOf(rel)) closure(d, seen)
+    return seen
+  }
+  const routes = () => walk('app').filter((f) => /\/route\.(ts|tsx)$/.test(f))
+  const paidCapable = () => routes().filter((r) => [...closure(r)].some(callsPaidSideEffect)).sort()
+  return { read, walk, routes, paidCapable }
 }
-function closure(rel, seen = new Set()) {
-  if (seen.has(rel)) return seen
-  seen.add(rel)
-  for (const d of importsOf(rel)) closure(d, seen)
-  return seen
-}
+const D = makeDiscovery(ROOT)
+const read = D.read, walk = D.walk
 
 test('discovery: every route that can create or upgrade a paid subscription is gated and listed', () => {
-  const routes = walk('app').filter((f) => /\/route\.(ts|tsx)$/.test(f))
-  assert.ok(routes.length > 0)
-  const paidCapable = routes.filter((r) => [...closure(r)].some(callsPaidSideEffect)).sort()
+  assert.ok(D.routes().length > 0)
+  const paidCapable = D.paidCapable()
   const unlisted = paidCapable.filter((r) => !GATED.includes(r))
   assert.deepEqual(unlisted, [], `route(s) can reach ${PAID_SIDE_EFFECTS.join('/')} but are not gated by the pause: ${unlisted.join(', ')}`)
   for (const g of GATED) assert.ok(fs.existsSync(path.join(ROOT, g)), `gated route missing: ${g}`)
   for (const g of GATED) assert.ok(paidCapable.includes(g), `${g} no longer reaches a paid side effect — update GATED deliberately`)
+})
+
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #4): each indirect form must make an UNLISTED route
+// paid-capable (so the discovery test above would reject it); controls prove it is not "everything".
+test('discovery fixtures: re-exports and literal dynamic imports of a paid side effect are discovered', (t) => {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pause-guard-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const put = (rel, src) => { fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true }); fs.writeFileSync(path.join(tmp, rel), src) }
+  put(RAZORPAY_MODULE, 'export async function createSubscription() {}\nexport async function updateSubscriptionPlan() {}\nexport async function fetchSubscriptionSnapshot() {}\n')
+  const cases = {
+    named_reexport: ["export { createSubscription } from '@/lib/billing/razorpay'", "import { createSubscription } from '@/lib/fx/barrel'\nexport async function POST() { return createSubscription() }"],
+    renamed_reexport: ["export { updateSubscriptionPlan as upd } from '../billing/razorpay'", "import { upd } from '@/lib/fx/barrel'\nexport async function POST() { return upd() }"],
+    star_reexport: ["export * from '@/lib/billing/razorpay'", "import { createSubscription } from '@/lib/fx/barrel'\nexport async function POST() { return createSubscription() }"],
+    star_as_reexport: ["export * as R from '@/lib/billing/razorpay'", "import { R } from '@/lib/fx/barrel'\nexport async function POST() { return R.createSubscription() }"],
+    dynamic_in_helper: ["export async function go() { const { createSubscription } = await import('@/lib/billing/razorpay'); return createSubscription() }", "import { go } from '@/lib/fx/barrel'\nexport async function POST() { return go() }"],
+    dynamic_in_route: ['export const x = 1', "export async function POST() { const m = await import('../../../lib/billing/razorpay'); return m.createSubscription() }"],
+    dynamic_import_of_barrel: ["export { createSubscription } from '@/lib/billing/razorpay'", "export async function POST() { const { createSubscription } = await import('@/lib/fx/barrel'); return createSubscription() }"],
+    control_read_only_reexport: ["export { fetchSubscriptionSnapshot } from '@/lib/billing/razorpay'", "import { fetchSubscriptionSnapshot } from '@/lib/fx/barrel'\nexport async function POST() { return fetchSubscriptionSnapshot() }"],
+    control_type_only_reexport: ["export type { createSubscription } from '@/lib/billing/razorpay'", "export async function POST() { return null }"],
+  }
+  for (const [name, [barrel, route]] of Object.entries(cases)) {
+    fs.rmSync(path.join(tmp, 'app'), { recursive: true, force: true })
+    put('lib/fx/barrel.ts', barrel)
+    put(`app/api/${name}/route.ts`, route)
+    const found = makeDiscovery(tmp).paidCapable()
+    const want = name.startsWith('control_') ? [] : [`app/api/${name}/route.ts`]
+    assert.deepEqual(found, want, `${name}: expected ${want.length ? 'paid-capable (unlisted → rejected)' : 'not paid-capable'}`)
+    assert.ok(found.every((r) => !GATED.includes(r)))
+  }
 })
 
 test('discovery: only lib/billing/razorpay.ts talks to the Razorpay API', () => {

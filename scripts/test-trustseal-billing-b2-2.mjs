@@ -8,7 +8,7 @@
 import fs from 'node:fs'
 import { persistEventOnce, applyAndUpsert as applyAndUpsert0, markProcessed, processSubscriptionEvent as processSubscriptionEvent0 } from '../lib/billing/writer.ts'
 import { parseRazorpayEvent, auditActionFor } from '../lib/billing/webhook.ts'
-import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
+import { SUBSCRIPTIONS, BILLING_EVENTS, deriveEntitlement } from '../lib/billing/model.ts'
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -27,8 +27,16 @@ import { makeFakeStore } from "./lib/billing-test-store.mjs"
 // (eval/shims/first-payment-fixtures.mjs: "Razorpay confirms a full-price captured first payment").
 // Refusals decided before verification are unaffected; every assertion is unchanged.
 import { providerConfirmsFirstPayment as FP_VERIFIED } from '../eval/shims/first-payment-fixtures.mjs'
-const applyAndUpsert = (s, e, r, retry, v = FP_VERIFIED) => applyAndUpsert0(s, e, r, retry, v)
-const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { verifyFirstPayment: FP_VERIFIED, ...o })
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #14): without RAZORPAY_PLAN_* values the default
+// envPlanResolver cannot map the fixture's 'plan_pro_monthly', so the "paid" customer was stored as
+// plan 'free' (unmappedPlan), FP_VERIFIED was never consulted and the status-only assertions passed on
+// the free path. Both wrappers now pass a synthetic resolver for exactly that fixture plan id (no
+// environment read), and the paid entitlement is asserted before the renewal and recovery checks.
+const FIXTURE_PLANS = { plan_pro_monthly: { tier: 'pro', interval: 'monthly' } }
+const PLAN = (planId) => FIXTURE_PLANS[planId] ?? null
+const applyAndUpsert = (s, e, r = PLAN, retry, v = FP_VERIFIED) => applyAndUpsert0(s, e, r, retry, v)
+const processSubscriptionEvent = (s, e, d, o = {}) => processSubscriptionEvent0(s, e, d, { resolvePlan: PLAN, verifyFirstPayment: FP_VERIFIED, ...o })
+const paidPro = async (s, atSec) => { const d = (await s.get(SUBSCRIPTIONS, 'user_1'))?.data; const e = deriveEntitlement(d, atSec * 1000); return d?.plan === 'pro' && e.plan === 'pro' && e.active === true }
 const fakeStore = () => makeFakeStore()
 
 const T = 1_750_000_000
@@ -65,6 +73,7 @@ const E = (event, eventId, over = {}, createdAtSec = T) => parseRazorpayEvent(pa
   const r1 = await applyAndUpsert(s, E('subscription.activated', 'e1'))
   ok('apply: activated → applied, none→active', r1.applied && r1.previousStatus === 'none' && r1.nextStatus === 'active')
   ok('apply: subscription persisted active pro', (await s.get(SUBSCRIPTIONS, 'user_1')).data.status === 'active')
+  ok('apply: activation granted the PAID Pro entitlement (mapped plan, verified first payment)', !r1.unmappedPlan && await paidPro(s, T))
 
   const r2 = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 55 * 86400 }, T + 1))
   ok('apply: charged renewal → applied active→active', r2.applied && r2.previousStatus === 'active' && r2.nextStatus === 'active')
@@ -72,6 +81,7 @@ const E = (event, eventId, over = {}, createdAtSec = T) => parseRazorpayEvent(pa
   const rIdem = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1))
   ok('apply: same eventId again → applied=false (idempotent state machine)', rIdem.applied === false)
   ok('apply: idempotent no-op did NOT change currentEnd', (await s.get(SUBSCRIPTIONS, 'user_1')).data.currentEnd === (T + 55 * 86400) * 1000)
+  ok('apply: renewal kept the paid Pro entitlement', await paidPro(s, T + 30 * 86400))
 
   const rStale = await applyAndUpsert(s, E('subscription.pending', 'e_old', {}, T - 100))
   ok('apply: out-of-order older event → applied=false', rStale.applied === false)
@@ -106,6 +116,7 @@ async function ingest(store, event, digest = 'd') {
   const s = fakeStore()
   const first = await ingest(s, E('subscription.activated', 'A1'))
   ok('ingest: first activate applied + billing.activate', first.applied && first.action === 'billing.activate')
+  ok('ingest: first activate granted the PAID Pro entitlement before renewal/recovery checks', !first.unmappedPlan && await paidPro(s, T))
 
   // REPLAY: identical event id again → duplicate, no mutation, no audit
   const replay = await ingest(s, E('subscription.activated', 'A1', { current_end: T + 500 * 86400 }))
@@ -116,6 +127,7 @@ async function ingest(store, event, digest = 'd') {
   eq('ingest: charged → renew', (await ingest(s, E('subscription.charged', 'A2', { current_end: T + 55 * 86400 }, T + 1))).action, 'billing.renew')
   eq('ingest: pending → past_due', (await ingest(s, E('subscription.pending', 'A3', {}, T + 2))).action, 'billing.past_due')
   eq('ingest: recovery charge → renew', (await ingest(s, E('subscription.charged', 'A4', { current_end: T + 85 * 86400 }, T + 3))).action, 'billing.renew')
+  ok('ingest: recovery restored the paid Pro entitlement through the new period', await paidPro(s, T + 80 * 86400))
   const cancelled = await ingest(s, E('subscription.cancelled', 'A5', { current_end: T + 100 * 86400 }, T + 4))
   eq('ingest: cancel → billing.cancel', cancelled.action, 'billing.cancel')
   ok('ingest: cancelAtCycleEnd persisted', (await s.get(SUBSCRIPTIONS, 'user_1')).data.cancelAtCycleEnd === true)

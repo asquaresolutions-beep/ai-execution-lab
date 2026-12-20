@@ -189,7 +189,11 @@ for (const order of ['old-first', 'new-first']) {
   // the webhook (recovery charge) commits between reconcile's read and its commit
   let fired = false
   s.hooks.beforeCommit = async (ws) => {
-    if (!fired && ws.length === 1 && ws[0].collection === SUBSCRIPTIONS && !ws[0].mask) {
+    // CHANGED 2026-12-20 (CodeRabbit PR136, architecture minor): the reconcile heal now commits its audit
+    // entry atomically WITH the subscription write, so its commit is [subscription, audit_log] instead of
+    // [subscription]. The hook still fires only on reconcile's own heal commit (never on the webhook's,
+    // which writes the ledger row); the race being tested is unchanged.
+    if (!fired && ws[0].collection === SUBSCRIPTIONS && !ws[0].mask && ws.slice(1).every((w) => w.collection === 'audit_log')) {
       fired = true; s.hooks.beforeCommit = null
       razorpayView = 'active'
       await processSubscriptionEvent(s, evt('subscription.charged', 'e_rec', { at: T + 31 * DAY, current_end: T + 60 * DAY }), 'r', { resolvePlan: RESOLVE, retry: FAST })

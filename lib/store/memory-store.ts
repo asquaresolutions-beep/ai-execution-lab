@@ -28,6 +28,30 @@ import { type AtomicWrite, type Versioned, pickMasked } from './conditional-comm
 const STORE_FILE = process.env.STORE_FILE || ''
 const copy = <T>(v: T): T => (v == null ? v : structuredClone(v))
 
+/**
+ * CodeRabbit PR136 #13: replace `file` atomically. The complete snapshot is written to a fresh
+ * temporary file in the SAME directory (same filesystem), flushed to disk, then renamed over `file`
+ * (an atomic replace on POSIX; on Windows Node's rename replaces the target in one call). If anything
+ * fails before the rename, the previous durable snapshot is untouched and the temporary file is
+ * removed; the error is rethrown, so the caller publishes nothing (M7).
+ */
+async function writeFileAtomic(file: string, data: string): Promise<void> {
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 10)}.tmp`)
+  try {
+    const fh = await fs.open(tmp, 'wx')
+    try {
+      await fh.writeFile(data, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close()
+    }
+    await fs.rename(tmp, file)
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
 /** A prepared change: the full next document (null = delete). */
 type Change = { collection: string; id: string; doc: DocData | null }
 
@@ -96,7 +120,7 @@ export class MemoryStore implements DocumentStore {
       else delete c[ch.id]
     }
     await fs.mkdir(path.dirname(STORE_FILE), { recursive: true })
-    await fs.writeFile(STORE_FILE, JSON.stringify(obj, null, 2), 'utf8')
+    await writeFileAtomic(STORE_FILE, JSON.stringify(obj, null, 2))
   }
 
   /** Publish prepared changes synchronously (no await): all-or-nothing in memory. */

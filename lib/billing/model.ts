@@ -26,6 +26,14 @@ export const AUDIT_LOG = 'audit_log'
 export function adoptionAuditId(uid: string, subscriptionId: string): string {
   return `billing-adopt:${uid}:${subscriptionId}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
 }
+/**
+ * CodeRabbit PR136 (architecture, minor): deterministic audit-entry id of ONE reconcile heal — the
+ * account plus the version of the record the heal replaced. A conflict retry of the same heal reuses
+ * it (no duplicate); a later heal of the same account replaces a newer version (its own entry).
+ */
+export function healAuditId(uid: string, fromVersion: string): string {
+  return `billing-heal:${uid}:${fromVersion}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
+}
 
 // ── Enumerated string unions (no TS `enum` — keeps type-stripping simple) ──
 export type BillingPlan = 'free' | 'pro' | 'business'

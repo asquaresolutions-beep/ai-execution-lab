@@ -50,3 +50,25 @@ export function buildTimeline(verifiedAt: number, rows: TimelineRow[]): Timeline
   // newest-first for display
   return events.sort((a, b) => b.at - a.at)
 }
+
+/**
+ * Text of a timeline event's "from → to" detail (CodeRabbit PR #136 #3, 2026-12-20).
+ *  - band: localised labels, so the arrow follows the reading direction (← in RTL).
+ *  - score: numbers; in an RTL paragraph the bidi algorithm lays "72 ← 85" out right-to-left,
+ *    so the reading-direction arrow is correct there too.
+ *  - ssl / dns: statuses are untranslated Latin words ("ok", "error"). In an RTL paragraph both
+ *    words and the arrow between them form ONE left-to-right run, so a "←" would point at the
+ *    previous status. These are returned with `ltr: true` and "→": the caller renders them in an
+ *    isolated LTR run (<bdi dir="ltr">), where "ok → error" reads correctly in every locale.
+ */
+export function timelineDetail(
+  e: TimelineEvent,
+  rtl: boolean,
+  bandLabel: (band: string) => string,
+): { text: string; ltr: boolean } {
+  if (e.kind === 'band') return { text: `${e.from ? bandLabel(e.from) : ''} ${rtl ? '←' : '→'} ${e.to ? bandLabel(e.to) : ''}`, ltr: false }
+  const ltr = e.kind === 'ssl' || e.kind === 'dns'
+  const arrow = rtl && !ltr ? '←' : '→'
+  const text = e.from || e.to ? `${e.from ?? ''}${e.from && e.to ? ` ${arrow} ` : ''}${e.to ?? ''}` : ''
+  return { text, ltr: ltr && text !== '' }
+}

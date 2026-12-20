@@ -21,7 +21,7 @@ import { envPlanResolver } from './plans.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus, ReplacementIntent } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
-import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, replayDeferredEvents, replayReview, resolveRetirePending, adoptionAuditWrites } from './writer.ts'
+import { withConditionalRetry, attachReplacementSubscription, clearUnattachedIntent, replayDeferredEvents, replayReview, resolveRetirePending, adoptionAuditWrites, healAuditWrites, ledgerWorkPending } from './writer.ts'
 import type { RetryOptions, ReviewReporter } from './writer.ts'
 import { AtomicStoreRequiredError, DOC_ID_FIELD } from '../store/conditional-commit.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
@@ -112,6 +112,13 @@ export interface ReconcileOutcome {
    * evidence not available yet; retried, bounded) or 'exhausted' (retries used up: review).
    */
   firstPayment?: FirstPaymentOutcome
+  /**
+   * CodeRabbit PR136 (architecture, minor): the heal's audit entry was committed ATOMICALLY with the
+   * heal (lib/billing/writer.ts healAuditWrites) — the cron must not write a second one.
+   */
+  audited?: boolean
+  /** CodeRabbit PR136 #9: only the account's pending LEDGER work was processed (plain expired record). */
+  ledgerOnly?: boolean
 }
 
 /**
@@ -288,6 +295,45 @@ export async function reconcileAccount(
   }
   if (!out) out = await healStored(store, fetcher, uid, now, resolvePlan, retry, ports)
   if (intentFirstPayment && !out.firstPayment) out = { ...out, firstPayment: intentFirstPayment }
+  const deferredReplay = await replayAccountLedger(store, fetcher, uid, resolvePlan, retry, ports)
+  return {
+    ...out,
+    ...(replacement ? { replacement } : {}),
+    ...(replacementReason ? { replacementReason } : {}),
+    ...(retirePending ? { retirePending } : {}),
+    ...(deferredReplay ? { deferredReplay } : {}),
+  }
+}
+
+/**
+ * CodeRabbit PR136 #9 / architecture (major): process ONLY the account's pending ledger work —
+ * deferred rows of its current subscription and review warnings not stored yet — without reading
+ * Razorpay for the subscription itself. Used for accounts the sweep would otherwise skip (a plain
+ * expired record), so ledger work stays recoverable whatever the subscription's status.
+ */
+export async function reconcileLedgerOnly(
+  store: DocumentStore,
+  fetcher: SubscriptionFetcher,
+  uid: string,
+  resolvePlan: PlanResolver = envPlanResolver,
+  retry: RetryOptions = {},
+  ports: ReconcilePorts = {},
+): Promise<ReconcileOutcome> {
+  if (typeof store.getVersioned !== 'function' || typeof store.commitAtomic !== 'function') throw new AtomicStoreRequiredError(store.name)
+  const st = (await store.getVersioned<Subscription>(SUBSCRIPTIONS, uid))?.data?.status ?? 'none'
+  const deferredReplay = await replayAccountLedger(store, fetcher, uid, resolvePlan, retry, ports)
+  return { uid, changed: false, healed: false, from: st, to: st, ledgerOnly: true, ...(deferredReplay ? { deferredReplay } : {}) }
+}
+
+/** Replay the CURRENT subscription's ledger work (shared by reconcileAccount and reconcileLedgerOnly). */
+async function replayAccountLedger(
+  store: DocumentStore,
+  fetcher: SubscriptionFetcher,
+  uid: string,
+  resolvePlan: PlanResolver,
+  retry: RetryOptions,
+  ports: ReconcilePorts,
+): Promise<ReconcileOutcome['deferredReplay']> {
   // CodeRabbit I14: deferred events of the CURRENT subscription are replayed on EVERY run
   // (not only right after an adoption), each row isolated — a failed row is retried next run.
   let deferredReplay: ReconcileOutcome['deferredReplay']
@@ -308,13 +354,7 @@ export async function reconcileAccount(
     const d = await replayDeferredEvents(store, currentId, { resolvePlan, retry, confirm: fetcher, report: ports.report, verifyFirstPayment: ports.verifyFirstPayment })
     if (d.reprocessed > 0 || d.failed > 0 || d.error || (d.reviewsReported ?? 0) > 0 || (d.reviewsUnreported ?? 0) > 0) deferredReplay = d
   }
-  return {
-    ...out,
-    ...(replacement ? { replacement } : {}),
-    ...(replacementReason ? { replacementReason } : {}),
-    ...(retirePending ? { retirePending } : {}),
-    ...(deferredReplay ? { deferredReplay } : {}),
-  }
+  return deferredReplay
 }
 
 /**
@@ -394,14 +434,20 @@ async function healStored(
       }
     }
 
+    // a refused first grant writes only its review state (status unchanged): not a heal
+    const healed = !firstPayment || firstPayment.outcome === 'verified'
+    // CodeRabbit PR136 (architecture, minor): an ordinary heal commits WITH its durable audit entry
+    // (deterministic id per replaced version), so no report deadline or report-store failure in the
+    // cron can lose the record of what changed.
+    const audit = healed
+      ? await healAuditWrites(store, { uid, fromVersion: cur.version, at: now, meta: { from: r.from, to: next.status, subscriptionId: local.razorpaySubscriptionId, ...(r.unmappedPlan ? { unmappedPlan: true } : {}) } })
+      : []
     const ok = await store.commitAtomic([{
       collection: SUBSCRIPTIONS, id: uid, data: next as unknown as Record<string, unknown>,
       precondition: { version: cur.version },
-    }])
+    }, ...audit])
     if (!ok) return { done: false }
-    // a refused first grant writes only its review state (status unchanged): not a heal
-    const healed = !firstPayment || firstPayment.outcome === 'verified'
-    return { done: true, value: { uid, changed: true, healed, from: r.from, to: next.status, ...(r.unmappedPlan ? { unmappedPlan: true } : {}), ...(firstPayment ? { firstPayment } : {}) } }
+    return { done: true, value: { uid, changed: true, healed, from: r.from, to: next.status, ...(healed ? { audited: true } : {}), ...(r.unmappedPlan ? { unmappedPlan: true } : {}), ...(firstPayment ? { firstPayment } : {}) } }
   }, retry)
 }
 
@@ -434,6 +480,12 @@ export const RECONCILE_LEASE_MS = 70_000
 export const RECONCILE_CALL_GRACE_MS = 5_000
 /** Share of the budget the retry phase may use before the cursor scan gets the rest (R2-7). */
 export const RECONCILE_RETRY_SHARE = 0.4
+/**
+ * CodeRabbit PR136 #10: the most ONE account may take (its provider calls and review-warning writes).
+ * A slow account is interrupted at this bound (left UNFINISHED: first in line next run) so it cannot
+ * starve the cursor phase or unrelated accounts.
+ */
+export const RECONCILE_ACCOUNT_BUDGET_MS = 15_000
 const RETRY_CAP = 50
 
 /** A Razorpay call was refused because the run's hard deadline passed (R2-6). */
@@ -523,9 +575,13 @@ export async function reconcileDue(
   // STARTED after `budget`; no provider call starts after `budget + RECONCILE_CALL_GRACE_MS`),
   // leaving the rest of the route's 60 s for the checkpoint and the report.
   const hardDeadline = startedAt + budget + RECONCILE_CALL_GRACE_MS
+  // CodeRabbit PR136 #10: the deadline that bounds the CURRENT account's provider calls and review
+  // writes — the earliest of the run's hard deadline, its phase's deadline (the retry phase ends at
+  // its share of the budget) and the per-account bound. Set by processOne for every account.
+  let callDeadline = hardDeadline
   let deadlineHit = false
-  const beforeCall = () => { if (clock() >= hardDeadline) { deadlineHit = true; throw new ReconcileDeadlineError() } }
-  const timedFetcher: SubscriptionFetcher = async (id) => { beforeCall(); return fetcher(id, { deadlineAt: hardDeadline }) }
+  const beforeCall = () => { if (clock() >= callDeadline) { deadlineHit = true; throw new ReconcileDeadlineError() } }
+  const timedFetcher: SubscriptionFetcher = async (id) => { beforeCall(); return fetcher(id, { deadlineAt: callDeadline }) }
   const userFinder = opts.finder, userCancel = opts.cancel, userReport = opts.report, userVerify = opts.verifyFirstPayment
   // CodeRabbit R5-3: review-warning writes are bounded by the same hard deadline. The deadline is checked
   // before EACH write starts; a write already running is allowed to finish (and its warning is then marked
@@ -533,12 +589,12 @@ export async function reconcileDue(
   // the account is UNFINISHED (first in line next run) — a deadline skip, not a store error.
   let reportsSkipped = 0
   const ports: ReconcilePorts = {
-    finder: userFinder ? async (q) => { beforeCall(); return userFinder({ ...q, deadlineAt: hardDeadline }) } : undefined,
-    cancel: userCancel ? async (id, atCycleEnd) => { beforeCall(); return userCancel(id, atCycleEnd, { deadlineAt: hardDeadline }) } : undefined,
-    // the verification makes up to three read-only GETs; none starts after the hard deadline
-    verifyFirstPayment: userVerify ? async (q) => { beforeCall(); return userVerify({ ...q, deadlineAt: Math.min(q.deadlineAt ?? hardDeadline, hardDeadline) }) } : undefined,
+    finder: userFinder ? async (q) => { beforeCall(); return userFinder({ ...q, deadlineAt: callDeadline }) } : undefined,
+    cancel: userCancel ? async (id, atCycleEnd) => { beforeCall(); return userCancel(id, atCycleEnd, { deadlineAt: callDeadline }) } : undefined,
+    // the verification makes up to three read-only GETs; none starts after the account's call deadline
+    verifyFirstPayment: userVerify ? async (q) => { beforeCall(); return userVerify({ ...q, deadlineAt: Math.min(q.deadlineAt ?? callDeadline, callDeadline) }) } : undefined,
     report: userReport ? async (w) => {
-      if (clock() >= hardDeadline) { deadlineHit = true; reportsSkipped++; return false }
+      if (clock() >= callDeadline) { deadlineHit = true; reportsSkipped++; return false }
       return userReport(w)
     } : undefined,
   }
@@ -556,12 +612,15 @@ export async function reconcileDue(
   let lostLease = false
   const overBudget = () => clock() - startedAt >= budget
 
-  const processOne = async (uid: string) => {
+  const processOne = async (uid: string, phaseDeadline: number, mode: 'full' | 'ledger' = 'full') => {
     seen.add(uid)
     deadlineHit = false
     reportsSkipped = 0
+    callDeadline = Math.min(hardDeadline, phaseDeadline, clock() + RECONCILE_ACCOUNT_BUDGET_MS)
     try {
-      const o = await reconcileAccount(store, timedFetcher, uid, now, resolvePlan, {}, ports)
+      const o = mode === 'ledger'
+        ? await reconcileLedgerOnly(store, timedFetcher, uid, resolvePlan, {}, ports)
+        : await reconcileAccount(store, timedFetcher, uid, now, resolvePlan, {}, ports)
       outcomes.push(o)
       // CodeRabbit R2-9: outstanding replay work keeps the account queued (even an expired one
       // whose intent was cleared — the cyclic scan would skip it).
@@ -578,8 +637,21 @@ export async function reconcileDue(
       }
       outcomes.push({ uid, changed: false, healed: false, from: 'none', to: 'none', skipped: 'error', error: String((err as Error)?.message ?? err).slice(0, 200) })
     }
-    // R2-6: an account interrupted by the deadline is UNFINISHED — first in line next run.
-    if (deadlineHit) { unfinished.add(uid); truncated = true }
+    // R2-6: an account interrupted by a deadline is UNFINISHED — first in line next run.
+    // CodeRabbit PR136 #10: only the RUN's hard deadline ends the sweep; an account stopped by its
+    // phase or per-account bound is carried forward while the sweep goes on with other accounts.
+    if (deadlineHit) {
+      unfinished.add(uid)
+      if (clock() >= hardDeadline) truncated = true
+    }
+  }
+  // CodeRabbit PR136 #9 / architecture (major): a record the scan would skip (plain expired) is still
+  // visited when its ledger owns work (deferred rows, review warnings not stored) — eligibility
+  // follows the LEDGER, not the subscription status, so an account beyond the retry cap is never
+  // stranded. One store query, no provider call. A failing probe queues the account for retry.
+  const hasLedgerWork = async (sub: Subscription, uid: string): Promise<boolean> => {
+    if (!sub.razorpaySubscriptionId) return false
+    try { return await ledgerWorkPending(store, sub.razorpaySubscriptionId) } catch { errors++; failed.add(uid); return false }
   }
   // CodeRabbit R2-13: the retry list is capped; failures beyond it are REPORTED as awaiting the
   // cyclic scan instead of being promised a priority retry.
@@ -603,10 +675,13 @@ export async function reconcileDue(
   const retryIds = [...(cp.retryIds ?? [])]
   const retryQueued = new Set(retryIds)
   const retryBudget = Math.floor(budget * RECONCILE_RETRY_SHARE)
+  // CodeRabbit PR136 #10: the retry share bounds the retry accounts' actual provider and reporting
+  // work (callDeadline), not only the check before each account starts.
+  const retryDeadline = startedAt + retryBudget
   for (const uid of retryIds) {
     if (overBudget()) { truncated = true; break }
-    if (clock() - startedAt >= retryBudget) break
-    await processOne(uid)
+    if (clock() >= retryDeadline) break
+    await processOne(uid, retryDeadline)
     if (truncated) break
   }
   const carry = () => retryIds.filter((id) => !seen.has(id))
@@ -628,7 +703,10 @@ export async function reconcileDue(
       if (wrapped && startCursor !== null && row.id > startCursor) { completedCycle = true; cursorOut = null; break outer }
       if (overBudget()) { truncated = true; break outer }
       after = row.id
-      if (!seen.has(row.id) && !retryQueued.has(row.id) && isSweepable(row.data)) await processOne(row.id)
+      if (!seen.has(row.id) && !retryQueued.has(row.id)) {
+        if (isSweepable(row.data)) await processOne(row.id, hardDeadline)
+        else if (await hasLedgerWork(row.data, row.id)) await processOne(row.id, hardDeadline, 'ledger')
+      }
       cursorOut = row.id
       if (truncated) break outer
       if (++sinceSave >= every) {

@@ -329,7 +329,10 @@ test('#2 webhook: an activation carrying a payment id Razorpay does not have (fo
   cycle(rz, sid, Date.now() - 1000)
   await deliver(ev(rz.subs.get(sid), 'subscription.activated', { payment: { id: 'pay_forged', amount: 49900 } }))
   assert.equal(ent(await rec(st, U)), false)
-  assert.equal((await rec(st, U)).firstPaymentPending?.reason, 'payment_not_found')
+  // CHANGED 2026-12-20 (CodeRabbit PR136 architecture finding): webhook references no longer choose the
+  // verified payment (the first charge is always the earliest paid invoice), so a forged payment id is
+  // no longer fetched; it is refused because no invoice of this subscription carries it.
+  assert.equal((await rec(st, U)).firstPaymentPending?.reason, 'payment_not_linked_to_subscription')
 })
 
 test('#3 webhook: exact amount in INR (paid invoice + captured payment of this subscription) grants Pro with the evidence stored', async () => {

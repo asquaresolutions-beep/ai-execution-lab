@@ -60,7 +60,14 @@ function razorpay() {
 }
 const limiterDocs = async (s) => (await s.query('_rate_limits')).length
 
-test(`cancel: ${BILLING_MUTATION_LIMIT} calls per minute per account, then 429 with retry-after and no Razorpay call`, async () => {
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #5): the limiter counts in fixed 60 s windows keyed on
+// Date.now(); a run whose loop crossed a minute boundary started a fresh bucket and the 429 assertion
+// failed spuriously. The clock is frozen in the middle of a window for this test and always restored.
+test(`cancel: ${BILLING_MUTATION_LIMIT} calls per minute per account, then 429 with retry-after and no Razorpay call`, async (t) => {
+  const realNow = Date.now
+  const FROZEN = Math.floor(NOW / 60_000) * 60_000 + 30_000
+  Date.now = () => FROZEN
+  t.after(() => { Date.now = realNow })
   const s = new MemoryStore(); setStore(s)
   await s.set(SUBSCRIPTIONS, 'u_a', sub('u_a'))
   await s.set(SUBSCRIPTIONS, 'u_b', sub('u_b'))
@@ -75,7 +82,7 @@ test(`cancel: ${BILLING_MUTATION_LIMIT} calls per minute per account, then 429 w
   const r = await routes.cancel.POST(req('u_a'))
   assert.equal(r.status, 429)
   assert.equal((await r.json()).error, 'rate_limited')
-  assert.ok(Number(r.headers.get('retry-after')) >= 1)
+  assert.equal(Number(r.headers.get('retry-after')), 30, 'retry-after = the rest of the frozen window')
   assert.equal(calls.length, n, 'the limited call reaches Razorpay')
   assert.equal(JSON.stringify((await s.get(SUBSCRIPTIONS, 'u_a')).data), before, 'the limited call changed the record')
   // A different account has its own budget.

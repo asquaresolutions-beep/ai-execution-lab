@@ -521,7 +521,9 @@ const uidOfSub = (id) => id.replace(/^sub_/, '')
   let seenDeadline = null
   await reconcileDue(s3, async () => null, { now: MS(T + 3 * DAY) + 31 * MIN, resolvePlan: RESOLVE, clock: () => 1_000, finder: async (q) => { seenDeadline = q.deadlineAt; return { status: 'incomplete' } }, runId: 'run_i1_4' })
   // R2-6 tightened the shared call deadline to budget + 5 s (time left for checkpoint + report)
-  ok('I1: Razorpay lookups are bounded by the run deadline (budget + 5 s, under maxDuration 60 s)', seenDeadline === 1_000 + 45_000 + 5_000)
+  // CHANGED 2026-12-20 (CodeRabbit PR136 #10): each account's calls are additionally bounded by the
+  // per-account budget (15 s), so the deadline passed is the EARLIER of that bound and the run deadline.
+  ok('I1: Razorpay lookups are bounded by the run deadline (budget + 5 s, under maxDuration 60 s) and the per-account bound (15 s)', seenDeadline === 1_000 + 15_000 && seenDeadline <= 1_000 + 45_000 + 5_000)
 }
 {
   // decision 3: concurrent runs cannot corrupt the cursor — one lease holder at a time

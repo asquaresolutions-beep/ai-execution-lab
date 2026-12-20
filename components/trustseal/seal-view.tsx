@@ -7,7 +7,7 @@ import { t } from '@/lib/trustseal/messages'
 import { formatDate } from '@/lib/trustseal/format'
 import { isLocale, DEFAULT_LOCALE, dirFor, type Locale } from '@/lib/trustseal/locales'
 import { bandMeta } from '@/lib/trustseal/band'
-import type { TimelineEvent } from '@/lib/trustseal/timeline'
+import { timelineDetail, type TimelineEvent } from '@/lib/trustseal/timeline'
 
 const TRUST_BASE = (process.env.TRUSTSEAL_BASE_URL || 'https://trustseal.asquaresolution.com').replace(/\/$/, '')
 
@@ -17,7 +17,7 @@ const humanize = (s: string) => s.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) =>
 
 export function SealView({ data, locale, timeline = [] }: { data: SealData; locale: string; timeline?: TimelineEvent[] }) {
   const lc: Locale = isLocale(locale) ? locale : DEFAULT_LOCALE
-  const toArrow = dirFor(lc) === 'rtl' ? '←' : '→' // "from → to" follows reading direction
+  const rtl = dirFor(lc) === 'rtl' // band/score arrows follow the reading direction (lib/trustseal/timeline.ts timelineDetail)
   const x = (k: string) => t(lc, k)
   const fmt = (ms: number | null) => formatDate(lc, ms)
   const r = data.report
@@ -160,14 +160,14 @@ export function SealView({ data, locale, timeline = [] }: { data: SealData; loca
         <h2 className="text-base font-semibold" style={{ color: 'rgb(var(--ts-text-1))' }}>{x('timeline.heading')}</h2>
         <ol className="mt-3 space-y-3">
           {timeline.map((e, i) => {
-            const detail = e.kind === 'band'
-              ? `${e.from ? bandLabel(e.from) : ''} ${toArrow} ${e.to ? bandLabel(e.to) : ''}`
-              : e.from || e.to ? `${e.from ?? ''}${e.from && e.to ? ` ${toArrow} ` : ''}${e.to ?? ''}` : ''
+            // CHANGED 2026-12-20 (CodeRabbit PR #136 #3): untranslated Latin SSL/DNS statuses are an
+            // isolated LTR run with "→" (a "←" inside one Latin run pointed at the previous status).
+            const { text: detail, ltr } = timelineDetail(e, rtl, bandLabel)
             return (
               <li key={i} className="flex items-start gap-3">
                 <span aria-hidden className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
                 <div>
-                  <p className="text-sm" style={{ color: 'rgb(var(--ts-text-1))' }}>{x(`timeline.${e.kind}`)}{detail ? <span style={{ color: 'rgb(var(--ts-text-2))' }}> · {detail}</span> : null}</p>
+                  <p className="text-sm" style={{ color: 'rgb(var(--ts-text-1))' }}>{x(`timeline.${e.kind}`)}{detail ? <span style={{ color: 'rgb(var(--ts-text-2))' }}> · {ltr ? <bdi dir="ltr">{detail}</bdi> : detail}</span> : null}</p>
                   <p className="text-xs" style={{ color: 'rgb(var(--ts-text-3))' }}>{fmt(e.at)}</p>
                 </div>
               </li>

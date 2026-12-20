@@ -9,8 +9,9 @@
 //     that itself NAMES this subscription (subscription_id), at the plan's exact price, in INR;
 //   • that invoice's payment (GET /v1/payments/:id) — CAPTURED, at the exact price, in INR,
 //     pointing back at the same invoice (and the invoice at it).
-// Webhook references (payment / invoice id) are never trusted alone: they only choose which
-// payment is verified, and must link to this subscription's invoice.
+// The verified invoice is ALWAYS the subscription's EARLIEST paid invoice (its first charge), for
+// webhooks and reconciliation alike. Webhook references (payment / invoice id) never choose it and
+// are never trusted alone: they must merely appear among this subscription's listed invoices.
 //
 // Outcomes:
 //   verified    → the grant goes ahead and the evidence is stored with the record;
@@ -111,7 +112,7 @@ export function evaluateFirstPayment(
   if (invoices === 'incomplete') return { status: 'unavailable', reason: 'invoice_list_incomplete' }
   if (invoices.some((i) => i.subscriptionId != null && i.subscriptionId !== q.subscriptionId)) return { status: 'mismatch', reason: 'invoice_subscription' }
 
-  const sel = selectInvoice(q, invoices, payment)
+  const sel = selectInvoice(q, invoices)
   if ('status' in sel) return sel
   const inv = sel.invoice
   // Independent review 2026-12-20 (F2): the invoice must NAME this subscription. The server-side
@@ -136,7 +137,10 @@ export function evaluateFirstPayment(
   if (payment.invoiceId !== inv.id) return { status: 'mismatch', reason: 'payment_invoice_link' }
   if (payment.status && DEAD_PAYMENT.has(payment.status)) return { status: 'mismatch', reason: 'payment_failed_or_refunded', amount: payment.amount, currency: payment.currency }
   if (payment.status !== 'captured' || payment.captured === false) return { status: 'unavailable', reason: 'payment_not_captured' }
-  if (typeof payment.amountRefunded === 'number' && payment.amountRefunded > 0) return { status: 'mismatch', reason: 'payment_refunded', amount: payment.amount, currency: payment.currency }
+  // CodeRabbit PR136 #6: an unknown refund state is NOT proof of an unrefunded payment. Only a
+  // known 0 is accepted; a positive refund is a contradiction; missing / invalid → not provable yet.
+  if (typeof payment.amountRefunded !== 'number' || !Number.isFinite(payment.amountRefunded) || payment.amountRefunded < 0) return { status: 'unavailable', reason: 'payment_refund_state_unknown' }
+  if (payment.amountRefunded > 0) return { status: 'mismatch', reason: 'payment_refunded', amount: payment.amount, currency: payment.currency }
   if (payment.currency !== 'INR') return { status: 'mismatch', reason: 'currency', amount: payment.amount, currency: payment.currency }
   if (payment.amount !== q.expectedAmountPaise) return { status: 'mismatch', reason: 'amount', amount: payment.amount, currency: payment.currency }
 
@@ -147,45 +151,41 @@ export function evaluateFirstPayment(
 }
 
 /**
- * PURE: which invoice is the first payment's?
- *  - a referenced invoice id → that invoice of THIS subscription (missing → not available yet);
- *  - a referenced payment → the invoice it points at, which must be one of THIS subscription's;
- *  - no reference → the earliest PAID invoice of the subscription.
+ * PURE: which invoice is the first payment's? ALWAYS the EARLIEST paid invoice that names this
+ * subscription — the same rule for live webhooks (which carry references) and for reconciliation
+ * (which does not). CodeRabbit PR136 architecture finding: a webhook reference to a LATER
+ * exact-price charge must never bypass an earlier off-price / contradictory first charge.
+ * Webhook references never choose the invoice; they must merely be consistent with the listing:
+ *  - a referenced invoice id must be listed as one of THIS subscription's invoices;
+ *  - a referenced payment id must be the payment of one of THIS subscription's listed invoices.
+ * Otherwise the listing is not (yet) complete enough to decide → not available (retried later).
  */
-function selectInvoice(q: FirstPaymentQuery, invoices: ProviderInvoice[], payment: PaymentLookup | null): { invoice: ProviderInvoice } | FirstPaymentCheck {
-  if (q.invoiceId) {
-    const inv = invoices.find((i) => i.id === q.invoiceId)
-    return inv ? { invoice: inv } : { status: 'unavailable', reason: 'invoice_not_found' }
-  }
-  if (q.paymentId) {
-    if (payment === null || payment === 'not_found') return { status: 'unavailable', reason: 'payment_not_found' }
-    if (payment === 'error') return { status: 'unavailable', reason: 'payment_lookup_failed' }
-    if (payment.id !== q.paymentId) return { status: 'mismatch', reason: 'payment_reference' }
-    if (!payment.invoiceId) return { status: 'unavailable', reason: 'payment_without_invoice' }
-    const inv = invoices.find((i) => i.id === payment.invoiceId)
-    // the payment's invoice is not (yet) listed for this subscription: never accepted on the payment's word
-    return inv ? { invoice: inv } : { status: 'unavailable', reason: 'payment_not_linked_to_subscription' }
-  }
-  if (invoices.length === 0) return { status: 'unavailable', reason: 'invoice_missing' }
+function selectInvoice(q: FirstPaymentQuery, invoices: ProviderInvoice[]): { invoice: ProviderInvoice } | FirstPaymentCheck {
   // only invoices that name this subscription are candidates (F2)
   const own = invoices.filter((i) => i.subscriptionId === q.subscriptionId)
+  // references first: a referenced invoice / payment that is not (yet) listed as one of THIS
+  // subscription's is never accepted on the webhook's word (forged, foreign, or listing lag)
+  if (q.invoiceId && !own.some((i) => i.id === q.invoiceId)) return { status: 'unavailable', reason: 'invoice_not_found' }
+  if (q.paymentId && !own.some((i) => i.paymentId === q.paymentId)) return { status: 'unavailable', reason: 'payment_not_linked_to_subscription' }
+  if (invoices.length === 0) return { status: 'unavailable', reason: 'invoice_missing' }
   if (own.length === 0) return { status: 'unavailable', reason: 'invoice_subscription_unconfirmed' }
   const paid = own.filter((i) => i.status === 'paid')
   if (paid.length === 0) {
     return own.every((i) => i.status && VOID_INVOICE.has(i.status)) ? { status: 'mismatch', reason: 'invoice_void' } : { status: 'unavailable', reason: 'invoice_not_paid' }
   }
+  // an invoice without any time cannot be ordered against the others: not decidable yet
+  if (paid.length > 1 && paid.some((i) => i.paidAt == null && i.createdAt == null)) return { status: 'unavailable', reason: 'invoice_order_unknown' }
   const t = (i: ProviderInvoice) => i.paidAt ?? i.createdAt ?? Number.MAX_SAFE_INTEGER
   return { invoice: [...paid].sort((a, b) => t(a) - t(b) || a.id.localeCompare(b.id))[0] }
 }
 
 /**
- * PURE: the payment id to fetch for a query, given the subscription's invoices: the referenced
- * payment, else the referenced invoice's payment, else the earliest paid invoice's payment.
+ * PURE: the payment id to fetch for a query, given the subscription's invoices: the payment of the
+ * EARLIEST paid invoice of the subscription (the first charge) — never a webhook reference.
  */
 export function selectFirstPaymentId(q: FirstPaymentQuery, invoices: ProviderInvoice[] | null | 'incomplete'): string | null {
-  if (q.paymentId) return q.paymentId
   if (!Array.isArray(invoices)) return null
-  const sel = selectInvoice(q, invoices, null)
+  const sel = selectInvoice(q, invoices)
   return 'invoice' in sel ? sel.invoice.paymentId : null
 }
 
@@ -207,7 +207,13 @@ export function isFirstPaidGrant(current: Subscription | null, next: Subscriptio
   if (current?.firstPaymentVerified?.subscriptionId === S) return false
   if (!current || current.razorpaySubscriptionId !== S) return true
   if (neverPaidRecord(current)) return true
-  // a paid / ended record of the same subscription: earned when it held a paid period
+  // CodeRabbit PR136 #7: a period alone is not earned paid access. Only a record of the same
+  // subscription that actually HELD a paid tier with a period — and is not held or still awaiting
+  // first-payment verification for it — is exempt. A 'free' record (e.g. an activation stored while
+  // its plan id was unmapped) that later resolves to a paid tier is a FIRST paid grant.
+  if (!isPaidTier(current.plan)) return true
+  if (current.paymentHold?.subscriptionId === S || current.firstPaymentPending?.subscriptionId === S) return true
+  // a paid / ended paid-tier record of the same subscription: earned when it held a paid period
   return current.currentEnd == null
 }
 
@@ -309,15 +315,17 @@ export async function gateFirstPayment(
   if (!q || !opts.verify) return applyFirstPaymentGate(current, next, null, { now: opts.now, eventId: opts.eventId, attempted: false })
   const memoKey = firstPaymentMemoKey(S, opts.refs)
   let check = opts.memo?.get(memoKey)
-  let attempted = false
   if (!check) {
     if (!verificationBudgetLeft(current, S, opts.now)) return applyFirstPaymentGate(current, next, null, { now: opts.now, eventId: opts.eventId, attempted: false, exhausted: true })
     try { check = await opts.verify({ ...q, ...(opts.deadlineAt != null ? { deadlineAt: opts.deadlineAt } : {}) }) } catch { check = { status: 'unavailable', reason: 'lookup_failed' } }
     if (!check || typeof check !== 'object' || !('status' in check)) check = { status: 'unavailable', reason: 'lookup_failed' }
     opts.memo?.set(memoKey, check)
-    attempted = true
   }
-  return applyFirstPaymentGate(current, next, check, { now: opts.now, eventId: opts.eventId, attempted })
+  // CodeRabbit PR136 #8: the memo only ever holds results of provider checks made by THIS call
+  // chain, and every conflict retry re-decides from a FRESH record that does not yet contain this
+  // check. So the (single) provider check is counted in whichever attempt finally commits — also
+  // when that attempt reuses the memoised result (no second provider request is made).
+  return applyFirstPaymentGate(current, next, check, { now: opts.now, eventId: opts.eventId, attempted: true })
 }
 
 /** PURE: memo key of one verification (subscription + the webhook references that select the payment). */

@@ -91,7 +91,7 @@ export function isRazorpayConfigured(keyId: string | undefined | null): boolean 
 export function priceCheckedResolver(
   event: { type: string; amount: number | null; currency: string | null },
   base: (planId: string) => PlanIdentity | null = envPlanResolver,
-): ((planId: string) => PlanIdentity | null) & { paymentMatches: (identity: PlanIdentity, firstPayment: boolean) => boolean } {
+): ((planId: string) => PlanIdentity | null) & { paymentMatches: (identity: PlanIdentity, firstPayment: boolean) => boolean; identity: (planId: string) => PlanIdentity | null } {
   const resolver = (planId: string) => {
     const id = base(planId)
     if (!id) return null
@@ -99,7 +99,10 @@ export function priceCheckedResolver(
   }
   // PAY-1: the same rule, applied by the state machine to the tier it would actually grant
   // (also a stored tier kept for the same plan id), with the first payment held to the exact price.
-  return Object.assign(resolver, { paymentMatches: (identity: PlanIdentity, firstPayment: boolean) => paymentMatchesPlan(event, identity, firstPayment) })
+  // CodeRabbit PR136 #12: `identity` = the base resolver WITHOUT the payment check. applyTransition
+  // resolves the plan identity with it, so a contradictory payment is refused by paymentMatches
+  // (earned tier + period kept; a first payment held) instead of resolving the record to 'free'.
+  return Object.assign(resolver, { paymentMatches: (identity: PlanIdentity, firstPayment: boolean) => paymentMatchesPlan(event, identity, firstPayment), identity: base })
 }
 
 /**

@@ -21,7 +21,7 @@
 //     5xx so Razorpay redelivers; the ledger row stays unprocessed).
 // ─────────────────────────────────────────────────────────────────
 import {
-  applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, isDeferredDecision, isReviewDecision, supersede,
+  applyTransition, classifyEvent, pendingSubscription, resolvePlanIdentity, identityResolver, isDeferredDecision, isReviewDecision, supersede,
   retirePendingIds, isPaidTier, REPLACEMENT_TTL_MS, needsProviderConfirmation, contradictsProvider, auditActionFor,
 } from './webhook.ts'
 import { retireUnpaidCheckout } from './retirement.ts'
@@ -31,7 +31,7 @@ import type { ReplacementIntent } from './model.ts'
 import { envPlanResolver, priceCheckedResolver } from './plans.ts'
 import { gateFirstPayment, applyFirstPaymentGate, isFirstPaidGrant, firstPaymentMemoKey, refuseHeld } from './first-payment.ts'
 import type { FirstPaymentVerifier, FirstPaymentCheck, GateResult } from './first-payment.ts'
-import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, adoptionAuditId, deriveEntitlement } from './model.ts'
+import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, adoptionAuditId, healAuditId, deriveEntitlement } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 import { AtomicStoreRequiredError, RetryableStoreError } from '../store/conditional-commit.ts'
@@ -530,6 +530,27 @@ export async function adoptionAuditWrites(
   }]
 }
 
+/**
+ * CodeRabbit PR136 (architecture, minor): the audit entry of an ORDINARY reconcile heal, as a write
+ * for the heal's own atomic commit (same pattern as adoptionAuditWrites) — a heal is never committed
+ * without its durable audit record, so neither the cron's report deadline nor a failing report store
+ * can lose it. Deterministic id per (account, replaced version); same collection and entry shape as
+ * lib/ai/audit.ts. An entry that already exists is not written again.
+ */
+export async function healAuditWrites(
+  store: DocumentStore,
+  e: { uid: string; fromVersion: string; at: number; meta: Record<string, unknown> },
+): Promise<AtomicWrite[]> {
+  const id = healAuditId(e.uid, e.fromVersion)
+  if (await store.getVersioned(AUDIT_LOG, id)) return []
+  return [{
+    collection: AUDIT_LOG,
+    id,
+    data: { ts: e.at, action: 'billing.reconcile', actor: 'system', subject: e.uid, ok: true, meta: { ...e.meta, via: 'reconcile' } },
+    precondition: { exists: false },
+  }]
+}
+
 // ── Review markers on the ledger row (CodeRabbit M14 / R3-5 / R4-3) ──
 // The `result` string of a ledger row carries, after its outcome, one marker per review reason:
 //   `<outcome>;review=<reason>`            — a warning a human must see, NOT stored yet (pending)
@@ -635,7 +656,7 @@ function decide(current: Subscription | null, event: NormalizedSubEvent, resolve
   const changed = !!next && next !== current
   const unmappedPlan = !changed ? false
     : decision === 'adopt_replacement' ? next!.plan === 'free'
-      : decision === 'apply' ? resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan).unmapped
+      : decision === 'apply' ? resolvePlanIdentity(current, event.subscriptionId, event.planId, identityResolver(resolvePlan)).unmapped
         : false
   const result: ApplyResult = !next
     ? { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none', decision }
@@ -824,6 +845,18 @@ export async function processSubscriptionEvent(
  * query result) are retried too, so the daily reconcile keeps retrying until it is stored. A
  * warning that cannot be stored stays pending on the row (counted in `reviewsUnreported`).
  */
+/**
+ * CodeRabbit PR136 #9 / architecture (major): does the ledger still OWN work for subscription `id` —
+ * a deferred (unprocessed) row, or a processed row whose review warning is not stored yet? Read-only
+ * (one store query, no provider call). The reconcile sweep uses it so pending ledger work stays
+ * eligible INDEPENDENTLY of the subscription's lifecycle status (e.g. a plain expired record).
+ */
+export async function ledgerWorkPending(store: DocumentStore, subscriptionId: string): Promise<boolean> {
+  const rows = await store.query<BillingEvent>(BILLING_EVENTS, { where: [{ field: 'subscriptionId', op: '==', value: subscriptionId }] })
+  return rows.some(({ data: e }) => (e.processed !== true && e.status === 'deferred' && !!e.normalized && typeof e.normalized === 'object')
+    || (e.processed === true && pendingReviewsOf(e.result).length > 0))
+}
+
 export async function processDeferredEvents(
   store: DocumentStore,
   subscriptionId: string,

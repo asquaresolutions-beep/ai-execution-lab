@@ -26,6 +26,10 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8')
 let netCalls = 0
 globalThis.fetch = async () => { netCalls++; throw new Error('network disabled in test') }
 
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #15): never read or write a developer's STORE_FILE.
+// MemoryStore reads STORE_FILE once at module load, so it is cleared before anything imports it.
+delete process.env.STORE_FILE
+
 // ── Dummy env (never real values) so that, un-paused, the routes would proceed ──
 for (const k of Object.keys(process.env)) if (/^RAZORPAY_|^NEXT_PUBLIC_RAZORPAY/.test(k)) delete process.env[k]
 process.env.RAZORPAY_KEY_ID = 'rzp_test_dummy'
@@ -216,14 +220,24 @@ function memStore() {
 
 // ── Untouched files and scope (static) ────────────────────────────
 const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf8' })
-const MUST_BE_UNCHANGED = [
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #16): these 15 checks compared each file with commit 490c671
+// ("unchanged since"), which stopped being meaningful once later, reviewed billing work changed them
+// (they were 10 by-design failures). They now assert the property that diff was a proxy for: the pause
+// never reaches the unpaid paths (cancel, status, webhook, reconcile cron, billing library, verify,
+// pricing data, messages). Same 15 files, same check count.
+const PAUSE_OUT_OF_SCOPE = [
   'app/api/trustseal/billing/cancel/route.ts', 'app/api/trustseal/billing/status/route.ts',
   'app/api/trustseal/webhooks/razorpay/route.ts', 'app/api/cron/billing-reconcile/route.ts',
   'lib/billing/webhook.ts', 'lib/billing/reconcile.ts', 'lib/billing/writer.ts',
   'lib/billing/entitlement.ts', 'lib/billing/model.ts', 'lib/billing/enforce.ts', 'lib/billing/plans.ts', 'lib/billing/razorpay.ts',
   'app/api/trustseal/verify/route.ts', 'lib/trustseal/content/pricing-tiers.ts', 'lib/trustseal/messages',
 ]
-for (const f of MUST_BE_UNCHANGED) ok(`unchanged since 490c671: ${f}`, git('diff', '--name-only', '490c671', '--', f).trim() === '')
+const PAUSE_MARKERS = /billing\/pause|PAID_BILLING_PAUSED|BILLING_PAUSED_ERROR|BILLING_PAUSED_NOTICE|billingPausedNotice|billing_temporarily_unavailable/
+for (const f of PAUSE_OUT_OF_SCOPE) {
+  const files = git('ls-files', '--', f).trim().split('\n').filter(Boolean)
+  const hits = files.filter((p) => PAUSE_MARKERS.test(read(p)))
+  ok(`pause stays out of ${f} (${files.length} file(s); hits: ${hits.join(', ') || 'none'})`, files.length > 0 && hits.length === 0)
+}
 const importers = git('grep', '-l', "from '@/lib/billing/pause'", '--', 'app', 'components', 'lib').trim().split('\n').sort()
 ok(`pause imported only by the 3 paid routes + 3 UI files + JSON-LD (got ${importers.join(', ')})`, JSON.stringify(importers) === JSON.stringify([
   'app/api/trustseal/billing/reactivate/route.ts', 'app/api/trustseal/billing/subscribe/route.ts', 'app/api/trustseal/billing/upgrade/route.ts',
@@ -283,6 +297,16 @@ for (const loc of ['en', 'hi', 'es', 'ar']) {
   MOCKS['landing-prev'] = ts.transpileModule(prevSrc, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
   const { TrustSealLanding } = await import(pathToFileURL(path.join(ROOT, 'components/trustseal/home/landing.tsx')).href)
   const { TrustSealLanding: PrevLanding } = await import('mock:landing-prev')
+  // CHANGED 2026-12-20 (CodeRabbit PR #136 #16): "page outside the pricing section identical" compared
+  // the current page with landing.tsx at 3458555, so every later, unrelated homepage change (f4ca5b5:
+  // localisation, html lang, RTL arrows) failed it (4 by-design failures). It now compares the current
+  // page with the SAME current page rendered with the pause lifted: the pause may change only the
+  // pricing section. The Go Pro / prices / links checks against 3458555 are unchanged.
+  MOCKS['pause-off-home'] = `
+    export { BILLING_PAUSED_ERROR, BILLING_PAUSED_NOTICE, billingPausedNotice, billingErrorText, BILLING_PAUSED_NOTICE_IDS } from '${pathToFileURL(path.join(ROOT, 'lib/billing/pause.ts')).href}'
+    export const PAID_BILLING_PAUSED = false`
+  registerHooks({ resolve(spec, ctx, next) { return spec === '@/lib/billing/pause' && ctx.parentURL?.includes('home-unpaused') ? { url: 'mock:pause-off-home', shortCircuit: true } : next(spec, ctx) } })
+  const { TrustSealLanding: UnpausedLanding } = await import(pathToFileURL(path.join(ROOT, 'components/trustseal/home/landing.tsx')).href + '?home-unpaused')
   const esc = (v) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;')
   const hrefs = (h) => [...h.matchAll(/href="([^"]*)"/g)].map((m) => m[1])
   for (const loc of ['en', 'hi', 'es', 'ar']) {
@@ -300,7 +324,8 @@ for (const loc of ['en', 'hi', 'es', 'ar']) {
     const removed = [...hb]; for (const h of hn) { const i = removed.indexOf(h); if (i >= 0) removed.splice(i, 1) }
     ok(`homepage ${loc}: every other link unchanged (only the Go Pro dashboard link removed; got ${JSON.stringify(removed)})`, hn.length === hb.length - 1 && JSON.stringify(removed) === JSON.stringify([`/${loc}/dashboard`]) && hn.every((h) => hb.includes(h)))
     ok(`homepage ${loc}: no new contact destination`, !/mailto:/.test(now) && (html.match(/mailto:/g) || []).length === (prev.match(/mailto:/g) || []).length)
-    ok(`homepage ${loc}: page outside the pricing section identical`, html.replace(now, '') === prev.replace(before, ''))
+    const unpaused = renderToStaticMarkup(React.createElement(UnpausedLanding, { locale: loc })), unpausedSec = sec(unpaused)
+    ok(`homepage ${loc}: page outside the pricing section identical to the same page with the pause lifted`, unpausedSec.length > 200 && !unpausedSec.includes('data-paid-cta-disabled') && now.includes('data-paid-cta-disabled') && html.replace(now, '') === unpaused.replace(unpausedSec, ''))
   }
 }
 
@@ -318,7 +343,19 @@ const esc = (v) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, 
 const reEsc = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // ── Server-side 503 gate untouched by the hardening commit ───────
-for (const n of ['subscribe', 'reactivate', 'upgrade']) ok(`${n}: route unchanged since 3fd8e33 (503 gate intact)`, git('diff', '--name-only', '3fd8e33', '--', `app/api/trustseal/billing/${n}/route.ts`).trim() === '')
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #16): "route unchanged since 3fd8e33" failed by design once the
+// reviewed billing-safety work changed these routes (3 failures). It now asserts the gate itself: the
+// pause module's constant and error code are imported, the gate occurs exactly once, it returns 503 with
+// that code and no-store, and nothing (rate limit, store, Razorpay) precedes it after the auth check.
+const GATE = "if (PAID_BILLING_PAUSED) {\n    return NextResponse.json({ error: BILLING_PAUSED_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })\n  }"
+for (const n of ['subscribe', 'reactivate', 'upgrade']) {
+  const src = read(`app/api/trustseal/billing/${n}/route.ts`)
+  const body = src.slice(src.indexOf('export async function POST')), iGate = body.indexOf(GATE)
+  const iAfter = Math.min(...['billingRateLimited(', 'getStore(', 'getEntitlement(', 'getSubscription(', 'createSubscription(', 'updateSubscriptionPlan(', 'findSubscriptionByOperation('].map((f) => { const i = body.indexOf(f); return i < 0 ? Infinity : i }))
+  ok(`${n}: 503 pause gate intact (imported, exactly once, before rate limit / store / Razorpay)`,
+    /import \{[^}]*\bPAID_BILLING_PAUSED\b[^}]*\} from '@\/lib\/billing\/pause'/.test(src) && /import \{[^}]*\bBILLING_PAUSED_ERROR\b[^}]*\} from '@\/lib\/billing\/pause'/.test(src) &&
+    src.split('if (PAID_BILLING_PAUSED)').length === 2 && iGate > 0 && iGate < iAfter && body.indexOf("{ error: 'unauthorized' }") < iGate)
+}
 ok('pause constant/code/notices unchanged since 3fd8e33', /PAID_BILLING_PAUSED: boolean = true/.test(read('lib/billing/pause.ts')) && git('show', '3fd8e33:lib/billing/pause.ts').split('\n').every((line) => read('lib/billing/pause.ts').includes(line)))
 
 // ── billingErrorText: pause code → localised notice, others unchanged ──

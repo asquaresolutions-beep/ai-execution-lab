@@ -17,6 +17,13 @@ import path from 'node:path'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
+// CHANGED 2026-12-20 (CodeRabbit PR #136 #15, applied harness-wide): MemoryStore reads STORE_FILE once
+// at module load, so an inherited STORE_FILE would make any eval read and overwrite a developer's store
+// file. This preload runs before every eval module, so it is cleared here. The only suite that needs
+// a file-backed store (eval/fixtures/memory-store-file-mode.mjs) opts in with EVAL_STORE_FILE_OPT_IN=1
+// and a STORE_FILE inside its own temp directory.
+if (process.env.EVAL_STORE_FILE_OPT_IN !== '1') delete process.env.STORE_FILE
+
 function tryCandidates(base) {
   for (const c of [base + '.ts', base + '.tsx', path.join(base, 'index.ts'), base]) {
     if (existsSync(c) && path.extname(c)) return c

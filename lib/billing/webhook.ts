@@ -210,8 +210,19 @@ export type PlanResolver = ((planId: string) => PlanIdentity | null) & {
    * false → the payment contradicts the plan: no paid state is granted (paymentHold).
    */
   paymentMatches?: (identity: PlanIdentity, firstPayment: boolean) => boolean
+  /**
+   * CodeRabbit PR136 #12: the plan-IDENTITY resolver without any payment check (a price-checked
+   * resolver exposes its base). Plan identity must never depend on payment validity: a payment that
+   * contradicts the plan is refused by paymentMatches instead of making the record 'free'.
+   */
+  identity?: (planId: string) => PlanIdentity | null
 }
 const NO_PLANS: PlanResolver = () => null
+
+/** PURE: the identity-only view of a resolver (its `identity` base when price-checked, else itself). */
+export function identityResolver(r: PlanResolver): PlanResolver {
+  return r.identity ?? r
+}
 
 export interface ResolvedPlan {
   plan: BillingPlan
@@ -422,7 +433,10 @@ function paymentNote(event: NormalizedSubEvent) {
 function refuseForPayment(current: Subscription | null, event: NormalizedSubEvent, granted: Subscription): Subscription {
   const note = paymentNote(event)
   if (neverPaidRecord(current)) return { ...holdUnpaid(current?.status ?? 'created', granted), paymentHold: note, lastPaymentReview: note }
-  return { ...keepUnpaidEvidence(current as Subscription, granted), lastPaymentReview: note }
+  // CodeRabbit PR136 #12: the already-earned TIER is kept too (a contradictory charge naming another
+  // plan must neither change the plan nor revoke the paid period it already had).
+  const prev = current as Subscription
+  return { ...keepUnpaidEvidence(prev, granted), plan: prev.plan, interval: prev.interval, razorpayPlanId: prev.razorpayPlanId, lastPaymentReview: note }
 }
 
 /** PURE: has this account explicitly moved away from subscription `id`? */
@@ -657,12 +671,19 @@ export function applyTransition(
 
   if (current && decision === 'adopt_replacement') {
     const intent = current.replacementIntent as ReplacementIntent
+    // CodeRabbit PR136 #11: an event without a fixed target status (subscription.updated) adopts
+    // with the status Razorpay REPORTS for the replacement (halted / cancelled / completed are kept
+    // as such — never assumed active). Unknown or unpaid ('created') → not adopted: the replacement
+    // stays pending (same rule as reconcileReplacement's 'unknown_status').
+    const fixed = STATUS_BY_EVENT[event.type]
+    const adoptStatus = fixed ?? (event.razorpayStatus ? mapRazorpayStatus(event.razorpayStatus) : null)
+    if (!adoptStatus || adoptStatus === 'created') return current
     const adopted = adoptReplacement(current, intent, {
       subscriptionId: event.subscriptionId,
-      status: STATUS_BY_EVENT[event.type] ?? 'active',
+      status: adoptStatus,
       currentStart: event.currentStart,
       currentEnd: event.currentEnd,
-      cancelAtCycleEnd: event.cancelAtCycleEnd === true,
+      cancelAtCycleEnd: event.cancelAtCycleEnd === true || (adoptStatus === 'cancelled' && event.currentEnd != null && event.currentEnd > event.createdAt),
       lastEventId: event.eventId,
       lastEventAt: event.createdAt,
       at: event.createdAt,
@@ -691,7 +712,10 @@ export function applyTransition(
 
   const uid = (current?.accountId ?? event.uid) as string
   const next: Subscription = { ...(current ?? skeleton(uid, event.subscriptionId)) }
-  const resolved = resolvePlanIdentity(current, event.subscriptionId, event.planId, resolvePlan)
+  // CodeRabbit PR136 #12: the plan IDENTITY is resolved independently of payment validity; the
+  // payment is then checked against the tier that would be granted (paymentContradictsGrant), so
+  // a contradictory charge is refused WITHOUT turning an earned paid record into 'free'.
+  const resolved = resolvePlanIdentity(current, event.subscriptionId, event.planId, identityResolver(resolvePlan))
   next.plan = resolved.plan
   next.interval = resolved.interval
   if (event.subscriptionId) next.razorpaySubscriptionId = event.subscriptionId
