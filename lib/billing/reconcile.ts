@@ -16,7 +16,7 @@
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
 import { reconcileSubscription } from './webhook.ts'
-import type { RazorpaySnapshot } from './webhook.ts'
+import type { RazorpaySnapshot, BillingOpts } from './webhook.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
@@ -31,6 +31,7 @@ export interface ReconcileOutcome {
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
   skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot'
+  planConflict?: boolean // Release 1: Razorpay's plan id contradicted the stored tier (no tier change, no extension)
 }
 
 /** Reconcile one account's subscription against Razorpay. Fail-closed + idempotent. */
@@ -39,7 +40,7 @@ export async function reconcileAccount(
   fetcher: SubscriptionFetcher,
   uid: string,
   now: number = Date.now(),
-  opts: { paused?: boolean } = {}, // paused defaults to PAID_BILLING_PAUSED (Release 1 first-grant hold)
+  opts: BillingOpts = {}, // paused defaults to PAID_BILLING_PAUSED (Release 1 first-grant hold); env to process.env
 ): Promise<ReconcileOutcome> {
   const local = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
   const from = local?.status ?? 'none'
@@ -56,10 +57,11 @@ export async function reconcileAccount(
   if (!snap) return { uid, changed: false, healed: false, from, to: from, skipped: 'no_snapshot' }
 
   const r = reconcileSubscription(local, snap, now, opts)
-  if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to }
+  const pc = r.planConflict ? { planConflict: true } : {}
+  if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to, ...pc }
 
   await store.set<Subscription>(SUBSCRIPTIONS, r.next.id, r.next)
-  return { uid, changed: true, healed: true, from: r.from, to: r.to }
+  return { uid, changed: true, healed: true, from: r.from, to: r.to, ...pc }
 }
 
 export interface ReconcileSweep {
@@ -80,7 +82,7 @@ const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', '
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number; paused?: boolean } = {},
+  opts: { now?: number; limit?: number; paused?: boolean; env?: Record<string, string | undefined> } = {},
 ): Promise<ReconcileSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 100
@@ -96,7 +98,10 @@ export async function reconcileDue(
     for (const row of rows) {
       if (seen.has(row.id)) continue
       seen.add(row.id)
-      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, opts.paused === undefined ? {} : { paused: opts.paused }))
+      const fwd: BillingOpts = {}
+      if (opts.paused !== undefined) fwd.paused = opts.paused
+      if (opts.env !== undefined) fwd.env = opts.env
+      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, fwd))
     }
   }
 

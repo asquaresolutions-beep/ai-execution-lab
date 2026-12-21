@@ -96,8 +96,13 @@ ok('transition: immediate cancel → cancelAtCycleEnd false', cancelNow.status =
 eq('transition: completed → expired', applyTransition(recovered, E('subscription.completed', 'e7', {}, T + 5), UNPAUSED).status, 'expired')
 
 // updated → status unchanged, planId refreshed
-const updated = applyTransition(recovered, E('subscription.updated', 'e8', { plan_id: 'plan_pro_yearly' }, T + 6), UNPAUSED)
+// CHANGED (Release 1 Business protection): a NEW plan id is only adopted when it is configured evidence
+// of the stored tier, so this call configures both ids as Pro (fake ids; assertion unchanged).
+const PRO_CONFIGURED = { paused: false, env: { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_pro_monthly', RAZORPAY_PLAN_PRO_YEARLY: 'plan_pro_yearly' } }
+const updated = applyTransition(recovered, E('subscription.updated', 'e8', { plan_id: 'plan_pro_yearly' }, T + 6), PRO_CONFIGURED)
 ok('transition: updated keeps status, refreshes planId', updated.status === 'active' && updated.razorpayPlanId === 'plan_pro_yearly')
+const unknownPlan = applyTransition(recovered, E('subscription.updated', 'e8b', { plan_id: 'plan_pro_yearly' }, T + 6), { paused: false, env: {} })
+ok('transition: an UNCONFIGURED new plan id is not adopted (fail closed; status kept)', unknownPlan.status === 'active' && unknownPlan.razorpayPlanId === recovered.razorpayPlanId && unknownPlan.plan === recovered.plan)
 
 // ── IDEMPOTENCY ───────────────────────────────────────────────────
 const again = applyTransition(charged, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1), UNPAUSED)

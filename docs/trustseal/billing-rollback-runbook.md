@@ -118,4 +118,13 @@ reactivations and upgrades on every release listed above.
   are acknowledged as `noop` and kept in the ledger).
 - Read-only check after a Release 1 deploy (owner): count of `ts_subscriptions` whose
   `firstPaymentPending.reason` is `paused_unverified` (aggregate only).
+- **Business tier.** Code older than this change (master included) rewrites `plan` to `pro` on every
+  reconcile heal, so a Business record is downgraded by its first healed renewal, recovery or cancel.
+  Release 1 keeps the stored tier. A Razorpay plan id counts as evidence only when it is the id already
+  on the record or a configured id of the stored tier (`RAZORPAY_PLAN_{PRO,BUSINESS}_{MONTHLY,YEARLY}`).
+  Contradictory or unknown ids never raise the tier and never extend paid access: a stored Pro record on a
+  Business id renews as Pro, and a stored Business record on a Pro or unknown id keeps its tier and period
+  and records only a cancel / halt. The reconcile result marks such records with `planConflict`. The cron
+  route does not report it yet, so these records lapse at the end of their period unless the owner
+  resolves them. Rolling back below this change brings the downgrade back.
 - The ledger effect in §4 step 3.

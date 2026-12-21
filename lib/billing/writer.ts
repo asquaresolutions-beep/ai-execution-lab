@@ -14,7 +14,7 @@
 //     double-applies or downgrades.
 // ─────────────────────────────────────────────────────────────────
 import { applyTransition, pendingSubscription } from './webhook.ts'
-import type { NormalizedSubEvent } from './webhook.ts'
+import type { NormalizedSubEvent, BillingOpts } from './webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
@@ -79,7 +79,7 @@ export interface ApplyResult {
  * persist only when state actually changed. No account (no notes.uid, no existing
  * doc) or a no-op (idempotent / out-of-order) returns applied=false.
  */
-export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent, opts: { paused?: boolean } = {}): Promise<ApplyResult> {
+export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent, opts: BillingOpts = {}): Promise<ApplyResult> {
   const uid = event.uid
   const current = uid ? (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null : null
   const next = applyTransition(current, event, opts) // opts.paused defaults to PAID_BILLING_PAUSED

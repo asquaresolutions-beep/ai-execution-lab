@@ -14,8 +14,55 @@
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan } from '@/lib/billing/model'
-import { billingHoldFor, managedByFirstPaymentRelease, grantCapable, earnedPaidAccess, pausedFirstGrantHold } from './model.ts'
+import { billingHoldFor, managedByFirstPaymentRelease, grantCapable, earnedPaidAccess, pausedFirstGrantHold, paidAccessUntil } from './model.ts'
 import { PAID_BILLING_PAUSED } from './pause.ts'
+import { planEvidenceTier } from './plans.ts'
+
+/** Options of the state machine / reconcile (tests inject them; production passes none). */
+export interface BillingOpts {
+  paused?: boolean                              // defaults to PAID_BILLING_PAUSED
+  env?: Record<string, string | undefined>      // plan-id configuration; defaults to process.env
+}
+
+/**
+ * How a change may set the TIER (Release 1 — Business protection). The stored tier is set at
+ * /subscribe (or /upgrade) time; a Razorpay plan id only counts as evidence of a tier when it is the
+ * id already stored on the record or a configured plan id of that tier (planEvidenceTier).
+ *  - trust      : no contradiction — record `tier` (the stored tier when there is one).
+ *  - proOnly    : stored Pro, the plan id is a configured BUSINESS id — never raise the tier; the change
+ *                 applies as Pro (a Pro renewal is not lost) and the stored plan id is kept, so the
+ *                 conflict stays visible to every later run.
+ *  - reduceOnly : stored Business with a Pro / unknown id, or stored Pro with an unknown id that differs
+ *                 from the stored one — the tier, plan id and paid period are kept; only a change that does
+ *                 not extend paid access (paidAccessUntil) is applied. A Business customer never silently
+ *                 becomes Pro, and contradictory evidence never grants or extends a tier.
+ */
+export type PlanRule = { mode: 'trust'; tier: BillingPlan } | { mode: 'proOnly' } | { mode: 'reduceOnly' }
+export function planRule(
+  local: Subscription | null,
+  planId: string | null | undefined,
+  fallback: BillingPlan,
+  env: Record<string, string | undefined> = process.env,
+): PlanRule {
+  const stored = local?.plan === 'pro' || local?.plan === 'business' ? local.plan : null
+  const seen = planEvidenceTier(planId, env)
+  if (!local || !stored) return { mode: 'trust', tier: seen ?? fallback }
+  if (!planId || planId === local.razorpayPlanId || seen === stored) return { mode: 'trust', tier: stored }
+  if (stored === 'pro' && seen === 'business') return { mode: 'proOnly' }
+  if (stored === 'pro' && seen === null && !local.razorpayPlanId) return { mode: 'trust', tier: 'pro' } // nothing on record to contradict
+  return { mode: 'reduceOnly' }
+}
+
+/** Apply a non-trust PlanRule to `next` (computed from `current`). */
+function constrainTier(current: Subscription, next: Subscription, rule: PlanRule): void {
+  if (rule.mode === 'trust') { next.plan = rule.tier; return }
+  next.razorpayPlanId = current.razorpayPlanId
+  if (rule.mode === 'proOnly') { next.plan = 'pro'; return }
+  next.plan = current.plan
+  next.currentStart = current.currentStart
+  next.currentEnd = current.currentEnd
+  next.cancelAtCycleEnd = current.cancelAtCycleEnd || next.cancelAtCycleEnd
+}
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
 export type BillingAuditAction =
@@ -179,7 +226,7 @@ function skeleton(uid: string, subscriptionId: string): Subscription {
  *  - Returns null only when no account can be resolved (no current doc AND no
  *    notes.uid on the event) — the caller logs/skips.
  */
-export function applyTransition(current: Subscription | null, event: NormalizedSubEvent, opts: { paused?: boolean } = {}): Subscription | null {
+export function applyTransition(current: Subscription | null, event: NormalizedSubEvent, opts: BillingOpts = {}): Subscription | null {
   const uid = current?.accountId ?? event.uid
   if (!uid) return null // cannot map event to an account
 
@@ -245,6 +292,11 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
       break
   }
 
+  // Release 1 — Business protection: the tier never follows an unproven plan id (see planRule).
+  const rule = planRule(current, event.planId, current?.plan ?? 'pro', opts.env)
+  if (current) constrainTier(current, next, rule)
+  else if (rule.mode === 'trust') next.plan = rule.tier
+
   // Release 1 — paid billing PAUSED: a FIRST paid grant (this record never earned paid access on this
   // subscription) is not granted. The record stays unpaid, keeps the subscription identity, and gets a
   // durable firstPaymentPending note (paused_unverified) with the event's references; the hold keeps it
@@ -261,6 +313,11 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
     held.updatedAt = event.createdAt
     return held
   }
+
+  // Contradictory plan evidence: apply only a change that does not extend paid access, and only when it
+  // changes something (status / scheduled cancel); otherwise the event is a no-op on this record.
+  if (rule.mode === 'reduceOnly' && current && (paidAccessUntil(next) > paidAccessUntil(current)
+    || (next.status === current.status && next.cancelAtCycleEnd === current.cancelAtCycleEnd))) return current
 
   next.lastEventId = event.eventId
   next.lastEventAt = event.createdAt
@@ -325,6 +382,7 @@ export interface ReconcileResult {
   next: Subscription | null
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
+  planConflict?: boolean   // Release 1: the snapshot's plan id contradicted the stored tier (planRule)
 }
 
 /**
@@ -332,7 +390,7 @@ export interface ReconcileResult {
  * (no write) when there is no drift, no account can be resolved, or the snapshot
  * status is unrecognized (fail-closed — never downgrade on an unknown status).
  */
-export function reconcileSubscription(local: Subscription | null, snap: RazorpaySnapshot, now: number, opts: { paused?: boolean } = {}): ReconcileResult {
+export function reconcileSubscription(local: Subscription | null, snap: RazorpaySnapshot, now: number, opts: BillingOpts = {}): ReconcileResult {
   const uid = local?.accountId ?? snap.uid
   if (!uid) return { changed: false, next: null, from: local?.status ?? 'none', to: 'none' }
 
@@ -355,7 +413,6 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
 
   const base = local ?? skeleton(uid, snap.subscriptionId)
   const next: Subscription = { ...base }
-  next.plan = 'pro'
   next.status = mapped
   next.razorpaySubscriptionId = snap.subscriptionId
   if (snap.planId) next.razorpayPlanId = snap.planId
@@ -366,6 +423,16 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
   next.cancelAtCycleEnd = snap.cancelAtCycleEnd === true
     || (mapped === 'cancelled' && snap.currentEnd != null && snap.currentEnd > now)
   next.updatedAt = now
+
+  // Release 1 — Business protection: the heal keeps the stored tier (this path used to write 'pro' on
+  // every heal, downgrading a Business record); an unproven plan id never raises it (see planRule).
+  const rule = planRule(local, snap.planId, 'pro', opts.env)
+  if (local) constrainTier(local, next, rule)
+  else if (rule.mode === 'trust') next.plan = rule.tier
+  const planConflict = rule.mode !== 'trust'
+  if (local && rule.mode === 'reduceOnly' && paidAccessUntil(next) > paidAccessUntil(local)) {
+    return { changed: false, next: local, from: local.status, to: local.status, planConflict }
+  }
 
   // Release 1 — paid billing PAUSED: a snapshot is not proof of payment. A FIRST paid grant is held
   // (same rule and record as the webhook path); an already-paying subscription heals as before.
@@ -385,7 +452,7 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
     || local.currentStart !== next.currentStart
     || local.razorpayPlanId !== next.razorpayPlanId
     || local.cancelAtCycleEnd !== next.cancelAtCycleEnd
-  if (!changed) return { changed: false, next: local, from: local.status, to: local.status }
+  if (!changed) return { changed: false, next: local, from: local.status, to: local.status, ...(planConflict ? { planConflict } : {}) }
 
-  return { changed: true, next, from: local?.status ?? 'none', to: next.status }
+  return { changed: true, next, from: local?.status ?? 'none', to: next.status, ...(planConflict ? { planConflict } : {}) }
 }

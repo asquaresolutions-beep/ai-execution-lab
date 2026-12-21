@@ -43,6 +43,23 @@ export function planTierForRazorpayPlanId(
   return businessIds.includes(planId) ? 'business' : 'pro'
 }
 
+/**
+ * The tier a Razorpay plan id is EVIDENCE of: 'business' or 'pro' only when it is one of the configured
+ * plan ids of exactly that tier. null when the id is missing, is not a configured id (unknown), or is
+ * configured for both tiers (contradictory configuration). Unlike planTierForRazorpayPlanId, an
+ * unknown id is NOT read as Pro: callers decide how to fail closed.
+ */
+export function planEvidenceTier(
+  planId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): Exclude<BillingPlan, 'free'> | null {
+  if (!planId) return null
+  const isBusiness = [env.RAZORPAY_PLAN_BUSINESS_MONTHLY, env.RAZORPAY_PLAN_BUSINESS_YEARLY].includes(planId)
+  const isPro = [env.RAZORPAY_PLAN_PRO_MONTHLY, env.RAZORPAY_PLAN_PRO_YEARLY].includes(planId)
+  if (isBusiness === isPro) return null
+  return isBusiness ? 'business' : 'pro'
+}
+
 /** True when the configured Razorpay key is a TEST-mode key. */
 export function isTestModeKey(keyId: string | undefined | null): boolean {
   return !!keyId && keyId.startsWith('rzp_test_')

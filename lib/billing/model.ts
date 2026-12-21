@@ -309,3 +309,18 @@ export function deriveEntitlement(sub: Subscription | null | undefined, now: num
   }
   return freeEntitlement(s) // created / expired / none
 }
+
+/**
+ * PURE: the last instant `sub` can grant paid access under deriveEntitlement (-Infinity = never):
+ * active / past_due → currentEnd + GRACE_MS, cancelled / halted → currentEnd. Lets a caller check that
+ * a change never extends paid access (contradictory plan evidence may only reduce it).
+ */
+export function paidAccessUntil(sub: Subscription | null | undefined): number {
+  if (!sub || (sub.plan !== 'pro' && sub.plan !== 'business')) return -Infinity
+  if (billingHoldFor(sub, sub.razorpaySubscriptionId)) return -Infinity
+  const end = sub.currentEnd
+  if (typeof end !== 'number') return -Infinity
+  if (sub.status === 'active' || sub.status === 'past_due') return end + GRACE_MS
+  if (sub.status === 'cancelled' || sub.status === 'halted') return end
+  return -Infinity
+}
