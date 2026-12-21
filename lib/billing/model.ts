@@ -54,12 +54,29 @@ export interface Subscription {
   firstPaymentVerified?: FirstPaymentEvidence | null
   /** A first payment of this subscription still awaiting provider verification → it grants nothing. */
   firstPaymentPending?: FirstPaymentPending | null
+  // Other fields of the first-payment release, read here only to recognise a record it manages
+  // (shapes are that release's; this release never interprets or writes them).
+  replacementIntent?: Record<string, unknown> | null
+  supersededSubscriptions?: unknown[] | null
+  lastLedgerEventId?: string | null
 }
 
 /** Release 1: shapes written by the first-payment / PAY-1 release (read-only here). */
 export interface PaymentNote { subscriptionId: string; eventId: string; amount: number | null; currency: string | null; at: number }
 export interface FirstPaymentEvidence { subscriptionId: string; invoiceId: string; paymentId: string; amount: number; currency: 'INR'; planId: string; verifiedAt: number }
 export interface FirstPaymentPending { subscriptionId: string; reason: string; attempts: number; firstAt: number; lastAt: number; lastCheckId?: string | null }
+
+/**
+ * Release 1 — PURE: has the first-payment release (PR #136) managed this record? True when it carries
+ * any field only that release writes. Such a record's replacements and superseded subscriptions
+ * need that release's first-payment verification, which this release cannot perform.
+ */
+export function managedByFirstPaymentRelease(sub: Subscription | null | undefined): boolean {
+  if (!sub) return false
+  return sub.paymentHold != null || sub.lastPaymentReview != null || sub.firstPaymentVerified != null
+    || sub.firstPaymentPending != null || sub.replacementIntent != null || sub.lastLedgerEventId != null
+    || (Array.isArray(sub.supersededSubscriptions) && sub.supersededSubscriptions.length > 0)
+}
 
 /**
  * Release 1 — PURE: is subscription `subscriptionId` HELD on this record (PAY-1 paymentHold) or

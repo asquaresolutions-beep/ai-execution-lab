@@ -7,6 +7,12 @@
 //   • @/lib/store/adapter     → a real in-memory MemoryStore behind a recorder that counts
 //                               every read and every write
 // Global fetch throws, so any network attempt fails the run. Env values are dummies.
+// CHANGED 2026-12-21 (owner-approved, compatibility only): the mocks also cover the interfaces the
+// first-payment release (PR #136) uses — Razorpay findSubscriptionByOperation and
+// verifyFirstPaymentWithRazorpay (recorded like every other call, returning the real result
+// types), and the store's getVersioned / commitAtomic / create, which DELEGATE to the real
+// MemoryStore when it implements them (reads and every committed write are counted exactly like
+// get / set). On a MemoryStore without them (master) they still throw, as before.
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-emergency-pause.mjs
 import fs from 'node:fs'
 import path from 'node:path'
@@ -38,10 +44,14 @@ const MOCKS = {
   '@/lib/trustseal/account': `export async function requireUser() { return globalThis.__T.user }`,
   '@/lib/billing/razorpay': `
     const T = () => globalThis.__T
-    export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock_new', shortUrl: 'https://example.invalid/checkout', customerId: null } }
+    export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock_new', status: 'created', shortUrl: 'https://example.invalid/checkout', planId: a.planId, customerId: null } }
     export async function updateSubscriptionPlan(id, plan) { T().rzp.push(['updateSubscriptionPlan', plan]); return true }
     export async function cancelSubscription(id, atEnd) { T().rzp.push(['cancelSubscription', id]); return true }
-    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return T().snapshot }`,
+    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return T().snapshot }
+    // read-only lookups of the first-payment release; results use the real FindByOperationResult /
+    // FirstPaymentCheck shapes (no subscription found; verification unavailable = fail-closed)
+    export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q.operationId]); return { status: 'not_found' } }
+    export async function verifyFirstPaymentWithRazorpay(q) { T().rzp.push(['verifyFirstPaymentWithRazorpay', q.subscriptionId]); return { status: 'unavailable', reason: 'lookup_failed' } }`,
   '@/lib/store/adapter': `
     import { MemoryStore } from ${JSON.stringify(MEM_URL)}
     const T = () => globalThis.__T
@@ -57,7 +67,11 @@ const MOCKS = {
       async delete(c, id) { rec('delete')(c, id); return T().mem.delete(c, id) },
       async increment(c, id, f, by) { rec('increment')(c, id); return T().mem.increment(c, id, f, by) },
     }
-    for (const k of ['create', 'getVersioned', 'commitAtomic']) store[k] = async () => { throw new Error('unexpected store method ' + k) }
+    const real = (k) => typeof T().mem[k] === 'function'
+    const missing = (k) => async () => { throw new Error('unexpected store method ' + k) }
+    store.create = async (c, id, d) => { if (!real('create')) return missing('create')(); rec('create')(c, id); return T().mem.create(c, id, d) }
+    store.getVersioned = async (c, id) => { if (!real('getVersioned')) return missing('getVersioned')(); T().reads++; return T().mem.getVersioned(c, id) }
+    store.commitAtomic = async (ws) => { if (!real('commitAtomic')) return missing('commitAtomic')(); for (const w of ws) rec('commit')(w.collection, w.id); return T().mem.commitAtomic(ws) }
     export function getStore() { return store }`,
   'pause-off': `export const PAID_BILLING_PAUSED = false
     export const BILLING_PAUSED_ERROR = 'billing_temporarily_unavailable'`,

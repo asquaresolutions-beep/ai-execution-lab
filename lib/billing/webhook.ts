@@ -14,7 +14,7 @@
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan } from '@/lib/billing/model'
-import { billingHoldFor } from './model.ts'
+import { billingHoldFor, managedByFirstPaymentRelease } from './model.ts'
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
 export type BillingAuditAction =
@@ -186,6 +186,12 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
     if (current.lastEventId === event.eventId) return current // idempotent replay
     if (current.lastEventAt != null && event.createdAt < current.lastEventAt) return current // out-of-order
   }
+
+  // Release 1: a record managed by the first-payment release never ADOPTS another subscription here
+  // (a replacement, or a superseded one sending a late event): adopting it would grant or change
+  // paid access without that release's first-payment verification. The stored subscription and
+  // its paid period are kept; recovery is that release's own reconcile, which verifies first.
+  if (current && current.razorpaySubscriptionId && event.subscriptionId !== current.razorpaySubscriptionId && managedByFirstPaymentRelease(current)) return current
 
   // Release 1: never grant or adopt a HELD subscription (paymentHold / firstPaymentPending).
   if (current && billingHoldFor(current, event.subscriptionId)) {
