@@ -6,7 +6,7 @@
 //   • requires an ACTIVE paid subscription that is currently 'pro' (not business)
 //   • requires the Business plan id to be configured (RAZORPAY_PLAN_BUSINESS_MONTHLY)
 import { NextResponse } from 'next/server'
-import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
+import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR, IN_PLACE_UPGRADE_ENABLED, UPGRADE_UNAVAILABLE_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
 import { getStore } from '@/lib/store/adapter'
 import { getEntitlement, getSubscription } from '@/lib/billing/entitlement'
@@ -23,6 +23,10 @@ export async function POST(req: Request) {
   // Razorpay call or write.
   if (PAID_BILLING_PAUSED) {
     return NextResponse.json({ error: BILLING_PAUSED_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })
+  }
+  // The in-place upgrade stays off until it is verified against provider evidence (lib/billing/pause.ts).
+  if (!IN_PLACE_UPGRADE_ENABLED) {
+    return NextResponse.json({ error: UPGRADE_UNAVAILABLE_ERROR }, { status: 503, headers: { 'cache-control': 'private, no-store' } })
   }
 
   const ent = await getEntitlement(user.uid)

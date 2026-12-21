@@ -73,8 +73,14 @@ const MOCKS = {
     store.getVersioned = async (c, id) => { if (!real('getVersioned')) return missing('getVersioned')(); T().reads++; return T().mem.getVersioned(c, id) }
     store.commitAtomic = async (ws) => { if (!real('commitAtomic')) return missing('commitAtomic')(); for (const w of ws) rec('commit')(w.collection, w.id); return T().mem.commitAtomic(ws) }
     export function getStore() { return store }`,
+  // CHANGED 2026-12-22 (UI/billing safety review): the in-place upgrade now has its own switch,
+  // IN_PLACE_UPGRADE_ENABLED (false in lib/billing/pause.ts). The pause-lifted control turns it on as
+  // well, so it still proves the pause gate alone is what blocks /upgrade. With the real switch the
+  // upgrade stays at 503 upgrade_unavailable: test-trustseal-billing-ui-safety.mjs asserts that.
   'pause-off': `export const PAID_BILLING_PAUSED = false
-    export const BILLING_PAUSED_ERROR = 'billing_temporarily_unavailable'`,
+    export const BILLING_PAUSED_ERROR = 'billing_temporarily_unavailable'
+    export const IN_PLACE_UPGRADE_ENABLED = true
+    export const UPGRADE_UNAVAILABLE_ERROR = 'upgrade_unavailable'`,
 }
 function resolveFile(base) {
   for (const c of [base, base + '.ts', base + '.tsx', path.join(base, 'index.ts')]) if (fs.existsSync(c) && fs.statSync(c).isFile()) return pathToFileURL(c).href

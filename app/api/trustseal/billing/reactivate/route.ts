@@ -15,7 +15,7 @@ import { PAID_BILLING_PAUSED, BILLING_PAUSED_ERROR } from '@/lib/billing/pause'
 import { requireUser } from '@/lib/trustseal/account'
 import { getSubscription } from '@/lib/billing/entitlement'
 import { createSubscription } from '@/lib/billing/razorpay'
-import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
+import { reactivationOption, isRazorpayConfigured } from '@/lib/billing/plans'
 
 export const dynamic = 'force-dynamic'
 
@@ -37,8 +37,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'not_cancel_scheduled' }, { status: 409 })
   }
 
-  const opt = sub.interval ? planOption(sub.interval) : null
-  if (!opt) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
+  // Tier-aware: the record's OWN tier and interval (a Business customer is never re-sold Pro).
+  const choice = reactivationOption(sub)
+  if ('error' in choice) return NextResponse.json({ error: choice.error }, { status: choice.status })
+  const opt = choice.opt
   const planId = process.env[opt.envVar]
   if (!planId) return NextResponse.json({ error: 'plan_not_configured' }, { status: 503 })
 
