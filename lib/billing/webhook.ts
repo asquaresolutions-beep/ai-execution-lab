@@ -14,7 +14,8 @@
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan } from '@/lib/billing/model'
-import { billingHoldFor, managedByFirstPaymentRelease } from './model.ts'
+import { billingHoldFor, managedByFirstPaymentRelease, grantCapable, earnedPaidAccess, pausedFirstGrantHold } from './model.ts'
+import { PAID_BILLING_PAUSED } from './pause.ts'
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
 export type BillingAuditAction =
@@ -178,7 +179,7 @@ function skeleton(uid: string, subscriptionId: string): Subscription {
  *  - Returns null only when no account can be resolved (no current doc AND no
  *    notes.uid on the event) — the caller logs/skips.
  */
-export function applyTransition(current: Subscription | null, event: NormalizedSubEvent): Subscription | null {
+export function applyTransition(current: Subscription | null, event: NormalizedSubEvent, opts: { paused?: boolean } = {}): Subscription | null {
   const uid = current?.accountId ?? event.uid
   if (!uid) return null // cannot map event to an account
 
@@ -203,6 +204,12 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
     held.updatedAt = event.createdAt
     return held
   }
+
+  // Release 1 — paid billing PAUSED (lib/billing/pause.ts): never ADOPT a different subscription onto
+  // a stored record, whatever the event (an old checkout paid late, or a late event of an abandoned
+  // one): the stored subscription, its status and its paid period are kept.
+  const paused = opts.paused ?? PAID_BILLING_PAUSED
+  if (paused && current && current.razorpaySubscriptionId && event.subscriptionId !== current.razorpaySubscriptionId) return current
 
   const next: Subscription = { ...(current ?? skeleton(uid, event.subscriptionId)) }
   // Preserve the tier set at /subscribe time (pro/business); only default to 'pro'
@@ -236,6 +243,23 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
     // authenticated / pending / halted / completed: keep currentEnd as-is.
     default:
       break
+  }
+
+  // Release 1 — paid billing PAUSED: a FIRST paid grant (this record never earned paid access on this
+  // subscription) is not granted. The record stays unpaid, keeps the subscription identity, and gets a
+  // durable firstPaymentPending note (paused_unverified) with the event's references; the hold keeps it
+  // unpaid until the first-payment release verifies the payment with Razorpay. Renewals, recovery,
+  // cancellation and halt of an already-paying subscription are not first grants and apply as before.
+  if (paused && grantCapable(next) && !earnedPaidAccess(current, event.subscriptionId)) {
+    const held = pausedFirstGrantHold(current ?? skeleton(uid, event.subscriptionId), mapped ?? current?.status ?? 'created', {
+      source: 'webhook', accountId: uid, subscriptionId: event.subscriptionId, eventId: event.eventId, eventType: event.type,
+      razorpayStatus: event.razorpayStatus, planId: event.planId, paymentId: event.paymentId, invoiceId: event.invoiceId,
+      amount: event.amount, currency: event.currency, currentStart: event.currentStart, currentEnd: event.currentEnd, at: event.createdAt,
+    })
+    held.lastEventId = event.eventId
+    held.lastEventAt = event.createdAt
+    held.updatedAt = event.createdAt
+    return held
   }
 
   next.lastEventId = event.eventId
@@ -308,7 +332,7 @@ export interface ReconcileResult {
  * (no write) when there is no drift, no account can be resolved, or the snapshot
  * status is unrecognized (fail-closed — never downgrade on an unknown status).
  */
-export function reconcileSubscription(local: Subscription | null, snap: RazorpaySnapshot, now: number): ReconcileResult {
+export function reconcileSubscription(local: Subscription | null, snap: RazorpaySnapshot, now: number, opts: { paused?: boolean } = {}): ReconcileResult {
   const uid = local?.accountId ?? snap.uid
   if (!uid) return { changed: false, next: null, from: local?.status ?? 'none', to: 'none' }
 
@@ -321,6 +345,12 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
     if (!held) return { changed: false, next: local, from: local.status, to: local.status }
     held.updatedAt = now
     return { changed: true, next: held, from: local.status, to: held.status }
+  }
+
+  // Release 1 — paid billing PAUSED: never adopt a snapshot of a different subscription.
+  const paused = opts.paused ?? PAID_BILLING_PAUSED
+  if (paused && local && local.razorpaySubscriptionId && snap.subscriptionId !== local.razorpaySubscriptionId) {
+    return { changed: false, next: local, from: local.status, to: local.status }
   }
 
   const base = local ?? skeleton(uid, snap.subscriptionId)
@@ -336,6 +366,18 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
   next.cancelAtCycleEnd = snap.cancelAtCycleEnd === true
     || (mapped === 'cancelled' && snap.currentEnd != null && snap.currentEnd > now)
   next.updatedAt = now
+
+  // Release 1 — paid billing PAUSED: a snapshot is not proof of payment. A FIRST paid grant is held
+  // (same rule and record as the webhook path); an already-paying subscription heals as before.
+  if (paused && grantCapable(next) && !earnedPaidAccess(local, snap.subscriptionId)) {
+    const held = pausedFirstGrantHold(base, mapped, {
+      source: 'reconcile', accountId: uid, subscriptionId: snap.subscriptionId, eventId: null, eventType: null,
+      razorpayStatus: snap.status, planId: snap.planId, paymentId: null, invoiceId: null, amount: null, currency: null,
+      currentStart: snap.currentStart, currentEnd: snap.currentEnd, at: now,
+    })
+    held.updatedAt = now
+    return { changed: true, next: held, from: local?.status ?? 'none', to: held.status }
+  }
 
   const changed = !local
     || local.status !== next.status

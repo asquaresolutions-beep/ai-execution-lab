@@ -59,9 +59,39 @@ export interface Subscription {
   replacementIntent?: Record<string, unknown> | null
   supersededSubscriptions?: unknown[] | null
   lastLedgerEventId?: string | null
+  /** Release 1: what a first paid grant refused while paid billing is paused carried (see PausedGrantEvidence). */
+  pausedGrantEvidence?: PausedGrantEvidence | null
 }
 
-/** Release 1: shapes written by the first-payment / PAY-1 release (read-only here). */
+/**
+ * Release 1: firstPaymentPending.reason of a first paid grant refused while PAID_BILLING_PAUSED is set.
+ * The record stays unpaid until the first-payment release verifies that payment with Razorpay.
+ */
+export const PAUSED_UNVERIFIED = 'paused_unverified'
+
+/**
+ * Release 1: the identity and provider references a refused first grant carried (webhook event or
+ * reconcile snapshot). Recorded for the verifying release and for owner review; it is NOT evidence of
+ * payment and never grants anything — Razorpay is asked again before any entitlement.
+ */
+export interface PausedGrantEvidence {
+  source: 'webhook' | 'reconcile'
+  accountId: string
+  subscriptionId: string
+  eventId: string | null
+  eventType: string | null
+  razorpayStatus: string | null
+  planId: string | null
+  paymentId: string | null
+  invoiceId: string | null
+  amount: number | null
+  currency: string | null
+  currentStart: number | null
+  currentEnd: number | null
+  at: number
+}
+
+/** Release 1: shapes of the first-payment / PAY-1 release. This release writes only FirstPaymentPending (paused_unverified). */
 export interface PaymentNote { subscriptionId: string; eventId: string; amount: number | null; currency: string | null; at: number }
 export interface FirstPaymentEvidence { subscriptionId: string; invoiceId: string; paymentId: string; amount: number; currency: 'INR'; planId: string; verifiedAt: number }
 export interface FirstPaymentPending { subscriptionId: string; reason: string; attempts: number; firstAt: number; lastAt: number; lastCheckId?: string | null }
@@ -76,6 +106,7 @@ export function managedByFirstPaymentRelease(sub: Subscription | null | undefine
   return sub.paymentHold != null || sub.lastPaymentReview != null || sub.firstPaymentVerified != null
     || sub.firstPaymentPending != null || sub.replacementIntent != null || sub.lastLedgerEventId != null
     || (Array.isArray(sub.supersededSubscriptions) && sub.supersededSubscriptions.length > 0)
+    || sub.pausedGrantEvidence != null
 }
 
 /**
@@ -88,6 +119,59 @@ export function billingHoldFor(sub: Subscription | null | undefined, subscriptio
   if (sub.paymentHold?.subscriptionId === subscriptionId) return 'payment_hold'
   if (sub.firstPaymentPending?.subscriptionId === subscriptionId) return 'first_payment_pending'
   return null
+}
+
+/**
+ * Release 1 — PURE: can `sub` grant a paid tier (deriveEntitlement)? A paid tier in a paid state, or
+ * any paid-tier record carrying a period (cancelled / halted ride out their period). Same rule as the
+ * first-payment release's isFirstPaidGrant.
+ */
+export function grantCapable(sub: Subscription | null | undefined): boolean {
+  if (!sub || (sub.plan !== 'pro' && sub.plan !== 'business')) return false
+  return sub.status === 'active' || sub.status === 'past_due' || sub.status === 'halted' || typeof sub.currentEnd === 'number'
+}
+
+/**
+ * Release 1 — PURE: has `current` already EARNED paid access on subscription `subscriptionId`? True for
+ * a verified first payment of it, or a paid-tier record of that same subscription that is not
+ * created / none, not held, and holds a paid period (an existing paying customer: renewals, recovery,
+ * cancellation and halt keep working). Anything else is a FIRST paid grant. Mirrors the exemption in
+ * the first-payment release's isFirstPaidGrant.
+ */
+export function earnedPaidAccess(current: Subscription | null | undefined, subscriptionId: string | null | undefined): boolean {
+  if (!current || !subscriptionId) return false
+  if (current.firstPaymentVerified?.subscriptionId === subscriptionId) return true
+  if (current.razorpaySubscriptionId !== subscriptionId) return false
+  if (current.status === 'created' || current.status === 'none') return false
+  if (current.plan !== 'pro' && current.plan !== 'business') return false
+  if (billingHoldFor(current, subscriptionId)) return false
+  return typeof current.currentEnd === 'number'
+}
+
+/**
+ * Release 1 — PURE: the record kept for a FIRST paid grant refused while paid billing is paused: no
+ * paid state, no period, the subscription identity of `subscriptionId`, and a durable
+ * firstPaymentPending note (reason paused_unverified) with the refused grant's references. The
+ * hold (billingHoldFor) then keeps every later event and snapshot of that subscription unpaid until
+ * the first-payment release verifies its first payment with Razorpay.
+ */
+export function pausedFirstGrantHold(
+  base: Subscription,
+  status: SubscriptionStatus,
+  evidence: PausedGrantEvidence,
+): Subscription {
+  const paidStatus = status === 'active' || status === 'past_due' || status === 'halted'
+  return {
+    ...base,
+    status: paidStatus ? (base.status === 'none' ? 'created' : base.status) : status,
+    razorpaySubscriptionId: evidence.subscriptionId,
+    razorpayPlanId: evidence.planId ?? base.razorpayPlanId,
+    currentStart: null,
+    currentEnd: null,
+    cancelAtCycleEnd: false,
+    firstPaymentPending: { subscriptionId: evidence.subscriptionId, reason: PAUSED_UNVERIFIED, attempts: 0, firstAt: evidence.at, lastAt: evidence.at, lastCheckId: null },
+    pausedGrantEvidence: evidence,
+  }
 }
 
 // Append-only webhook log; doc id = Razorpay event id (the idempotency key).

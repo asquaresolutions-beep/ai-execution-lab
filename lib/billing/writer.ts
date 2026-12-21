@@ -79,10 +79,10 @@ export interface ApplyResult {
  * persist only when state actually changed. No account (no notes.uid, no existing
  * doc) or a no-op (idempotent / out-of-order) returns applied=false.
  */
-export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent): Promise<ApplyResult> {
+export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent, opts: { paused?: boolean } = {}): Promise<ApplyResult> {
   const uid = event.uid
   const current = uid ? (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null : null
-  const next = applyTransition(current, event)
+  const next = applyTransition(current, event, opts) // opts.paused defaults to PAID_BILLING_PAUSED
 
   if (!next) return { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none' }
   if (current && next === current) return { applied: false, previousStatus: current.status, nextStatus: current.status }

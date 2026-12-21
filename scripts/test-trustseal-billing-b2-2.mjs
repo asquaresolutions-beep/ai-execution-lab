@@ -9,6 +9,11 @@ import fs from 'node:fs'
 import { persistEventOnce, applyAndUpsert, markProcessed } from '../lib/billing/writer.ts'
 import { parseRazorpayEvent, auditActionFor } from '../lib/billing/webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
+// CHANGED 2026-12-21 (Release 1 paused first-grant hold): these assertions pin the subscription state
+// machine with paid billing ACTIVE. While PAID_BILLING_PAUSED is set, Release 1 holds a FIRST paid grant
+// (scripts/test-trustseal-billing-paused-grant.mjs pins that), so every call here passes UNPAUSED
+// explicitly. No assertion, input or expected value was changed.
+const UNPAUSED = { paused: false }
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -63,22 +68,22 @@ const E = (event, eventId, over = {}, createdAtSec = T) => parseRazorpayEvent(pa
 // ── applyAndUpsert: state writes ──────────────────────────────────
 {
   const s = fakeStore()
-  const r1 = await applyAndUpsert(s, E('subscription.activated', 'e1'))
+  const r1 = await applyAndUpsert(s, E('subscription.activated', 'e1'), UNPAUSED)
   ok('apply: activated → applied, none→active', r1.applied && r1.previousStatus === 'none' && r1.nextStatus === 'active')
   ok('apply: subscription persisted active pro', (await s.get(SUBSCRIPTIONS, 'user_1')).data.status === 'active')
 
-  const r2 = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 55 * 86400 }, T + 1))
+  const r2 = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 55 * 86400 }, T + 1), UNPAUSED)
   ok('apply: charged renewal → applied active→active', r2.applied && r2.previousStatus === 'active' && r2.nextStatus === 'active')
 
-  const rIdem = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1))
+  const rIdem = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1), UNPAUSED)
   ok('apply: same eventId again → applied=false (idempotent state machine)', rIdem.applied === false)
   ok('apply: idempotent no-op did NOT change currentEnd', (await s.get(SUBSCRIPTIONS, 'user_1')).data.currentEnd === (T + 55 * 86400) * 1000)
 
-  const rStale = await applyAndUpsert(s, E('subscription.pending', 'e_old', {}, T - 100))
+  const rStale = await applyAndUpsert(s, E('subscription.pending', 'e_old', {}, T - 100), UNPAUSED)
   ok('apply: out-of-order older event → applied=false', rStale.applied === false)
   ok('apply: stale event did NOT downgrade status', (await s.get(SUBSCRIPTIONS, 'user_1')).data.status === 'active')
 
-  const rNoUid = await applyAndUpsert(s, E('subscription.activated', 'e_nouid', { notes: {} }))
+  const rNoUid = await applyAndUpsert(s, E('subscription.activated', 'e_nouid', { notes: {} }), UNPAUSED)
   ok('apply: event without uid → applied=false (unmappable)', rNoUid.applied === false && rNoUid.nextStatus === 'none')
 }
 
@@ -96,7 +101,7 @@ eq('audit: →created = null (not audited)', auditActionFor('none', 'created'), 
 async function ingest(store, event, digest = 'd') {
   const { firstSeen } = await persistEventOnce(store, event, digest)
   if (!firstSeen) return { duplicate: true }
-  const r = await applyAndUpsert(store, event)
+  const r = await applyAndUpsert(store, event, UNPAUSED)
   await markProcessed(store, event.eventId, r.applied ? `applied:${r.nextStatus}` : 'noop')
   const action = r.applied && r.nextStatus !== 'none' ? auditActionFor(r.previousStatus, r.nextStatus) : null
   return { duplicate: false, ...r, action }

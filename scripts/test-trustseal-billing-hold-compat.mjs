@@ -13,6 +13,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PAID_BILLING_PAUSED } from '../lib/billing/pause.ts'
+// CHANGED 2026-12-21: four pre-existing-behaviour checks below now run with paid billing explicitly
+// UNPAUSED (their expectations are unchanged) and each gains its PAUSED counterpart (first grant held).
+const UNPAUSED = { paused: false }
 
 globalThis.fetch = async () => { throw new Error('network disabled in test') }
 
@@ -105,8 +108,10 @@ ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
   ok('reconcile: a verified paid customer still heals (halted) and keeps its held-replacement note', vp.changed === true && vp.next.status === 'halted' && same(vp.next.paymentHold, note('sub_syn_NEW')) && same(vp.next.firstPaymentVerified, evidence('sub_syn_OLD')))
   const rn = reconcileSubscription(legacyPaid(), snap({ subscriptionId: 'sub_syn_L', currentEnd: T + 50 * DAY, currentStart: T + 20 * DAY }), NOW)
   ok('reconcile: a legacy paid customer renews its period as before', rn.changed === true && rn.next.status === 'active' && rn.next.currentEnd === T + 50 * DAY)
-  const fresh = reconcileSubscription(base(), snap(), NOW)
+  const fresh = reconcileSubscription(base(), snap(), NOW, UNPAUSED)
   ok('reconcile: an UNHELD created record heals to active as before (pre-existing behaviour unchanged)', fresh.changed === true && fresh.next.status === 'active' && isPaid(fresh.next))
+  const freshP = reconcileSubscription(base(), snap(), NOW)
+  ok('reconcile (PAUSED): an unheld created record is NOT healed to paid — held paused_unverified', freshP.changed === true && freshP.next.status === 'created' && freshP.next.currentEnd == null && !isPaid(freshP.next) && freshP.next.firstPaymentPending?.reason === 'paused_unverified')
 
   // the service (store + fetcher)
   const s = fakeStore()
@@ -153,8 +158,10 @@ ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
   ok('webhook: a verified paid customer\'s cancellation keeps the paid period (ride-out) as before', cn.status === 'cancelled' && cn.cancelAtCycleEnd === true && isPaid(cn) && !isPaid(cn, T + 20 * DAY))
   const la = applyTransition(legacyPaid(), evt('subscription.charged', 'evt_syn_l', { sub: 'sub_syn_L', start: T + 20 * DAY, end: T + 50 * DAY, at: T + 20 * DAY }))
   ok('webhook: a legacy paid customer renews as before', la.status === 'active' && la.currentEnd === T + 50 * DAY)
-  const act = applyTransition(base(), evt('subscription.activated', 'evt_syn_fresh'))
+  const act = applyTransition(base(), evt('subscription.activated', 'evt_syn_fresh'), UNPAUSED)
   ok('webhook: an UNHELD record is activated as before (pre-existing behaviour unchanged)', act.status === 'active' && isPaid(act))
+  const actP = applyTransition(base(), evt('subscription.activated', 'evt_syn_fresh'))
+  ok('webhook (PAUSED): an unheld record is NOT activated — held paused_unverified', actP.status === 'created' && actP.currentEnd == null && !isPaid(actP) && actP.firstPaymentPending?.reason === 'paused_unverified')
   const replay = applyTransition(heldOwn({ lastEventId: 'evt_syn_same' }), evt('subscription.cancelled', 'evt_syn_same'))
   ok('webhook: an idempotent replay is still a no-op for a held record', replay.status === 'created')
   ok('heldTransition: pure rules', heldTransition(heldOwn(), 'sub_syn_X', 'cancelled') === null && heldTransition(heldOwn(), 'sub_syn_H', 'active') === null
@@ -194,8 +201,11 @@ ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
   ok('managed: a renewal of the STORED subscription still applies', own.currentEnd === T + 50 * DAY && own.status === 'active')
   ok('managed: plain legacy / pending records are not managed', !managedByFirstPaymentRelease(legacyPaid()) && !managedByFirstPaymentRelease(base()) && !managedByFirstPaymentRelease(null)
     && !managedByFirstPaymentRelease(legacyPaid({ paymentHold: null, firstPaymentVerified: null, supersededSubscriptions: [] })))
-  const adopt = applyTransition(legacyPaid(), evt('subscription.activated', 'evt_syn_legacy_new', { sub: 'sub_syn_L2' }))
+  const adopt = applyTransition(legacyPaid(), evt('subscription.activated', 'evt_syn_legacy_new', { sub: 'sub_syn_L2' }), UNPAUSED)
   ok('legacy (unmanaged): an event of another subscription is adopted exactly as before Release 1', adopt.razorpaySubscriptionId === 'sub_syn_L2' && adopt.status === 'active')
+  const lp = legacyPaid()
+  const adoptP = applyTransition(lp, evt('subscription.activated', 'evt_syn_legacy_new', { sub: 'sub_syn_L2' }))
+  ok('legacy (unmanaged, PAUSED): an event of another subscription is NOT adopted; the record is unchanged', adoptP === lp)
 }
 
 // ═══════════ event ordering and missing evidence ═══════════
@@ -205,8 +215,10 @@ ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
   const paid = paidOld({ lastEventAt: T + 5 * DAY })
   ok('ordering: an OLDER pending event cannot downgrade a verified paid customer', applyTransition(paid, evt('subscription.pending', 'evt_syn_old_p', { sub: 'sub_syn_OLD', at: T + DAY })) === paid)
   const noEnd = parseRazorpayEvent({ entity: 'event', event: 'subscription.activated', created_at: S(T + DAY), payload: { subscription: { entity: { id: 'sub_syn_H', plan_id: 'plan_syn_pro_m', status: 'active', notes: { uid: 'user_syn' } } } } }, 'evt_syn_noend')
-  const a = applyTransition(base(), noEnd)
+  const a = applyTransition(base(), noEnd, UNPAUSED)
   ok('evidence: an activation WITHOUT a period grants nothing (fail-closed)', a.status === 'active' && a.currentEnd == null && !isPaid(a))
+  const aP = applyTransition(base(), noEnd)
+  ok('evidence (PAUSED): an activation WITHOUT a period is held, grants nothing', aP.status === 'created' && aP.currentEnd == null && !isPaid(aP) && aP.firstPaymentPending?.reason === 'paused_unverified')
   const r = reconcileSubscription(base(), snap({ currentEnd: null, currentStart: null }), NOW)
   ok('evidence: a snapshot WITHOUT a period grants nothing', !isPaid(r.next))
   const u = reconcileSubscription(paidOld(), snap({ subscriptionId: 'sub_syn_OLD', status: 'weird_status' }), NOW)

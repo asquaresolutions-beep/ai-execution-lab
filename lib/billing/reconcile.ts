@@ -39,6 +39,7 @@ export async function reconcileAccount(
   fetcher: SubscriptionFetcher,
   uid: string,
   now: number = Date.now(),
+  opts: { paused?: boolean } = {}, // paused defaults to PAID_BILLING_PAUSED (Release 1 first-grant hold)
 ): Promise<ReconcileOutcome> {
   const local = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
   const from = local?.status ?? 'none'
@@ -54,7 +55,7 @@ export async function reconcileAccount(
   }
   if (!snap) return { uid, changed: false, healed: false, from, to: from, skipped: 'no_snapshot' }
 
-  const r = reconcileSubscription(local, snap, now)
+  const r = reconcileSubscription(local, snap, now, opts)
   if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to }
 
   await store.set<Subscription>(SUBSCRIPTIONS, r.next.id, r.next)
@@ -79,7 +80,7 @@ const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', '
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number } = {},
+  opts: { now?: number; limit?: number; paused?: boolean } = {},
 ): Promise<ReconcileSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 100
@@ -95,7 +96,7 @@ export async function reconcileDue(
     for (const row of rows) {
       if (seen.has(row.id)) continue
       seen.add(row.id)
-      outcomes.push(await reconcileAccount(store, fetcher, row.id, now))
+      outcomes.push(await reconcileAccount(store, fetcher, row.id, now, opts.paused === undefined ? {} : { paused: opts.paused }))
     }
   }
 
