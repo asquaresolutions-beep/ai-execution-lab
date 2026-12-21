@@ -177,17 +177,24 @@ ok('no network attempt so far', netCalls === 0)
 }
 ok('no network attempt at all', netCalls === 0)
 
-// ── 3. Scope (static) ────────────────────────────────────────────
+// ── 3. Scope of the ORIGINAL PR #137 change (static, historical) ──
+// CHANGED 2026-12-21 (owner-approved): the scope check is pinned to PR #137's own, immutable commit
+// range ae87224..5b7f12f (5b7f12f = the PR #137 merge; ae87224 = its first parent, the production
+// base). It no longer compares the WORKING TREE with ae87224, which rejected every later, separately
+// reviewed billing change (e.g. the billing hold-compat Release 1). The pause's security contract
+// itself is enforced by the behavioural assertions above and the gate-order assertions below,
+// which run against the CURRENT code. Requires both commits in the clone (no shallow clone): a
+// missing commit makes git throw and the run fail — it is never skipped.
 const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf8' })
-const BASE = 'ae87224a49d5976fd6752ddec364731c6d04eae6'
-const changed = git('diff', '--name-only', BASE, '--').trim().split('\n').filter(Boolean)
-const untracked = git('ls-files', '--others', '--exclude-standard').trim().split('\n').filter(Boolean)
-const all = [...new Set([...changed, ...untracked])].sort()
+const PR137_BASE = 'ae87224a49d5976fd6752ddec364731c6d04eae6'
+const PR137_HEAD = '5b7f12f27e34ad33b6b7e02a14f89cef1c2145f6'
 const ALLOWED = ['app/api/trustseal/billing/reactivate/route.ts', 'app/api/trustseal/billing/subscribe/route.ts', 'app/api/trustseal/billing/upgrade/route.ts', 'lib/billing/pause.ts', 'scripts/test-trustseal-billing-emergency-pause.mjs']
-ok(`scope: only the pause module, the three routes and this test differ from ${BASE.slice(0, 7)} (got ${all.join(', ')})`, all.every((f) => ALLOWED.includes(f)))
+ok('scope: the PR #137 range is the merge and its first parent (provenance)', git('rev-parse', `${PR137_HEAD}^1`).trim() === PR137_BASE)
+const pr137 = git('diff', '--name-only', PR137_BASE, PR137_HEAD, '--').trim().split('\n').filter(Boolean).sort()
+ok(`scope: PR #137 (${PR137_BASE.slice(0, 7)}..${PR137_HEAD.slice(0, 7)}) changed EXACTLY the pause module, the three routes and this test (got ${pr137.join(', ')})`, JSON.stringify(pr137) === JSON.stringify([...ALLOWED].sort()))
 for (const f of ['app/api/trustseal/billing/cancel/route.ts', 'app/api/trustseal/billing/status/route.ts', 'app/api/trustseal/webhooks/razorpay/route.ts', 'app/api/cron/billing-reconcile/route.ts', 'lib/billing']) {
-  const d = git('diff', '--name-only', BASE, '--', f).trim().split('\n').filter((x) => x && x !== 'lib/billing/pause.ts')
-  ok(`scope: ${f} unchanged`, d.length === 0)
+  const d = git('diff', '--name-only', PR137_BASE, PR137_HEAD, '--', f).trim().split('\n').filter((x) => x && x !== 'lib/billing/pause.ts')
+  ok(`scope: PR #137 left ${f} unchanged`, d.length === 0)
 }
 for (const name of ['subscribe', 'reactivate', 'upgrade']) {
   const src = fs.readFileSync(path.join(ROOT, `app/api/trustseal/billing/${name}/route.ts`), 'utf8')
