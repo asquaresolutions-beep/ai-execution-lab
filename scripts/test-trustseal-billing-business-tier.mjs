@@ -24,6 +24,9 @@ let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)))
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+// The record without the plan-conflict marker (and the bookkeeping a marker-only write stamps).
+const bare = (r) => { if (!r) return r; const { planConflict, lastEventId, lastEventAt, updatedAt, ...rest } = r; return rest }
+const sameBut = (a, b) => same(bare(a), bare(b))
 
 function fakeStore() {
   const m = new Map(); const k = (c, id) => `${c}/${id}`; let writes = 0
@@ -32,6 +35,7 @@ function fakeStore() {
     async get(c, id) { const v = m.get(k(c, id)); return v ? { id, data: clone(v) } : null },
     async set(c, id, d) { writes++; m.set(k(c, id), clone(d)); return id },
     async update(c, id, p) { writes++; m.set(k(c, id), { ...(m.get(k(c, id)) || {}), ...clone(p) }) },
+    async create(c, id, d) { if (m.has(k(c, id))) return false; writes++; m.set(k(c, id), clone(d)); return true },
     async delete(c, id) { m.delete(k(c, id)) },
     async query(c, opts = {}) {
       let rows = [...m.entries()].filter(([key]) => key.startsWith(c + '/')).map(([key, data]) => ({ id: key.slice(c.length + 1), data: clone(data) }))
@@ -173,7 +177,14 @@ for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURE
   const legacyNoId = pro({ razorpayPlanId: null })
   const s2 = store(legacyNoId)
   await reconcileAccount(s2, fetcher(renewed({ planId: 'plan_syn_unlisted' })), UID, NOW, UNCONFIGURED)
-  ok('legacy Pro record with no stored plan id: renewal still applies as Pro (nothing on record to contradict)', rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 50 * DAY)
+  // CHANGED (plan-conflict parity with Phase 1): an EARNED Pro record with no stored plan id has a verified
+  // period; an unknown id is not evidence of its tier, so it is now a reduce_only conflict like on Phase 1
+  // (tier and period kept, not extended, reported) instead of a renewal. A never-paid record is unchanged:
+  // it never receives a grant from it (paired check below).
+  ok('legacy EARNED Pro record with no stored plan id, unknown id: tier and period kept, NOT extended, conflict recorded', rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 20 * DAY && rec(s2).planConflict?.mode === 'reduce_only' && rec(s2).planConflict?.seenTier === null)
+  const s3 = store(pendingSubscription(UID, { interval: 'monthly', razorpaySubscriptionId: SUB, razorpayPlanId: null, plan: 'pro' }, T))
+  await reconcileAccount(s3, fetcher(renewed({ planId: 'plan_syn_unlisted' })), UID, NOW, UNCONFIGURED)
+  ok('… paired: a NEVER-paid Pro record on that unknown id gets no paid access and no conflict marker', tier(rec(s3), T + 40 * DAY) === 'free' && !rec(s3).planConflict)
 }
 
 // ── 7. unknown plan id ──────────────────────────────────────────────────────────────────────────
@@ -181,10 +192,13 @@ for (const [who, mk, ent] of [['Business', biz, 'business'], ['Pro', pro, 'pro']
   const before = mk()
   const s = store(before)
   const out = await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_unknown' })), UID, NOW, CFG)
-  ok(`unknown id (${who}, reconcile renewal): no write, tier and period kept, conflict reported`, out.changed === false && s.writes() === 0 && same(rec(s), before) && out.planConflict === true && tier(rec(s)) === ent)
+  // CHANGED (observability): the conflict is now PERSISTED on the first run (one marker write, nothing
+  // else changes), so the earlier "no write" became "only the marker is written".
+  ok(`unknown id (${who}, reconcile renewal): only the conflict marker is written; tier and period kept, conflict reported`, out.changed === true && sameBut(rec(s), before) && rec(s).updatedAt === NOW && rec(s).planConflict?.mode === 'reduce_only' && out.planConflict === true && out.conflictReport?.state === 'open' && tier(rec(s)) === ent)
   const s2 = store(before)
   const r = await applyAndUpsert(s2, evt('subscription.charged', 'evt_syn_unk_' + who, { planId: 'plan_syn_unknown' }), CFG)
-  ok(`unknown id (${who}, webhook charge): not applied, no extension, tier kept`, r.applied === false && same(rec(s2), before) && tier(rec(s2), T + 40 * DAY) === 'free')
+  // CHANGED (observability): applied=true for the marker-only write (conflictOnly: no status audit).
+  ok(`unknown id (${who}, webhook charge): marker only, no extension, tier kept`, r.applied === true && r.conflictOnly === true && r.planConflict?.state === 'open' && sameBut(rec(s2), before) && tier(rec(s2), T + 40 * DAY) === 'free')
 }
 {
   const s = store(biz())
@@ -198,10 +212,11 @@ for (const [who, mk, ent] of [['Business', biz, 'business'], ['Pro', pro, 'pro']
   const before = biz()
   const s = store(before)
   const out = await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_pro_m' })), UID, NOW, CFG)
-  ok('stored Business, snapshot on a Pro id: NOT silently downgraded, NOT extended, conflict reported', out.changed === false && same(rec(s), before) && out.planConflict === true && tier(rec(s)) === 'business')
+  // CHANGED (observability): the conflict marker is written (only it); see section 12.
+  ok('stored Business, snapshot on a Pro id: NOT silently downgraded, NOT extended, conflict recorded + reported', sameBut(rec(s), before) && rec(s).planConflict?.seenTier === 'pro' && out.planConflict === true && tier(rec(s)) === 'business')
   const s2 = store(before)
   const r = await applyAndUpsert(s2, evt('subscription.charged', 'evt_syn_con', { planId: 'plan_syn_pro_m' }), CFG)
-  ok('stored Business, webhook charge on a Pro id: not applied, tier kept, no extension', r.applied === false && same(rec(s2), before))
+  ok('stored Business, webhook charge on a Pro id: marker only, tier kept, no extension', r.conflictOnly === true && sameBut(rec(s2), before))
   const s3 = store(before)
   await applyAndUpsert(s3, evt('subscription.halted', 'evt_syn_conh', { planId: 'plan_syn_pro_m', status: 'halted', at: T + 3 * DAY, start: null, end: null }), CFG)
   ok('stored Business, halt on a Pro id: the halt IS recorded, tier kept, no extension', rec(s3).status === 'halted' && rec(s3).plan === 'business' && rec(s3).currentEnd === T + 20 * DAY && rec(s3).razorpayPlanId === 'plan_syn_bus_m')
@@ -212,7 +227,8 @@ for (const [who, mk, ent] of [['Business', biz, 'business'], ['Pro', pro, 'pro']
     const b = biz({ status: st, cancelAtCycleEnd: st === 'cancelled' })
     const sx = store(b)
     const o = await reconcileAccount(sx, fetcher(snap({ status: snapSt, planId: 'plan_syn_pro_m' })), UID, NOW, CFG)
-    ok(`stored Business ${st}, ${snapSt} snapshot on a Pro id: NOT revived (no grace added), unchanged, conflict reported`, o.changed === false && same(rec(sx), b) && o.planConflict === true && tier(rec(sx), T + 21 * DAY) === 'free')
+    // CHANGED (observability): unchanged except the recorded conflict marker.
+    ok(`stored Business ${st}, ${snapSt} snapshot on a Pro id: NOT revived (no grace added), unchanged but for the marker, conflict reported`, sameBut(rec(sx), b) && rec(sx).planConflict?.resolvedAt === null && o.planConflict === true && tier(rec(sx), T + 21 * DAY) === 'free')
   }
   ok('stored Business past_due, active snapshot on a Pro id: never extended past the stored period', rec(s4).currentEnd === T + 20 * DAY && rec(s4).plan === 'business' && paidAccessUntil(rec(s4)) <= paidAccessUntil(pdBefore))
 }
@@ -223,7 +239,8 @@ for (const [who, mk, ent] of [['Business', biz, 'business'], ['Pro', pro, 'pro']
   const d = rec(s)
   ok('stored Pro, snapshot on a Business id: stays Pro (never raised), renewal applies, Pro id kept, conflict reported', out.healed && d.plan === 'pro' && tier(d, T + 40 * DAY) === 'pro' && d.currentEnd === T + 50 * DAY && d.razorpayPlanId === 'plan_syn_pro_m' && out.planConflict === true)
   const again = await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_bus_m' })), UID, NOW + DAY, CFG)
-  ok('… the conflict stays visible on the next run (no write, still reported)', again.changed === false && again.planConflict === true && rec(s).plan === 'pro')
+  ok('… the conflict stays visible on the next run (no write, still reported)', again.changed === false && again.planConflict === true && again.conflictReport?.state === 'open' && again.conflictReport?.changedNow === false && rec(s).plan === 'pro')
+  ok('… recorded as a pro_only conflict (Release 1 never raises; Phase 1 reads the same marker)', rec(s).planConflict?.mode === 'pro_only' && rec(s).planConflict?.seenTier === 'business' && rec(s).planConflict?.storedTier === 'pro')
   const s2 = store(pro())
   await applyAndUpsert(s2, evt('subscription.charged', 'evt_syn_pb', { planId: 'plan_syn_bus_m' }), CFG)
   ok('stored Pro, webhook charge on a Business id: Pro renewal, never Business', rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 50 * DAY && tier(rec(s2), T + 40 * DAY) === 'pro')
@@ -268,7 +285,8 @@ for (const [plan, planId] of [['business', 'plan_syn_bus_m'], ['pro', 'plan_syn_
   ok('verified Business: webhook renewal keeps Business', rec(s2).plan === 'business' && tier(rec(s2), T + 40 * DAY) === 'business')
   const s3 = store(verified)
   await reconcileAccount(s3, fetcher(renewed({ planId: 'plan_syn_pro_m' })), UID, NOW, CFG)
-  ok('verified Business, contradictory snapshot: current period and Business access unchanged', same(rec(s3), verified) && tier(rec(s3), T + 19 * DAY) === 'business')
+  // CHANGED (observability): unchanged except the recorded conflict marker.
+  ok('verified Business, contradictory snapshot: current period and Business access unchanged', sameBut(rec(s3), verified) && rec(s3).firstPaymentVerified?.subscriptionId === SUB && tier(rec(s3), T + 19 * DAY) === 'business')
   const s4 = store(verified)
   await reconcileAccount(s4, fetcher(snap()), UID, NOW, UNCONFIGURED)
   ok('verified Business, no drift, nothing configured: untouched', s4.writes() === 0 && same(rec(s4), verified))
@@ -281,7 +299,8 @@ for (const [plan, planId] of [['business', 'plan_syn_bus_m'], ['pro', 'plan_syn_
   const wh = read('lib/billing/webhook.ts')
   const recon = wh.slice(wh.indexOf('export function reconcileSubscription('))
   ok("static: reconcileSubscription no longer assigns plan 'pro'", !/next\.plan\s*=\s*'pro'/.test(recon.slice(0, recon.indexOf('\n}\n'))))
-  ok('static: both paths apply planRule', (wh.match(/const rule = planRule\(/g) || []).length === 2)
+  // CHANGED: planRule is now applied through effectiveRule (an earned record's conflict imposes its rule).
+  ok('static: both paths apply planRule (through effectiveRule)', (wh.match(/const rule = effectiveRule\(conflict, \(\) => planRule\(/g) || []).length === 2)
   for (const r of ['app/api/cron/billing-reconcile/route.ts', 'app/api/trustseal/webhooks/razorpay/route.ts']) {
     ok(`static: ${r} passes no env / pause override`, !/\benv\s*:/.test(read(r)) && !/paused\s*:/.test(read(r)))
   }

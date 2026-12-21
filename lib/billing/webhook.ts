@@ -13,7 +13,7 @@
 // byte-identical.
 // ─────────────────────────────────────────────────────────────────
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan } from '@/lib/billing/model'
+import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PlanConflict } from '@/lib/billing/model'
 import { billingHoldFor, managedByFirstPaymentRelease, grantCapable, earnedPaidAccess, pausedFirstGrantHold, paidAccessUntil } from './model.ts'
 import { PAID_BILLING_PAUSED } from './pause.ts'
 import { planEvidenceTier } from './plans.ts'
@@ -62,6 +62,110 @@ function constrainTier(current: Subscription, next: Subscription, rule: PlanRule
   next.currentStart = current.currentStart
   next.currentEnd = current.currentEnd
   next.cancelAtCycleEnd = current.cancelAtCycleEnd || next.cancelAtCycleEnd
+}
+
+// ── Business-tier protection: plan conflicts (observability; same shape and ids as Phase 1) ──
+/**
+ * PURE: does `current` hold an EARNED paid period of subscription `S` — a paid tier with a period
+ * on that subscription, past 'created', and not held (paymentHold / firstPaymentPending)? Only such a
+ * record has a verified tier and period to protect; for every other record planRule alone decides
+ * (and a first paid grant is held while paid billing is paused).
+ */
+export function earnedPaidPeriod(current: Subscription | null | undefined, S: string): boolean {
+  return !!current && (current.plan === 'pro' || current.plan === 'business') && current.razorpaySubscriptionId === S
+    && current.status !== 'created' && current.status !== 'none' && !billingHoldFor(current, S)
+    && typeof current.currentEnd === 'number'
+}
+
+export interface PlanConflictDecision { mode: PlanConflict['mode']; seenTier: PlanConflict['seenTier'] }
+
+/** PURE: is `c` an open (unresolved) plan conflict? */
+export function openPlanConflict(c: PlanConflict | null | undefined): boolean {
+  return !!c && c.resolvedAt == null
+}
+
+/**
+ * PURE: is the plan id Razorpay reports for the stored, EARNED subscription `S` contradictory
+ * evidence (Phase 1's detection, with Release 1's never-raise rule for a Business id on Pro)?
+ *  - the stored plan id, or a configured id of the stored tier → no conflict;
+ *  - stored Pro, a configured Business id → pro_only (never raised while upgrades are not verified);
+ *  - anything else (stored Business on a Pro id, any unknown id) → reduce_only;
+ *  - no plan id is no evidence: an OPEN conflict of S stays in force (reduce_only only).
+ */
+export function planConflictFor(
+  current: Subscription | null, S: string, planId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): PlanConflictDecision | null {
+  if (!current || !earnedPaidPeriod(current, S)) return null
+  if (!planId) {
+    const prev = current.planConflict
+    return prev && openPlanConflict(prev) && prev.subscriptionId === S && prev.mode === 'reduce_only' ? { mode: 'reduce_only', seenTier: prev.seenTier } : null
+  }
+  if (current.razorpayPlanId != null && planId === current.razorpayPlanId) return null
+  const seenTier = planEvidenceTier(planId, env)
+  if (seenTier === current.plan) return null
+  if (current.plan === 'pro' && seenTier === 'business') return { mode: 'pro_only', seenTier }
+  return { mode: 'reduce_only', seenTier }
+}
+
+/**
+ * PURE: record the plan-conflict state of `next` (built from `current` for subscription S). With a
+ * conflict: next.planConflict is the open marker (an open one of S for the same plan id and mode is
+ * kept as it is; otherwise a new one, detectedAt = at). Without one: an open marker of S is RESOLVED
+ * only by valid plan evidence — the stored plan id, or a configured id of the stored tier.
+ */
+export function markPlanConflict(
+  current: Subscription | null, next: Subscription, S: string, planId: string | null | undefined,
+  env: Record<string, string | undefined> | undefined, at: number, source: PlanConflict['source'],
+): PlanConflictDecision | null {
+  const c = planConflictFor(current, S, planId, env)
+  const prev = current?.planConflict
+  if (!c) {
+    if (current && planId && prev && openPlanConflict(prev) && prev.subscriptionId === S
+      && (current.plan === 'pro' || current.plan === 'business')
+      && (planId === current.razorpayPlanId || planEvidenceTier(planId, env) === current.plan)) {
+      next.planConflict = { ...prev, resolvedAt: at, resolvedBy: source, resolvedPlanId: planId }
+    }
+    return null
+  }
+  const cur = current as Subscription
+  next.planConflict = prev && openPlanConflict(prev) && prev.subscriptionId === S && (planId == null || prev.seenPlanId === planId) && prev.mode === c.mode ? prev : {
+    subscriptionId: S, storedTier: cur.plan as 'pro' | 'business', storedPlanId: cur.razorpayPlanId, seenPlanId: planId as string,
+    seenTier: c.seenTier, mode: c.mode, source, detectedAt: at, resolvedAt: null, resolvedBy: null, resolvedPlanId: null,
+  }
+  return c
+}
+
+/** The PlanRule a conflict imposes (an earned record), else planRule's own decision. */
+function effectiveRule(c: PlanConflictDecision | null, fallback: () => PlanRule): PlanRule {
+  if (!c) return fallback()
+  return c.mode === 'pro_only' ? { mode: 'proOnly' } : { mode: 'reduceOnly' }
+}
+
+/** What a run reports about a record's plan conflict (no customer, payment or secret data). */
+export interface PlanConflictReport {
+  state: 'open' | 'resolved'
+  /** open: first recorded by this run. resolved: resolved by this run. */
+  changedNow: boolean
+  mode: PlanConflict['mode']
+  storedTier: PlanConflict['storedTier']
+  seenTier: PlanConflict['seenTier']
+  detectedAt: number
+  resolvedAt: number | null
+}
+
+/** PURE: the report of `after`'s plan conflict (`before` = the record this run started from). */
+export function planConflictReport(before: Subscription | null, after: Subscription | null): PlanConflictReport | undefined {
+  const c = after?.planConflict
+  if (!c) return undefined
+  const prev = before?.planConflict
+  const open = openPlanConflict(c)
+  if (!open && !(prev && openPlanConflict(prev) && prev.detectedAt === c.detectedAt)) return undefined // resolved earlier: history only
+  return {
+    state: open ? 'open' : 'resolved',
+    changedNow: open ? !(prev && prev.detectedAt === c.detectedAt && prev.subscriptionId === c.subscriptionId) : true,
+    mode: c.mode, storedTier: c.storedTier, seenTier: c.seenTier, detectedAt: c.detectedAt, resolvedAt: c.resolvedAt,
+  }
 }
 
 // Audit action emitted for a status transition (consumed by the route's audit log).
@@ -292,8 +396,10 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
       break
   }
 
-  // Release 1 — Business protection: the tier never follows an unproven plan id (see planRule).
-  const rule = planRule(current, event.planId, current?.plan ?? 'pro', opts.env)
+  // Release 1 — Business protection: the tier never follows an unproven plan id (see planRule). An
+  // earned record's contradictory evidence is also recorded as a plan conflict (markPlanConflict).
+  const conflict = markPlanConflict(current, next, event.subscriptionId, event.planId, opts.env, event.createdAt, 'webhook')
+  const rule = effectiveRule(conflict, () => planRule(current, event.planId, current?.plan ?? 'pro', opts.env))
   if (current) constrainTier(current, next, rule)
   else if (rule.mode === 'trust') next.plan = rule.tier
 
@@ -316,8 +422,12 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
 
   // Contradictory plan evidence: apply only a change that does not extend paid access, and only when it
   // changes something (status / scheduled cancel); otherwise the event is a no-op on this record.
+  // A newly recorded conflict is still persisted (the stored record + the marker; nothing else changes).
   if (rule.mode === 'reduceOnly' && current && (paidAccessUntil(next) > paidAccessUntil(current)
-    || (next.status === current.status && next.cancelAtCycleEnd === current.cancelAtCycleEnd))) return current
+    || (next.status === current.status && next.cancelAtCycleEnd === current.cancelAtCycleEnd))) {
+    if (next.planConflict === current.planConflict) return current
+    return { ...current, planConflict: next.planConflict, lastEventId: event.eventId, lastEventAt: event.createdAt, updatedAt: event.createdAt }
+  }
 
   next.lastEventId = event.eventId
   next.lastEventAt = event.createdAt
@@ -383,6 +493,7 @@ export interface ReconcileResult {
   from: SubscriptionStatus | 'none'
   to: SubscriptionStatus | 'none'
   planConflict?: boolean   // Release 1: the snapshot's plan id contradicted the stored tier (planRule)
+  conflictReport?: PlanConflictReport // the record's open (or just resolved) plan conflict, for the cron's report
 }
 
 /**
@@ -395,20 +506,20 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
   if (!uid) return { changed: false, next: null, from: local?.status ?? 'none', to: 'none' }
 
   const mapped = mapRazorpayStatus(snap.status)
-  if (!mapped) return { changed: false, next: local, from: local?.status ?? 'none', to: local?.status ?? 'none' }
+  if (!mapped) return { changed: false, next: local, from: local?.status ?? 'none', to: local?.status ?? 'none', ...reportOf(local, local) }
 
   // Release 1: a HELD subscription is never healed into a paid state, given a period, or adopted.
   if (local && billingHoldFor(local, snap.subscriptionId)) {
     const held = heldTransition(local, snap.subscriptionId, mapped)
-    if (!held) return { changed: false, next: local, from: local.status, to: local.status }
+    if (!held) return { changed: false, next: local, from: local.status, to: local.status, ...reportOf(local, local) }
     held.updatedAt = now
-    return { changed: true, next: held, from: local.status, to: held.status }
+    return { changed: true, next: held, from: local.status, to: held.status, ...reportOf(local, held) }
   }
 
   // Release 1 — paid billing PAUSED: never adopt a snapshot of a different subscription.
   const paused = opts.paused ?? PAID_BILLING_PAUSED
   if (paused && local && local.razorpaySubscriptionId && snap.subscriptionId !== local.razorpaySubscriptionId) {
-    return { changed: false, next: local, from: local.status, to: local.status }
+    return { changed: false, next: local, from: local.status, to: local.status, ...reportOf(local, local) }
   }
 
   const base = local ?? skeleton(uid, snap.subscriptionId)
@@ -426,12 +537,17 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
 
   // Release 1 — Business protection: the heal keeps the stored tier (this path used to write 'pro' on
   // every heal, downgrading a Business record); an unproven plan id never raises it (see planRule).
-  const rule = planRule(local, snap.planId, 'pro', opts.env)
+  const conflict = markPlanConflict(local, next, snap.subscriptionId, snap.planId, opts.env, now, 'reconcile')
+  const rule = effectiveRule(conflict, () => planRule(local, snap.planId, 'pro', opts.env))
   if (local) constrainTier(local, next, rule)
   else if (rule.mode === 'trust') next.plan = rule.tier
   const planConflict = rule.mode !== 'trust'
   if (local && rule.mode === 'reduceOnly' && paidAccessUntil(next) > paidAccessUntil(local)) {
-    return { changed: false, next: local, from: local.status, to: local.status, planConflict }
+    if (next.planConflict === local.planConflict) {
+      return { changed: false, next: local, from: local.status, to: local.status, planConflict, ...reportOf(local, local) }
+    }
+    const kept: Subscription = { ...local, planConflict: next.planConflict, updatedAt: now } // record the conflict only
+    return { changed: true, next: kept, from: local.status, to: local.status, planConflict, ...reportOf(local, kept) }
   }
 
   // Release 1 — paid billing PAUSED: a snapshot is not proof of payment. A FIRST paid grant is held
@@ -452,7 +568,13 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
     || local.currentStart !== next.currentStart
     || local.razorpayPlanId !== next.razorpayPlanId
     || local.cancelAtCycleEnd !== next.cancelAtCycleEnd
-  if (!changed) return { changed: false, next: local, from: local.status, to: local.status, ...(planConflict ? { planConflict } : {}) }
+    || local.planConflict !== next.planConflict
+  if (!changed) return { changed: false, next: local, from: local.status, to: local.status, ...(planConflict ? { planConflict } : {}), ...reportOf(local, local) }
 
-  return { changed: true, next, from: local?.status ?? 'none', to: next.status, ...(planConflict ? { planConflict } : {}) }
+  return { changed: true, next, from: local?.status ?? 'none', to: next.status, ...(planConflict ? { planConflict } : {}), ...reportOf(local, next) }
+}
+
+function reportOf(before: Subscription | null, after: Subscription | null): { conflictReport?: PlanConflictReport } {
+  const r = planConflictReport(before, after)
+  return r ? { conflictReport: r } : {}
 }

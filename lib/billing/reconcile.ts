@@ -16,7 +16,8 @@
 //   • Server-authoritative — Razorpay snapshot wins; the client is never consulted.
 // ─────────────────────────────────────────────────────────────────
 import { reconcileSubscription } from './webhook.ts'
-import type { RazorpaySnapshot, BillingOpts } from './webhook.ts'
+import type { RazorpaySnapshot, BillingOpts, PlanConflictReport } from './webhook.ts'
+import { ensurePlanConflictAudit } from './writer.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
@@ -32,6 +33,8 @@ export interface ReconcileOutcome {
   to: SubscriptionStatus | 'none'
   skipped?: 'no_subscription' | 'fetch_error' | 'no_snapshot'
   planConflict?: boolean // Release 1: Razorpay's plan id contradicted the stored tier (no tier change, no extension)
+  conflictReport?: PlanConflictReport // the record's open (or just resolved) plan conflict
+  conflictAuditPending?: boolean // its audit entry could not be written this run (the next run backfills it)
 }
 
 /** Reconcile one account's subscription against Razorpay. Fail-closed + idempotent. */
@@ -57,11 +60,18 @@ export async function reconcileAccount(
   if (!snap) return { uid, changed: false, healed: false, from, to: from, skipped: 'no_snapshot' }
 
   const r = reconcileSubscription(local, snap, now, opts)
-  const pc = r.planConflict ? { planConflict: true } : {}
-  if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to, ...pc }
+  const pc = { ...(r.planConflict ? { planConflict: true } : {}), ...(r.conflictReport ? { conflictReport: r.conflictReport } : {}) }
+  if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to, ...pc, ...(await conflictAudit(store, uid, local, now)) }
 
   await store.set<Subscription>(SUBSCRIPTIONS, r.next.id, r.next)
-  return { uid, changed: true, healed: true, from: r.from, to: r.to, ...pc }
+  return { uid, changed: true, healed: true, from: r.from, to: r.to, ...pc, ...(await conflictAudit(store, uid, r.next, now)) }
+}
+
+// The conflict's audit entry, after the record is stored (also backfills one written by an
+// earlier run or the webhook path that did not land). A failure never fails the account's heal.
+async function conflictAudit(store: DocumentStore, uid: string, after: Subscription, now: number): Promise<{ conflictAuditPending?: true }> {
+  if (!after.planConflict) return {}
+  try { await ensurePlanConflictAudit(store, { uid, after, at: now, via: 'reconcile' }); return {} } catch { return { conflictAuditPending: true } }
 }
 
 export interface ReconcileSweep {

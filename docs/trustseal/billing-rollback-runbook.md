@@ -124,7 +124,13 @@ reactivations and upgrades on every release listed above.
   on the record or a configured id of the stored tier (`RAZORPAY_PLAN_{PRO,BUSINESS}_{MONTHLY,YEARLY}`).
   Contradictory or unknown ids never raise the tier and never extend paid access: a stored Pro record on a
   Business id renews as Pro, and a stored Business record on a Pro or unknown id keeps its tier and period
-  and records only a cancel / halt. The reconcile result marks such records with `planConflict`. The cron
-  route does not report it yet, so these records lapse at the end of their period unless the owner
-  resolves them. Rolling back below this change brings the downgrade back.
+  and records only a cancel / halt. For an already-paid record the conflict is stored on the record
+  (`planConflict`, the same shape PR #136 writes), audited once (`billing.plan_conflict` /
+  `billing.plan_conflict_resolved`, ids shared with PR #136), counted in the reconcile cron response
+  (`planConflicts`: open / detected / resolved / auditPending) and listed by internal account id in the
+  `cron.billing_reconcile.plan_conflict` review warning; the webhook marks the ledger row
+  `;review=plan_conflict`. It clears only when Razorpay reports the stored plan id or a configured id of
+  the stored tier. Unresolved records lapse at the end of their period (procedure:
+  `docs/trustseal/paused-billing-pending-payments.md` §2 step 4). Rolling back below this change brings
+  the downgrade back.
 - The ledger effect in §4 step 3.

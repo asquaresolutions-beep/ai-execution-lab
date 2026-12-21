@@ -61,10 +61,21 @@ export async function POST(req: Request) {
     const { firstSeen } = await persistEventOnce(store, event, digest)
     if (!firstSeen) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
-    const { applied, previousStatus, nextStatus } = await applyAndUpsert(store, event)
-    await markProcessed(store, event.eventId, applied ? `applied:${nextStatus}` : 'noop')
+    const { applied, previousStatus, nextStatus, planConflict, conflictOnly } = await applyAndUpsert(store, event)
+    // Business-tier protection: a newly recorded plan conflict is a review item for an authorized
+    // operator (error_reports + server log; internal ids and tiers only). The public response is unchanged.
+    const conflictReview = planConflict?.state === 'open'
+    if (conflictReview) {
+      await reportError('webhook.razorpay.review', new Error('plan conflict: the plan id contradicts the stored tier (tier kept, paid access not extended; owner review)'), {
+        severity: 'warning',
+        meta: { reason: 'plan_conflict', eventId: event.eventId, subject: event.uid, mode: planConflict.mode, storedTier: planConflict.storedTier, seenTier: planConflict.seenTier, detectedAt: planConflict.detectedAt },
+      })
+    }
+    await markProcessed(store, event.eventId, (applied ? `applied:${nextStatus}` : 'noop') + (conflictReview ? ';review=plan_conflict' : ''))
 
-    if (applied && nextStatus !== 'none') {
+    // A write that only recorded the plan conflict is not a status transition (its own audit entry is
+    // billing.plan_conflict), so no billing.renew / activate entry is written for it.
+    if (applied && nextStatus !== 'none' && !conflictOnly) {
       const action = auditActionFor(previousStatus, nextStatus)
       if (action) {
         await audit({

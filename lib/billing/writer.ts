@@ -13,9 +13,9 @@
 //   • applyTransition is itself idempotent + order-safe, so re-processing never
 //     double-applies or downgrades.
 // ─────────────────────────────────────────────────────────────────
-import { applyTransition, pendingSubscription } from './webhook.ts'
-import type { NormalizedSubEvent, BillingOpts } from './webhook.ts'
-import { SUBSCRIPTIONS, BILLING_EVENTS } from './model.ts'
+import { applyTransition, pendingSubscription, planConflictReport, openPlanConflict } from './webhook.ts'
+import type { NormalizedSubEvent, BillingOpts, PlanConflictReport } from './webhook.ts'
+import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, planConflictAuditId } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
 
@@ -72,6 +72,10 @@ export interface ApplyResult {
   applied: boolean
   previousStatus: SubscriptionStatus | 'none'
   nextStatus: SubscriptionStatus | 'none'
+  /** Business-tier protection: the plan conflict this event newly recorded or resolved (none otherwise). */
+  planConflict?: PlanConflictReport
+  /** The write only recorded / resolved the plan conflict marker (no status, period, tier or plan change). */
+  conflictOnly?: boolean
 }
 
 /**
@@ -85,10 +89,53 @@ export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubE
   const next = applyTransition(current, event, opts) // opts.paused defaults to PAID_BILLING_PAUSED
 
   if (!next) return { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none' }
-  if (current && next === current) return { applied: false, previousStatus: current.status, nextStatus: current.status }
+  if (current && next === current) {
+    // A retry of an event whose record write landed but whose audit entry did not: backfill it here,
+    // before the route marks the event processed (create-if-absent: never a duplicate).
+    if (uid) await ensurePlanConflictAudit(store, { uid, after: current, at: Date.now(), via: 'webhook', eventId: event.eventId })
+    return { applied: false, previousStatus: current.status, nextStatus: current.status }
+  }
 
   await store.set<Subscription>(SUBSCRIPTIONS, next.id, next)
-  return { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status }
+  // Business-tier protection: the conflict's durable audit entry is written after the record (so an
+  // entry never claims a conflict that is not stored) and before the event is marked processed (a
+  // failure here is a 5xx: Razorpay retries and the branch above backfills it).
+  await ensurePlanConflictAudit(store, { uid: next.accountId, after: next, at: Date.now(), via: 'webhook', eventId: event.eventId })
+  const report = planConflictReport(current, next)
+  const planConflict = report && report.changedNow ? report : undefined
+  const conflictOnly = !!current && next.planConflict !== current.planConflict && next.status === current.status
+    && next.plan === current.plan && next.razorpayPlanId === current.razorpayPlanId && next.currentStart === current.currentStart
+    && next.currentEnd === current.currentEnd && next.cancelAtCycleEnd === current.cancelAtCycleEnd
+  return { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status, ...(planConflict ? { planConflict } : {}), ...(conflictOnly ? { conflictOnly } : {}) }
+}
+
+/**
+ * Business-tier protection: the durable audit entries of the plan conflict `after` carries —
+ * 'detected' while it is open, 'detected' + 'resolved' once valid plan evidence resolved it. One
+ * deterministic id per (account, subscription, detectedAt, transition), the same id Phase 1 writes,
+ * created only if absent (store.create), so the webhook, the reconcile cron (which backfills an entry
+ * it does not find) and either release never duplicate it. Tiers, mode, plan ids and timestamps only:
+ * no customer, payment or secret data. Returns the number of entries this call created.
+ */
+export async function ensurePlanConflictAudit(
+  store: DocumentStore,
+  e: { uid: string; after: Subscription | null; at: number; via: 'webhook' | 'reconcile'; eventId?: string },
+): Promise<number> {
+  const c = e.after?.planConflict
+  if (!c) return 0
+  let created = 0
+  for (const transition of openPlanConflict(c) ? ['detected'] as const : ['detected', 'resolved'] as const) {
+    const ok = await store.create(AUDIT_LOG, planConflictAuditId(e.uid, c.subscriptionId, c.detectedAt, transition), {
+      ts: e.at, action: transition === 'detected' ? 'billing.plan_conflict' : 'billing.plan_conflict_resolved', actor: 'system', subject: e.uid, ok: transition === 'resolved',
+      meta: {
+        subscriptionId: c.subscriptionId, mode: c.mode, storedTier: c.storedTier, seenTier: c.seenTier, storedPlanId: c.storedPlanId, seenPlanId: c.seenPlanId,
+        detectedAt: c.detectedAt, source: c.source, resolvedAt: c.resolvedAt, resolvedBy: c.resolvedBy, resolvedPlanId: c.resolvedPlanId, via: e.via,
+        ...(e.eventId ? { eventId: e.eventId } : {}),
+      },
+    })
+    if (ok) created++
+  }
+  return created
 }
 
 /**

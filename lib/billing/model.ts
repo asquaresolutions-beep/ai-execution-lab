@@ -16,6 +16,16 @@
 export const SUBSCRIPTIONS = 'ts_subscriptions'
 export const BILLING_EVENTS = 'ts_billing_events'
 export const INVOICES = 'ts_invoices'
+/** The audit collection (lib/ai/audit.ts writes the same one); plan-conflict entries use deterministic ids. */
+export const AUDIT_LOG = 'audit_log'
+
+/**
+ * Deterministic audit-entry id of one plan-conflict transition — the SAME id Phase 1 uses, so an entry
+ * written by either release is never duplicated by the other (create-if-absent).
+ */
+export function planConflictAuditId(uid: string, subscriptionId: string, detectedAt: number, transition: 'detected' | 'resolved'): string {
+  return `billing-plan-conflict:${uid}:${subscriptionId}:${detectedAt}:${transition}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
+}
 
 // ── Enumerated string unions (no TS `enum` — keeps type-stripping simple) ──
 export type BillingPlan = 'free' | 'pro' | 'business'
@@ -61,6 +71,34 @@ export interface Subscription {
   lastLedgerEventId?: string | null
   /** Release 1: what a first paid grant refused while paid billing is paused carried (see PausedGrantEvidence). */
   pausedGrantEvidence?: PausedGrantEvidence | null
+  /**
+   * Business-tier protection (shared with Phase 1, same shape): the latest plan conflict — a plan id
+   * Razorpay reported for the stored, already-paid subscription that is not valid evidence of its
+   * stored tier. Open (resolvedAt null): the tier is never changed by it and paid access is never
+   * extended by a reduce_only conflict. Resolved only by valid plan evidence (the stored id, or a
+   * configured id of the stored tier, reported for the same subscription).
+   */
+  planConflict?: PlanConflict | null
+}
+
+export interface PlanConflict {
+  subscriptionId: string
+  storedTier: 'pro' | 'business'
+  storedPlanId: string | null
+  /** The plan id Razorpay reported, and the tier it is configured for (null = unknown / contradictory). */
+  seenPlanId: string
+  seenTier: 'pro' | 'business' | null
+  /**
+   * reduce_only: tier, plan id and paid period kept; only a change that does not extend paid access applies.
+   * pro_only (Release 1 only): a stored Pro record on a configured Business id — never raised; the change
+   * applies as Pro and the Pro plan id is kept (Phase 1 treats this id as its price-checked upgrade).
+   */
+  mode: 'reduce_only' | 'pro_only'
+  source: 'webhook' | 'reconcile'
+  detectedAt: number
+  resolvedAt: number | null
+  resolvedBy: 'webhook' | 'reconcile' | null
+  resolvedPlanId: string | null
 }
 
 /**
