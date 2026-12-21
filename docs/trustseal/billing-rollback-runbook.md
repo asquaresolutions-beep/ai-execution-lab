@@ -1,7 +1,7 @@
 # TrustSeal billing — rollback runbook
 
 Scope: TrustSeal paid billing only (Razorpay subscriptions, `ts_subscriptions`, `ts_billing_events`).
-Not the ScamCheck / Lab deploy guide (`DEPLOY.md`). Last reviewed: 2026-12-21.
+Not the ScamCheck / Lab deploy guide (`DEPLOY.md`). Last reviewed: 2026-12-22.
 
 Every step here that touches Production is an **owner action** and needs its own explicit approval.
 Nothing in this document unpauses billing. `PAID_BILLING_PAUSED` (`lib/billing/pause.ts`) stays `true`
@@ -12,7 +12,7 @@ throughout; it is a code constant and changes only through a reviewed commit.
 | Release | Branch | What it adds |
 |---|---|---|
 | PR #137 (on master, `5b7f12f`) | `master` | Emergency pause of new checkouts, reactivations and upgrades. |
-| **Release 1** — billing hold-compat | `trustseal/billing-hold-compat-release1` | Reads the fields PR #136 writes and never grants what PR #136 refused. |
+| **Release 1** — billing hold-compat | `trustseal/billing-hold-compat-release1` | Reads the fields PR #136 writes and never grants what PR #136 refused. While paid billing is paused it also holds every FIRST paid grant (`firstPaymentPending`, reason `paused_unverified`) and never adopts another subscription onto a record. |
 | PR #136 — first-payment verification / PAY-1 | `trustseal/completion-2026-12-19` | Verifies first payments, holds mismatches (`paymentHold`, `firstPaymentPending`), replacement intents, deferred events. |
 
 Rules:
@@ -106,8 +106,16 @@ reactivations and upgrades on every release listed above.
 
 ## 6. Accepted residuals of Release 1 (owner decisions)
 
-- Release 1 has no first-payment verifier. A record PR #136 never touched (no PR #136 fields) behaves as
-  master always did: a signed `activated` / `charged` webhook of its own pending subscription grants the
-  paid period. This is the current Production behaviour, limited by the pause (no new checkouts); open
-  checkouts created before the pause remain payable.
+- Release 1 has no first-payment verifier. While `PAID_BILLING_PAUSED` is `true` it therefore grants no
+  FIRST paid entitlement at all: a checkout opened before the pause that is paid later (webhook or a
+  reconcile snapshot) leaves the account unpaid, keeps the subscription identity, and records
+  `firstPaymentPending` with reason `paused_unverified` plus `pausedGrantEvidence` (the event's or
+  snapshot's references). PR #136 verifies that payment with Razorpay before any entitlement. **Customer
+  impact (owner decision):** such a customer has paid but has no Pro until PR #136 is in Production or the
+  owner resolves the account; the ledger row keeps the payment references for that review.
+- Already-paying subscriptions are not first grants: renewals, past_due recovery, cancellation ride-out
+  and halt apply as before. Another subscription is never adopted onto a record while paused (its events
+  are acknowledged as `noop` and kept in the ledger).
+- Read-only check after a Release 1 deploy (owner): count of `ts_subscriptions` whose
+  `firstPaymentPending.reason` is `paused_unverified` (aggregate only).
 - The ledger effect in §4 step 3.
