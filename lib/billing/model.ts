@@ -119,6 +119,12 @@ export interface PeriodEvidence {
   periodStart: number
   periodEnd: number
   verifiedAt: number
+  /**
+   * Where the expected amount came from: 'plan' = Razorpay's plan entity of the subscription's own
+   * plan (the contracted price, current or grandfathered); 'recorded' = an amount Razorpay already
+   * verified for this subscription and plan id; 'catalog' = the current catalog price (plans.ts).
+   */
+  priceSource?: 'plan' | 'recorded' | 'catalog'
 }
 
 /**
@@ -127,7 +133,8 @@ export interface PeriodEvidence {
  * Grants nothing: the earned period is kept as it was. Internal ids, tiers and times only.
  */
 export interface PeriodPending {
-  kind: 'renewal' | 'upgrade'
+  /** 'change': a plan / interval / period change without a new paid period (never applied unverified). */
+  kind: 'renewal' | 'upgrade' | 'change'
   subscriptionId: string
   state: 'pending' | 'mismatch'
   reason: string

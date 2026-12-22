@@ -10,6 +10,11 @@
 //   • A renewal (extension of an earned period) needs the same provider evidence for its own period.
 //     Without it the earned period is KEPT (never revoked), not extended, and an operator-visible
 //     periodPending marker is recorded.
+//   • (2026-12-22) A renewal on the record's own plan is priced by that plan's contract (Razorpay plan
+//     entity; else an amount Razorpay verified before for it), so grandfathered prices renew; a new or
+//     different plan only at the current catalog. Plan / interval / period changes without a new paid
+//     period never apply to an earned record. Invoices are read in bounded count/skip pages.
+//     /upgrade only records a cycle-end intent and schedules the change (it stays switched off).
 //
 // Runs against whichever release this checkout is (Release 1: applyAndUpsert / reconcileAccount with
 // BillingOpts; Phase 1: processSubscriptionEvent / reconcileAccount with ports), with equivalent
@@ -101,15 +106,18 @@ const snapFromEvent = (e) => snapOf({ subscriptionId: e.subscriptionId, planId: 
 
 // Provider facts → the REAL decision (evaluatePeriodPayment), so each scenario states what Razorpay has.
 // `invoice` / `payment` describe the invoice of the claimed period and its payment.
-function provider({ invoice = {}, payment = {}, snapshot = {}, invoices } = {}) {
+// `plan`: Razorpay's plan entity facts (undefined = not readable → the query's recorded / catalog fallback).
+function provider({ invoice = {}, payment = {}, snapshot = {}, invoices, plan } = {}) {
   const calls = []
   const verify = async (q) => {
     calls.push(q)
     // the provider's invoice of the period is the one the webhook referenced (when it referenced one)
-    const inv = { id: q.invoiceId ?? 'inv_syn_p', status: 'paid', subscriptionId: q.subscriptionId, paymentId: q.paymentId ?? 'pay_syn_p', amountPaid: q.expectedAmountPaise, currency: 'INR', billingStart: q.periodStart, billingEnd: q.periodEnd, ...invoice }
-    const pay = payment === 'not_found' ? 'not_found' : { id: inv.paymentId, entity: 'payment', status: 'captured', captured: true, invoiceId: inv.id, amount: q.expectedAmountPaise, currency: 'INR', amountRefunded: 0, ...payment }
+    const price = plan?.amount ?? q.expectedAmountPaise
+    const inv = { id: q.invoiceId ?? 'inv_syn_p', status: 'paid', subscriptionId: q.subscriptionId, paymentId: q.paymentId ?? 'pay_syn_p', amountPaid: price, currency: 'INR', billingStart: q.periodStart, billingEnd: q.periodEnd, ...invoice }
+    const pay = payment === 'not_found' ? 'not_found' : { id: inv.paymentId, entity: 'payment', status: 'captured', captured: true, invoiceId: inv.id, amount: price, currency: 'INR', amountRefunded: 0, ...payment }
     const snap = { subscriptionId: q.subscriptionId, uid: q.uid, planId: q.razorpayPlanId, ...snapshot }
-    return PP.evaluatePeriodPayment(q, snap, invoices ?? [inv], pay, NOW)
+    const planFacts = plan ? { id: q.razorpayPlanId, ...plan } : undefined
+    return PP.evaluatePeriodPayment(q, snap, invoices ?? [inv], pay, NOW, planFacts)
   }
   return { verify, calls }
 }
@@ -322,8 +330,10 @@ for (const [label, mk] of [['Business', biz], ['Pro', pro]]) {
   ok('gate: an over-long period is refused before any provider call (period_too_long)', calls === 0 && g3.outcome === 'mismatch' && g3.reason === 'period_too_long')
   const g4 = await PP.gatePeriodPayment(cur, { ...next, currentStart: T - 10 * DAY }, { now: NOW, env: ENV, verify: async () => { calls++; return { status: 'unavailable', reason: 'x' } } })
   ok('gate: a period starting with the paid one (backdated / replayed) is refused (period_overlaps_paid_period)', calls === 0 && g4.reason === 'period_overlaps_paid_period')
-  const g5 = await PP.gatePeriodPayment(cur, next, { now: NOW, env: {}, verify: async () => { calls++; return { status: 'unavailable', reason: 'x' } } })
-  ok('gate: an unconfigured plan id is refused (plan_not_configured), no provider call', calls === 0 && g5.reason === 'plan_not_configured')
+  // CHANGED 2026-12-22 (grandfathered renewals): an unconfigured plan id is refused when it is NOT the plan the
+  // record holds (a new / different plan never takes the contract path); the record's own plan id is a contract claim.
+  const g5 = await PP.gatePeriodPayment(cur, { ...next, razorpayPlanId: 'plan_syn_unknown' }, { now: NOW, env: ENV, verify: async () => { calls++; return { status: 'unavailable', reason: 'x' } } })
+  ok('gate: an unconfigured plan id other than the stored one is refused (plan_not_configured), no provider call', calls === 0 && g5.reason === 'plan_not_configured')
   const g6 = await PP.gatePeriodPayment(cur, { ...next, status: 'cancelled' }, { now: NOW, env: ENV })
   ok('gate: a lower status still applies while the extension is kept back', g6.next.status === 'cancelled' && g6.next.currentEnd === T + 20 * DAY)
   const pd = biz({ status: 'past_due' })
@@ -398,6 +408,269 @@ for (const [label, mk] of [['Business', biz], ['Pro', pro]]) {
   }
 }
 
+// ══ 15. renewal pricing: contracted (grandfathered) vs current catalog — never the catalog alone ═══════
+// The contract is the subscription's OWN plan as Razorpay defines it (plan entity: amount, INR,
+// interval); a verified earlier amount of the same subscription + plan is the fallback; a new or
+// different plan id is priced only at the current catalog (and must be configured).
+const LEG_M = 'plan_syn_pro_m_2024', LEG_Y = 'plan_syn_pro_y_2024'
+const YEAR_END = T + 385 * DAY
+const legacyM = (over = {}) => paying('pro', LEG_M, over)
+const legacyY = (over = {}) => paying('pro', LEG_Y, { interval: 'yearly', currentStart: T - 345 * DAY, currentEnd: T + 20 * DAY, ...over })
+const proY = (over = {}) => paying('pro', 'plan_syn_pro_y', { interval: 'yearly', currentStart: T - 345 * DAY, currentEnd: T + 20 * DAY, ...over })
+const planFacts = (amount, o = {}) => ({ amount, currency: 'INR', period: 'monthly', intervalCount: 1, ...o })
+const verifiedBefore = (planId, amount, o = {}) => ({ kind: 'renewal', subscriptionId: SUB, invoiceId: 'inv_syn_prev', paymentId: 'pay_syn_prev', amount, currency: 'INR', planId, tier: 'pro', interval: 'monthly', periodStart: T - 10 * DAY, periodEnd: T + 20 * DAY, verifiedAt: T - 10 * DAY, ...o })
+const viaPath = (path, s, planId, amount, end, pv, id) => path === 'webhook'
+  ? webhook(s, evt('subscription.charged', id, { planId, amount, end }), pv)
+  : reconcile(s, snapOf({ planId, currentEnd: end }), pv)
+for (const path of ['webhook', 'reconcile']) {
+  for (const [label, make, planId, amount, end, pf] of [
+    ['old-price Pro monthly', legacyM, LEG_M, 39900, T + 50 * DAY, planFacts(39900)],
+    ['old-price Pro yearly', legacyY, LEG_Y, 399000, YEAR_END, planFacts(399000, { period: 'yearly' })],
+  ]) {
+    const pv = provider({ plan: pf })
+    const s = newStore(make())
+    await viaPath(path, s, planId, amount, end, pv, 'evt_syn_gf_' + label.length + path)
+    const d = rec(s)
+    ok(`grandfathered ${label} renewal (${path}): verified at the contracted price ${amount}, period extended, plan + tier kept`, d.plan === 'pro' && d.razorpayPlanId === planId && d.currentEnd === end && d.lastPeriodVerified?.amount === amount && d.lastPeriodVerified?.priceSource === 'plan' && d.periodPending == null && pv.calls.length === 1 && pv.calls[0].pricing === 'contract')
+    const catPrice = PL.planOption(make().interval, 'pro').amountPaise
+    const s2 = newStore(make())
+    await viaPath(path, s2, planId, amount, end, provider({ plan: pf, invoice: { amountPaid: catPrice }, payment: { amount: catPrice } }), 'evt_syn_gfc_' + label.length + path)
+    ok(`grandfathered ${label} (${path}): charged today's catalog price instead of the contract → mismatch (amount), earned period kept`, rec(s2).currentEnd === T + 20 * DAY && rec(s2).periodPending?.state === 'mismatch' && rec(s2).periodPending?.reason === 'amount')
+    const s3 = newStore(make())
+    await viaPath(path, s3, planId, amount, end, provider(), 'evt_syn_gfu_' + label.length + path)
+    ok(`grandfathered ${label} (${path}): plan entity unreadable, no recorded amount → kept, pending (contract_price_unavailable), never the catalog`, rec(s3).currentEnd === T + 20 * DAY && rec(s3).periodPending?.state === 'pending' && rec(s3).periodPending?.reason === 'contract_price_unavailable')
+  }
+  {
+    const s = newStore(legacyM({ lastPeriodVerified: verifiedBefore(LEG_M, 39900) }))
+    await viaPath(path, s, LEG_M, 39900, T + 50 * DAY, provider(), 'evt_syn_gfr' + path)
+    ok(`grandfathered renewal (${path}): plan entity unreadable → the recorded verified amount of the same plan is the contract`, rec(s).currentEnd === T + 50 * DAY && rec(s).lastPeriodVerified?.priceSource === 'recorded' && rec(s).lastPeriodVerified?.amount === 39900)
+    const s2 = newStore(legacyM({ lastPeriodVerified: verifiedBefore('plan_syn_other_plan', 39900) }))
+    await viaPath(path, s2, LEG_M, 39900, T + 50 * DAY, provider(), 'evt_syn_gfr2' + path)
+    ok(`grandfathered renewal (${path}): a recorded amount of ANOTHER plan id is never used`, rec(s2).currentEnd === T + 20 * DAY && rec(s2).periodPending?.reason === 'contract_price_unavailable')
+  }
+  for (const [label, facts, reason] of [
+    ['refunded payment', { plan: planFacts(39900), payment: { amountRefunded: 39900 } }, 'payment_refunded'],
+    ['USD invoice', { plan: planFacts(39900), invoice: { currency: 'USD' } }, 'currency'],
+    ['wrong amount', { plan: planFacts(39900), invoice: { amountPaid: 100 }, payment: { amount: 100 } }, 'amount'],
+    ['plan entity in USD', { plan: planFacts(39900, { currency: 'USD' }) }, 'plan_currency'],
+    ['plan entity of another interval', { plan: planFacts(399000, { period: 'yearly' }) }, 'plan_interval'],
+    ['plan entity of another plan id', { plan: planFacts(39900, { id: 'plan_syn_elsewhere' }) }, 'plan_entity'],
+  ]) {
+    const s = newStore(legacyM())
+    await viaPath(path, s, LEG_M, 39900, T + 50 * DAY, provider(facts), 'evt_syn_gfn' + label.length + path)
+    ok(`grandfathered renewal (${path}), ${label}: mismatch (${reason}), earned period kept, never extended`, rec(s).currentEnd === T + 20 * DAY && rec(s).currentStart === T - 10 * DAY && rec(s).periodPending?.state === 'mismatch' && rec(s).periodPending?.reason === reason && tier(rec(s), T + 19 * DAY) === 'pro')
+  }
+  for (const [label, make, planId, end, pf, amount] of [
+    ['current Pro monthly', pro, 'plan_syn_pro_m', T + 50 * DAY, planFacts(49900), 49900],
+    ['current Pro yearly', proY, 'plan_syn_pro_y', YEAR_END, planFacts(499000, { period: 'yearly' }), 499000],
+    ['Business monthly', biz, 'plan_syn_bus_m', T + 50 * DAY, planFacts(199900), 199900],
+  ]) {
+    for (const [how, pv, src] of [['plan entity', provider({ plan: pf }), 'plan'], ['plan entity unreadable', provider(), 'catalog']]) {
+      const s = newStore(make())
+      await viaPath(path, s, planId, amount, end, pv, 'evt_syn_cur' + label.length + how.length + path)
+      ok(`${label} renewal at the current price (${path}, ${how}): verified, extended, tier kept (${src})`, rec(s).currentEnd === end && rec(s).plan === make().plan && rec(s).lastPeriodVerified?.amount === amount && rec(s).lastPeriodVerified?.priceSource === src && rec(s).periodPending == null)
+    }
+  }
+  {
+    // old → new plan id on the same subscription (Razorpay moved it to the current plan): catalog price only
+    const pv1 = provider({ plan: planFacts(49900) })
+    const s = newStore(legacyM())
+    await viaPath(path, s, 'plan_syn_pro_m', 49900, T + 50 * DAY, pv1, 'evt_syn_o2n' + path)
+    ok(`old → new plan id (${path}): verified at the current catalog price, the new plan id recorded`, rec(s).currentEnd === T + 50 * DAY && rec(s).razorpayPlanId === 'plan_syn_pro_m' && pv1.calls[0]?.pricing === 'catalog')
+    const s2 = newStore(legacyM())
+    await viaPath(path, s2, 'plan_syn_pro_m', 39900, T + 50 * DAY, provider({ plan: planFacts(49900), invoice: { amountPaid: 39900 }, payment: { amount: 39900 } }), 'evt_syn_o2n2' + path)
+    ok(`old → new plan id (${path}): the old price on the new plan → mismatch (amount), kept`, rec(s2).currentEnd === T + 20 * DAY && rec(s2).razorpayPlanId === LEG_M && rec(s2).periodPending?.reason === 'amount')
+    const s3 = newStore(legacyM())
+    await viaPath(path, s3, 'plan_syn_pro_m', 39900, T + 50 * DAY, provider({ plan: planFacts(39900), invoice: { amountPaid: 39900 }, payment: { amount: 39900 } }), 'evt_syn_o2n3' + path)
+    ok(`old → new plan id (${path}): a configured plan whose Razorpay price is not the catalog → mismatch (plan_price_not_catalog)`, rec(s3).currentEnd === T + 20 * DAY && rec(s3).periodPending?.reason === 'plan_price_not_catalog')
+    const pv4 = provider({ plan: planFacts(39900) })
+    const s4 = newStore(pro())
+    await viaPath(path, s4, LEG_M, 39900, T + 50 * DAY, pv4, 'evt_syn_n2o' + path)
+    ok(`new → unconfigured plan id (${path}): never the grandfathered path — kept, flagged, no provider call`, rec(s4).currentEnd === T + 20 * DAY && rec(s4).razorpayPlanId === 'plan_syn_pro_m' && pv4.calls.length === 0 && (rec(s4).periodPending != null || rec(s4).planConflict != null))
+  }
+  for (const [label, make, planId, end] of [['monthly → yearly', pro, 'plan_syn_pro_y', YEAR_END], ['yearly → monthly', proY, 'plan_syn_pro_m', T + 50 * DAY]]) {
+    const pv = VERIFIED()
+    const s = newStore(make())
+    await viaPath(path, s, planId, PRICE[planId], end, pv, 'evt_syn_iv' + label.length + path)
+    ok(`interval change at renewal ${label} (${path}): pending review — interval, plan id and earned period kept, no provider call`, rec(s).interval === make().interval && rec(s).razorpayPlanId === make().razorpayPlanId && rec(s).currentEnd === T + 20 * DAY && rec(s).periodPending?.reason === 'interval_mismatch' && pv.calls.length === 0)
+  }
+}
+{
+  // failed webhook, then reconciliation, for a grandfathered contract
+  const s = newStore(legacyM())
+  await webhook(s, evt('subscription.charged', 'evt_syn_gf_fail', { planId: LEG_M, amount: 39900 }), UNAVAILABLE())
+  const held = rec(s)
+  await reconcile(s, snapOf({ planId: LEG_M }), provider({ plan: planFacts(39900) }))
+  ok('grandfathered: failed webhook (evidence unavailable) then reconcile → kept first, then verified + extended by reconcile', held.currentEnd === T + 20 * DAY && held.periodPending?.state === 'pending' && rec(s).currentEnd === T + 50 * DAY && rec(s).periodPending == null && rec(s).lastPeriodVerified?.amount === 39900)
+}
+{
+  // reactivation on a NEW subscription never inherits the old contract: the period gate does not price it at all
+  ok('reactivation on another subscription: no renewal claim (first-grant / adoption rules apply, at the current catalog)', PP.periodClaim(legacyM(), { ...legacyM(), razorpaySubscriptionId: 'sub_syn_new', currentStart: T + 30 * DAY, currentEnd: T + 60 * DAY }, { env: ENV, identify: RES ?? undefined }) === null)
+  const c = PP.periodClaim(legacyM(), { ...legacyM(), currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }, { env: ENV, identify: RES ?? undefined })
+  ok('claim: a same-plan unconfigured renewal is a contract claim with no catalog price', c?.query?.pricing === 'contract' && c.query.catalogAmountPaise === null && c.query.expectedAmountPaise === null)
+  const u = PP.periodClaim(proWithIntent(), { ...proWithIntent(), plan: 'business', razorpayPlanId: 'plan_syn_bus_m', currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }, { env: ENV, identify: RES ?? undefined })
+  ok('claim: an upgrade is always priced at the exact Business catalog price', u?.query?.pricing === 'catalog' && u.query.expectedAmountPaise === 199900 && u.query.catalogAmountPaise === 199900)
+  ok('price: an upgrade plan entity that is not the catalog price → mismatch', PP.expectedPeriodAmount(u.query, { id: 'plan_syn_bus_m', amount: 149900, currency: 'INR', period: 'monthly', intervalCount: 1 }).reason === 'plan_price_not_catalog')
+  ok('price: plan entity interval 12 × monthly = yearly; unknown periods are not guessed', PP.planEntityInterval({ id: 'p', amount: 1, currency: 'INR', period: 'monthly', intervalCount: 12 }) === 'yearly' && PP.planEntityInterval({ id: 'p', amount: 1, currency: 'INR', period: 'weekly', intervalCount: 4 }) === null)
+  ok('price: recorded evidence must be INR, a positive integer, same subscription and plan', PP.recordedAmountFor(legacyM({ lastPeriodVerified: verifiedBefore(LEG_M, 39900, { subscriptionId: 'sub_x' }) }), SUB, LEG_M) === null && PP.recordedAmountFor(legacyM({ lastPeriodVerified: verifiedBefore(LEG_M, 0) }), SUB, LEG_M) === null && PP.recordedAmountFor(legacyM({ lastPeriodVerified: verifiedBefore(LEG_M, 39900) }), SUB, LEG_M) === 39900)
+}
+
+// ══ 16. plan / interval / period changes WITHOUT a new paid period ═════════════════════════════════
+{
+  const upd = (id, o) => evt('subscription.updated', id, { at: T + 3 * DAY, start: T - 10 * DAY, end: T + 20 * DAY, ...o })
+  for (const [label, run, check] of [
+    ['updated, period fields missing', (s) => webhook(s, upd('evt_syn_c1', { start: null, end: null }), VERIFIED()), (d) => d.periodPending == null],
+    ['cancelled, period fields missing', (s) => webhook(s, evt('subscription.cancelled', 'evt_syn_c2', { at: T + 3 * DAY, start: null, end: null, status: 'cancelled' }), VERIFIED()), (d) => d.status === 'cancelled'],
+    ['updated with an EARLIER period end', (s) => webhook(s, upd('evt_syn_c3', { end: T + 5 * DAY }), VERIFIED()), (d) => d.periodPending?.kind === 'change' && d.periodPending?.reason === 'period_shortened'],
+    ['cancelled with an EARLIER period end', (s) => webhook(s, evt('subscription.cancelled', 'evt_syn_c4', { at: T + 3 * DAY, start: T - 10 * DAY, end: T + 4 * DAY, status: 'cancelled' }), VERIFIED()), (d) => d.status === 'cancelled' && d.periodPending?.reason === 'period_shortened'],
+    ['stale reconcile snapshot (older, shorter period)', (s) => reconcile(s, snapOf({ currentStart: T - 40 * DAY, currentEnd: T - 10 * DAY }), VERIFIED()), (d) => d.periodPending?.reason === 'period_shortened'],
+    ['updated: monthly → yearly plan id, same period', (s) => webhook(s, upd('evt_syn_c5', { planId: 'plan_syn_pro_y' }), VERIFIED()), (d) => d.interval === 'monthly' && d.razorpayPlanId === 'plan_syn_pro_m' && d.periodPending?.reason === 'interval_change_unverified'],
+    ['reconcile: yearly plan id, same period', (s) => reconcile(s, snapOf({ planId: 'plan_syn_pro_y', currentStart: T - 10 * DAY, currentEnd: T + 20 * DAY }), VERIFIED()), (d) => d.interval === 'monthly' && d.razorpayPlanId === 'plan_syn_pro_m' && d.periodPending?.reason === 'interval_change_unverified'],
+    ['scheduled cancellation (snapshot)', (s) => reconcile(s, snapOf({ currentStart: T - 10 * DAY, currentEnd: T + 20 * DAY, cancelAtCycleEnd: true }), VERIFIED()), (d) => d.cancelAtCycleEnd === true && d.periodPending == null],
+  ]) {
+    const s = newStore(pro({ lastPeriodVerified: verifiedBefore('plan_syn_pro_m', 49900) }))
+    await run(s)
+    const d = rec(s)
+    ok(`${label}: the earned period is kept exactly (never shortened / overwritten), tier + plan kept`, d.currentStart === T - 10 * DAY && d.currentEnd === T + 20 * DAY && d.plan === 'pro' && tier(d, T + 19 * DAY) === 'pro' && d.lastPeriodVerified?.periodEnd === T + 20 * DAY && check(d))
+  }
+  const y = newStore(proY())
+  await webhook(y, evt('subscription.updated', 'evt_syn_c6', { planId: 'plan_syn_pro_m', at: T + 3 * DAY, start: T - 345 * DAY, end: T + 20 * DAY }), VERIFIED())
+  ok('updated: yearly → monthly plan id, same period → interval + plan id kept, change pending review', rec(y).interval === 'yearly' && rec(y).razorpayPlanId === 'plan_syn_pro_y' && rec(y).currentEnd === T + 20 * DAY && rec(y).periodPending?.reason === 'interval_change_unverified')
+  const g = newStore(legacyM())
+  await webhook(g, evt('subscription.updated', 'evt_syn_c7', { planId: 'plan_syn_pro_m', at: T + 3 * DAY, start: T - 10 * DAY, end: T + 20 * DAY }), VERIFIED())
+  ok('updated: grandfathered → current plan id without a payment → plan id kept (no silent repricing), change pending', rec(g).razorpayPlanId === LEG_M && rec(g).periodPending?.reason === 'plan_change_unverified')
+  await webhook(g, evt('subscription.charged', 'evt_syn_c8', { planId: LEG_M, amount: 39900 }), provider({ plan: planFacts(39900) }))
+  ok('after a held change: the next verified renewal on the earned plan extends and clears the marker', rec(g).currentEnd === T + 50 * DAY && rec(g).periodPending == null)
+  const gm = PP.settlePeriodPayment(pro(), { ...pro(), currentEnd: null }, { now: NOW, env: ENV })
+  ok('a change that drops the period (no end) never erases it: period kept, change pending (period_missing)', PP.periodChangeHold(pro(), { ...pro(), currentEnd: null }, { env: ENV }) === 'period_missing' && gm.next.currentEnd === T + 20 * DAY && gm.next.periodPending?.reason === 'period_missing' && gm.outcome === 'pending')
+  ok('unit: periodChangeHold ignores tier changes (plan-conflict rules) and other subscriptions', PP.periodChangeHold(pro(), { ...pro(), plan: 'business' }, { env: ENV }) === null && PP.periodChangeHold(pro(), { ...pro(), razorpaySubscriptionId: 'sub_x', currentEnd: T }, { env: ENV }) === null)
+}
+
+// ══ 17. Razorpay invoice pagination (the real read-only client, a local fake Razorpay: no network) ══
+{
+  const RZ = await imp('lib/billing/razorpay.ts')
+  const realFetch = globalThis.fetch
+  process.env.RAZORPAY_KEY_ID = 'key_syn_local'; process.env.RAZORPAY_KEY_SECRET = 'syn_local_only' // synthetic, never sent anywhere
+  const inv = (id, start, end, o = {}) => ({ id, entity: 'invoice', status: 'paid', subscription_id: SUB, payment_id: 'pay_' + id.slice(4), amount_paid: 49900, currency: 'INR', billing_start: S(start), billing_end: S(end), ...o })
+  const old = (n, tag = '') => Array.from({ length: n }, (_, k) => inv('inv_syn_old' + tag + k, T - 10 * DAY - (k + 1) * 30 * DAY, T - 10 * DAY - k * 30 * DAY))
+  function fakeRazorpay({ pages, planId = 'plan_syn_pro_m', planAmount = null, failPage = -1, throwPage = -1 }) {
+    const calls = [], served = new Map()
+    globalThis.fetch = async (url) => {
+      const u = new URL(String(url)); calls.push(u.pathname + u.search)
+      const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } })
+      if (u.hostname !== 'api.razorpay.com') throw new Error('unexpected host')
+      if (u.pathname === '/v1/subscriptions/' + SUB) return J({ id: SUB, entity: 'subscription', status: 'active', plan_id: planId, notes: { uid: UID }, current_start: S(T + 20 * DAY), current_end: S(T + 50 * DAY), paid_count: 2 })
+      if (u.pathname.startsWith('/v1/plans/')) return planAmount == null ? J({}, 404) : J({ id: decodeURIComponent(u.pathname.slice(10)), entity: 'plan', period: 'monthly', interval: 1, item: { amount: planAmount, currency: 'INR' } })
+      if (u.pathname === '/v1/invoices') {
+        const count = Number(u.searchParams.get('count')), skip = Number(u.searchParams.get('skip')), page = skip / count
+        if (page === failPage) return J({ error: { code: 'SERVER_ERROR' } }, 500)
+        if (page === throwPage) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+        const items = pages(page, count); for (const it of items) served.set(it.payment_id, it)
+        return J({ entity: 'collection', count: items.length, items })
+      }
+      if (u.pathname.startsWith('/v1/payments/')) {
+        const id = decodeURIComponent(u.pathname.slice(13)), it = served.get(id)
+        return it ? J({ id, entity: 'payment', status: 'captured', captured: true, invoice_id: it.id, amount: it.amount_paid, currency: it.currency, amount_refunded: 0 }) : J({}, 404)
+      }
+      return J({}, 404)
+    }
+    return calls
+  }
+  const listOf = (all) => (page, count) => all.slice(page * count, page * count + count)
+  const target = (eid, o = {}) => inv('inv_' + eid, T + 20 * DAY, T + 50 * DAY, { payment_id: 'pay_' + eid, ...o })
+  const run = async (eid, make = pro, o = {}) => {
+    const s = newStore(make())
+    await webhook(s, evt('subscription.charged', eid, { planId: o.planId ?? 'plan_syn_pro_m', amount: o.amount }), { verify: RZ.verifyPeriodPaymentWithRazorpay })
+    return rec(s)
+  }
+  const invoiceCalls = (calls) => calls.filter((c) => c.startsWith('/v1/invoices'))
+  try {
+    let calls = fakeRazorpay({ pages: listOf([...old(119), target('evt_syn_pg1'), ...old(30, 'b')]) })
+    let d = await run('evt_syn_pg1')
+    ok('pagination: 150 invoices, the period invoice on page 2 → found, verified, extended', d.currentEnd === T + 50 * DAY && d.lastPeriodVerified?.invoiceId === 'inv_evt_syn_pg1')
+    ok('pagination: documented count/skip pages (count=100, skip=0 then 100), then stops on the short page', JSON.stringify(invoiceCalls(calls).map((c) => new URL('https://x.test' + c).searchParams.get('skip'))) === '["0","100"]' && invoiceCalls(calls).every((c) => /count=100/.test(c) && /subscription_id=sub_syn_pp/.test(c)))
+    calls = fakeRazorpay({ pages: listOf([target('evt_syn_pg2'), ...old(99)]) })
+    d = await run('evt_syn_pg2')
+    ok('pagination: exactly 100 invoices (a full page, then an empty one) → complete, verified', d.currentEnd === T + 50 * DAY && invoiceCalls(calls).length === 2)
+    calls = fakeRazorpay({ pages: (page) => (page === 0 ? [target('evt_syn_pg3'), ...old(99)] : page === 1 ? [...old(99).slice(98), ...old(30, 'c')] : []) })
+    d = await run('evt_syn_pg3')
+    ok('pagination: an invoice repeated across pages (the listing moved) → incomplete, earned period kept, pending', d.currentEnd === T + 20 * DAY && d.periodPending?.state === 'pending' && d.periodPending?.reason === 'invoice_list_incomplete')
+    calls = fakeRazorpay({ pages: listOf([...old(100), target('evt_syn_pg4')]), failPage: 1 })
+    d = await run('evt_syn_pg4')
+    ok('pagination: a missing page (provider error) → lookup failed, never a partial list; kept, pending', d.currentEnd === T + 20 * DAY && d.periodPending?.reason === 'invoice_lookup_failed')
+    calls = fakeRazorpay({ pages: listOf([...old(100), target('evt_syn_pg5')]), throwPage: 1 })
+    d = await run('evt_syn_pg5')
+    ok('pagination: a page that times out → lookup failed; kept, pending', d.currentEnd === T + 20 * DAY && d.periodPending?.reason === 'invoice_lookup_failed')
+    calls = fakeRazorpay({ pages: (page, count) => Array.from({ length: count }, (_, k) => inv('inv_syn_many' + page + '_' + k, T - 400 * DAY - (page * count + k) * DAY, T - 399 * DAY - (page * count + k) * DAY)) })
+    d = await run('evt_syn_pg6')
+    ok('pagination: more invoices than the cap → incomplete after a BOUNDED number of requests (no unlimited history)', d.currentEnd === T + 20 * DAY && d.periodPending?.reason === 'invoice_list_incomplete' && invoiceCalls(calls).length === PP.INVOICE_MAX_PAGES && calls.length <= PP.INVOICE_MAX_PAGES + 2)
+    calls = fakeRazorpay({ pages: listOf([...old(60), inv('inv_syn_dupA', T + 20 * DAY, T + 50 * DAY), ...old(60, 'd'), inv('inv_syn_dupB', T + 20 * DAY, T + 50 * DAY)]) })
+    const s7 = newStore(pro())
+    await reconcile(s7, snapOf(), { verify: RZ.verifyPeriodPaymentWithRazorpay }) // no webhook invoice reference: the listing alone decides
+    ok('pagination: two paid invoices for the same period on different pages → ambiguous, never picks one; kept', rec(s7).currentEnd === T + 20 * DAY && rec(s7).periodPending?.reason === 'invoice_period_ambiguous')
+    calls = fakeRazorpay({ pages: listOf([...old(120), target('evt_syn_pg8', { amount_paid: 39900 })]), planId: LEG_M, planAmount: 39900 })
+    d = await run('evt_syn_pg8', legacyM, { planId: LEG_M, amount: 39900 })
+    ok('real client: grandfathered contract read from the Razorpay plan entity across invoice pages → verified at the contract price', d.currentEnd === T + 50 * DAY && d.lastPeriodVerified?.amount === 39900 && d.lastPeriodVerified?.priceSource === 'plan' && calls.includes('/v1/plans/' + LEG_M))
+    const c1 = await PP.collectInvoicePages(async () => Array.from({ length: 3 }, (_, k) => ({ id: 'i' + k })), { pageSize: 2 })
+    const c2 = await PP.collectInvoicePages(async () => [{ id: '' }], { pageSize: 2 })
+    ok('collectInvoicePages: a page larger than requested / an item without an id → null (malformed)', c1 === null && c2 === null)
+  } finally {
+    globalThis.fetch = realFetch
+    delete process.env.RAZORPAY_KEY_ID; delete process.env.RAZORPAY_KEY_SECRET
+  }
+}
+
+// ══ 18. cycle-end upgrade flow (/upgrade stays OFF; this is the flow it runs once enabled) ══════════
+{
+  const UI = await imp('lib/billing/upgrade-intent.ts')
+  const plan = (r, o = {}) => UI.planCycleEndUpgrade(r, { now: NOW, operationId: 'op_syn_cycle', env: ENV, ...o })
+  const p0 = plan(pro())
+  ok('upgrade plan: active earned Pro → intent for the SAME subscription + account, configured Business id, effective at the cycle end', p0.ok && !p0.reused && p0.intent.subscriptionId === SUB && p0.intent.accountId === UID && p0.intent.toPlanId === 'plan_syn_bus_m' && p0.intent.toInterval === 'monthly' && p0.intent.fromPlanId === 'plan_syn_pro_m' && p0.intent.effectiveAt === T + 20 * DAY)
+  for (const [label, r, err] of [
+    ['past_due', pro({ status: 'past_due' }), 'not_eligible'],
+    ['Business already', biz(), 'not_eligible'],
+    ['first payment still held', pro({ firstPaymentPending: { subscriptionId: SUB, reason: 'paused_unverified', attempts: 0, firstAt: T, lastAt: T } }), 'not_eligible'],
+    ['paid period already over', pro({ currentEnd: T + DAY }), 'not_eligible'],
+    ['cancellation scheduled', pro({ cancelAtCycleEnd: true }), 'cancel_scheduled'],
+    ['reactivation pending', pro({ replacementIntent: { operationId: 'op_syn_r', state: 'awaiting_payment' } }), 'reactivation_pending'],
+    ['open plan conflict', pro({ planConflict: { subscriptionId: SUB, mode: 'pro_only', resolvedAt: null } }), 'billing_review_pending'],
+    ['period under review', pro({ periodPending: { kind: 'renewal', subscriptionId: SUB, state: 'pending', reason: 'x' } }), 'billing_review_pending'],
+    ['yearly (Business yearly is not sold)', proY(), 'plan_unavailable'],
+    ['another upgrade intent', pro({ upgradeIntent: intent({ toPlanId: 'plan_syn_bus_other' }) }), 'upgrade_pending'],
+  ]) {
+    const p = plan(r)
+    ok(`upgrade plan refused: ${label} → ${err}, nothing recorded`, !p.ok && p.error === err)
+  }
+  const nc = plan(pro(), { env: { ...ENV, RAZORPAY_PLAN_BUSINESS_MONTHLY: undefined } })
+  ok('upgrade plan: Business id not configured → 503 plan_not_configured', !nc.ok && nc.status === 503 && nc.error === 'plan_not_configured')
+  const dup = plan(pro(), { env: { ...ENV, RAZORPAY_PLAN_BUSINESS_MONTHLY: 'plan_syn_pro_m' } })
+  ok('upgrade plan: a Business id that is also configured for another option is never trusted → plan_not_configured', !dup.ok && dup.error === 'plan_not_configured')
+  const again = plan(pro({ upgradeIntent: p0.intent }))
+  ok('upgrade plan: the same intent again is reused (idempotent retry)', again.ok && again.reused && again.intent.operationId === 'op_syn_cycle')
+  const w = UI.withUpgradeIntent(pro(), p0.intent, NOW)
+  ok('withUpgradeIntent: records the intent only — tier, plan id and paid period unchanged', w.upgradeIntent === p0.intent && w.plan === 'pro' && w.razorpayPlanId === 'plan_syn_pro_m' && w.currentEnd === T + 20 * DAY && tier(w, T + 19 * DAY) === 'pro')
+  ok('withUpgradeIntent: refused when the account moved to another subscription', UI.withUpgradeIntent(pro({ razorpaySubscriptionId: 'sub_syn_other' }), p0.intent, NOW) === null)
+  ok('withoutUpgradeIntent: clears only the same operation', UI.withoutUpgradeIntent(w, 'op_other', NOW) === null && UI.withoutUpgradeIntent(w, 'op_syn_cycle', NOW).upgradeIntent === null)
+  const s = newStore(w)
+  await webhook(s, evt('subscription.updated', 'evt_syn_ce1', { planId: 'plan_syn_bus_m', at: T + 5 * DAY, start: T - 10 * DAY, end: T + 20 * DAY }), VERIFIED())
+  ok('cycle-end flow: Razorpay reports the scheduled Business id mid-cycle → still Pro, Pro period unchanged', rec(s).plan === 'pro' && rec(s).currentEnd === T + 20 * DAY && tier(rec(s), T + 19 * DAY) === 'pro')
+  await webhook(s, evt('subscription.charged', 'evt_syn_ce2', { planId: 'plan_syn_bus_m' }), provider({ plan: planFacts(199900) }))
+  ok('cycle-end flow: the verified Business period at the boundary → Business from that period, intent consumed', rec(s).plan === 'business' && rec(s).currentStart === T + 20 * DAY && rec(s).currentEnd === T + 50 * DAY && rec(s).upgradeIntent == null && rec(s).lastPeriodVerified?.kind === 'upgrade' && rec(s).lastPeriodVerified?.amount === 199900)
+  const s2 = newStore(w)
+  await webhook(s2, evt('subscription.charged', 'evt_syn_ce3', { planId: 'plan_syn_bus_m' }), UNAVAILABLE())
+  ok('cycle-end flow: Business id without verified payment → Pro kept with its paid period, pending', rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 20 * DAY && rec(s2).periodPending?.kind === 'upgrade')
+  const s3 = newStore(w)
+  await webhook(s3, evt('subscription.charged', 'evt_syn_ce4', { planId: 'plan_syn_bus_m', amount: 49900 }), provider({ invoice: { amountPaid: 49900 }, payment: { amount: 49900 } }))
+  ok('cycle-end flow: a Pro-priced charge on the Business id → stays Pro, mismatch (amount)', rec(s3).plan === 'pro' && rec(s3).periodPending?.reason === 'amount')
+  for (const f of ['app/api/trustseal/billing/upgrade/route.ts', 'lib/billing/razorpay.ts', 'lib/billing/upgrade-intent.ts']) {
+    const src = fs.readFileSync(path.join(ROOT, f), 'utf8')
+    ok(`static ${f}: no direct Business assignment, no immediate plan change`, !/plan: 'business'/.test(src) && !/schedule_change_at: 'now'/.test(src) && !/updateSubscriptionPlan\(/.test(src))
+  }
+  const route = fs.readFileSync(path.join(ROOT, 'app/api/trustseal/billing/upgrade/route.ts'), 'utf8')
+  ok('static /upgrade: switch gate first; intent recorded before the cycle-end schedule', route.indexOf('if (!IN_PLACE_UPGRADE_ENABLED)') > 0 && route.indexOf('if (!IN_PLACE_UPGRADE_ENABLED)') < route.indexOf('planCycleEndUpgrade(') && route.indexOf('withUpgradeIntent(') < route.indexOf('scheduleSubscriptionPlanChange(intent'))
+  ok('/upgrade stays switched off; paid billing stays paused', PAUSE.IN_PLACE_UPGRADE_ENABLED === false && PAUSE.PAID_BILLING_PAUSED === true)
+}
+
 // ══ 14. parity between the releases ═════════════════════════════════════════════════════════════
 {
   if (PHASE1) ok('parity: Phase 1 webhook boundary tolerance equals the shared PERIOD_TOLERANCE_MS', W.UPGRADE_BOUNDARY_TOLERANCE_MS === PP.PERIOD_TOLERANCE_MS)
@@ -411,6 +684,8 @@ for (const [label, mk] of [['Business', biz], ['Pro', pro]]) {
     ok('parity: lib/billing/period-payment.ts is byte-identical on both release worktrees', createHash('sha256').update(own).digest('hex') === createHash('sha256').update(theirs).digest('hex'))
     const ownTest = fs.readFileSync(fileURLToPath(import.meta.url))
     const theirTest = path.join(other, 'scripts/test-trustseal-billing-period-payment.mjs')
+    const upOwn = fs.readFileSync(path.join(ROOT, 'lib/billing/upgrade-intent.ts')), upTheirs = path.join(other, 'lib/billing/upgrade-intent.ts')
+    ok('parity: lib/billing/upgrade-intent.ts is byte-identical on both release worktrees', fs.existsSync(upTheirs) && Buffer.compare(upOwn, fs.readFileSync(upTheirs)) === 0)
     ok('parity: this suite is byte-identical on both release worktrees', fs.existsSync(theirTest) && Buffer.compare(ownTest, fs.readFileSync(theirTest)) === 0)
   } else {
     console.log('SKIPPED: sibling release worktree not present (byte-identity of period-payment.ts not checked)')

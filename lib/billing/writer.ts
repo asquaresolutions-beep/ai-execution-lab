@@ -32,7 +32,7 @@ export interface PeriodVerifyOpts {
   verifyPeriodPayment?: PeriodVerifier
   now?: number
 }
-export interface PeriodVerificationReport { outcome: Exclude<PeriodOutcome, 'not_needed'>; kind?: 'renewal' | 'upgrade'; reason?: string }
+export interface PeriodVerificationReport { outcome: Exclude<PeriodOutcome, 'not_needed'>; kind?: 'renewal' | 'upgrade' | 'change'; reason?: string }
 import type { DocumentStore } from '@/lib/store/adapter'
 
 /**

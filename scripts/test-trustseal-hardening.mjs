@@ -44,11 +44,16 @@ const rls = read('lib/trustseal/rate-limit-store.ts')
 ok('ratelimit: store-backed global limiter (increment, fail-open)', /export async function storeRateLimit/.test(rls) && /increment\(/.test(rls))
 ok('ratelimit: keyed requests use the store-backed limiter', /await storeRateLimit\(`trust-api:acct/.test(read('app/api/trust/[domain]/route.ts')))
 
-// ── Part 2.1: Pro → Business in-place upgrade ──
-ok('upgrade: razorpay updateSubscriptionPlan (PATCH, schedule now)', /export async function updateSubscriptionPlan/.test(read('lib/billing/razorpay.ts')) && /schedule_change_at: 'now'/.test(read('lib/billing/razorpay.ts')))
+// ── Part 2.1: Pro → Business upgrade ──
+// CHANGED 2026-12-22 (upgrade remediation): the immediate in-place plan change that persisted
+// plan='business' at once is REMOVED. /upgrade records an upgrade intent and schedules the change for
+// the next billing cycle; Business is granted only on the provider-verified Business period
+// (lib/billing/upgrade-intent.ts, lib/billing/period-payment.ts). These assertions pin the new, safe flow.
+const rzs = read('lib/billing/razorpay.ts')
+ok('upgrade: razorpay scheduleSubscriptionPlanChange (PATCH, schedule at cycle end); no immediate plan change remains', /export async function scheduleSubscriptionPlanChange/.test(rzs) && /schedule_change_at: 'cycle_end'/.test(rzs) && !/schedule_change_at: 'now'/.test(rzs) && !/export async function updateSubscriptionPlan/.test(rzs))
 const up = read('app/api/trustseal/billing/upgrade/route.ts')
-ok('upgrade: endpoint requires active Pro, no cancel/rebuy', exists('app/api/trustseal/billing/upgrade/route.ts') && /ent\.plan !== 'pro'/.test(up) && /updateSubscriptionPlan/.test(up))
-ok('upgrade: persists plan=business (entitlement transitions safely)', /plan: 'business'/.test(up))
+ok('upgrade: endpoint requires active Pro, no cancel/rebuy', exists('app/api/trustseal/billing/upgrade/route.ts') && /ent\.plan !== 'pro'/.test(up) && /scheduleSubscriptionPlanChange/.test(up) && !/cancelSubscription|createSubscription/.test(up))
+ok('upgrade: never persists plan=business; records the cycle-end intent first', !/plan: 'business'/.test(up) && /planCycleEndUpgrade/.test(up) && /withUpgradeIntent/.test(up) && up.indexOf('withUpgradeIntent(') < up.indexOf('scheduleSubscriptionPlanChange(intent'))
 ok('upgrade: dashboard upgrade button calls /upgrade (not mailto)', /upgradeToBusiness/.test(read('components/trustseal/billing/billing-section.tsx')) && /\/api\/trustseal\/billing\/upgrade/.test(read('components/trustseal/billing/billing-section.tsx')))
 
 // ── Part 2.2: Business yearly (code-ready) ──

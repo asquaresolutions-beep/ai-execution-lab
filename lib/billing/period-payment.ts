@@ -8,7 +8,7 @@
 // an already-paid record, Razorpay is asked (read-only) for:
 //   1. the subscription itself — same id, this account (notes.uid), the claimed plan id;
 //   2. its invoices — the one for EXACTLY the claimed billing period, naming this subscription,
-//      paid, in INR, at exactly the catalog price of the claimed tier + interval (plans.ts);
+//      paid, in INR, at exactly the expected price (below);
 //   3. that invoice's payment — linked both ways, captured, INR, the same amount, refund state
 //      known and zero.
 // An upgrade (Pro → Business) additionally needs a recorded upgrade intent for this subscription and
@@ -20,7 +20,24 @@
 // never raised), gains no extension, and carries a durable operator-visible marker (periodPending).
 // An existing paid period is never shortened or revoked here.
 //
-// PURE except gatePeriodPayment (the one async step: the injected, read-only verifier).
+// Expected price (2026-12-22, grandfathered renewals):
+//   - a RENEWAL on the plan the record already holds ('contract'): the price of that plan as Razorpay
+//     itself defines it (its plan entity: amount, INR, interval) — current or grandfathered. When the
+//     plan entity cannot be read, an amount Razorpay already verified for this subscription and plan
+//     id ('recorded'), else — only for a currently configured plan id — the catalog price. Nothing
+//     else (never a webhook amount, never a guess): otherwise the claim stays unverified (kept).
+//   - an UPGRADE, or a renewal on a DIFFERENT configured plan id ('catalog'): exactly the current
+//     catalog price (and the plan entity, when readable, must agree). A different, unconfigured plan
+//     id is never accepted, so a new plan cannot borrow the grandfathered path.
+// A plan / interval / period change WITHOUT a new paid period (subscription.updated / .cancelled, a
+// snapshot) never applies to an earned record either: periodChangeHold keeps the earned plan,
+// interval and period and records a 'change' marker for review.
+//
+// Invoice listing (collectInvoicePages): bounded count/skip pages; a repeated invoice id (the
+// listing moved while paging) or a full last page is 'incomplete', a failed page is null — never a
+// partial list read as complete.
+//
+// PURE except gatePeriodPayment / collectInvoicePages (the injected, read-only provider ports).
 // ─────────────────────────────────────────────────────────────────
 import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PeriodEvidence, PeriodPending, UpgradeIntent } from './model.ts'
 import { PLAN_OPTIONS, planOption } from './plans.ts'
@@ -57,6 +74,9 @@ export interface PeriodPaymentFacts {
   amountRefunded: number | null
 }
 export type PeriodPaymentLookup = PeriodPaymentFacts | 'not_found' | 'error'
+/** Razorpay plan entity facts (GET /v1/plans/:id): period + interval count, item amount + currency. */
+export interface PeriodPlanFacts { id: string; amount: number | null; currency: string | null; period: string | null; intervalCount: number | null }
+export type PeriodPlanLookup = PeriodPlanFacts | 'not_found' | 'error' | null
 export interface PeriodSnapshot { subscriptionId: string; uid: string | null; planId: string | null }
 
 export interface PeriodQuery {
@@ -67,8 +87,21 @@ export interface PeriodQuery {
   razorpayPlanId: string
   tier: PaidTier
   interval: BillingInterval
-  /** Catalog price (paise) of tier + interval: the period's invoice and payment must equal it. */
-  expectedAmountPaise: number
+  /**
+   * 'contract': a renewal on the record's own plan — priced by that plan (Razorpay plan entity).
+   * 'catalog': an upgrade or a renewal on another configured plan id — exactly the catalog price.
+   */
+  pricing: 'contract' | 'catalog'
+  /** Current catalog price (paise) of tier + interval when the plan id is configured for it; else null. */
+  catalogAmountPaise: number | null
+  /** An amount Razorpay already verified for this subscription + plan id (record evidence); else null. */
+  recordedAmountPaise: number | null
+  /**
+   * The amount required when the plan entity cannot be read (catalog: the catalog price; contract:
+   * the recorded amount, else the catalog price of a configured plan id). null = no authoritative
+   * price without the plan entity (the claim then stays unverified).
+   */
+  expectedAmountPaise: number | null
   periodStart: number
   periodEnd: number
   /** Webhook references (never trusted alone: they must match the provider's listing). */
@@ -183,29 +216,112 @@ export function periodClaim(
     if (!intent) return fail('upgrade_without_intent')
     if (!atUpgradeBoundary(current, intent, start)) return fail('upgrade_before_cycle_boundary')
     tier = 'business'; interval = intent.toInterval
+    const id = ident(planId)
+    if (!planId || !id || id.tier !== tier || id.interval !== interval) return fail('plan_not_configured')
   } else {
     tier = next.plan
     const id = ident(planId)
-    if (!id) return fail('plan_not_configured')
-    if (id.tier !== tier) return fail('plan_tier_mismatch')
-    // a renewal keeps the earned interval: an interval change (another plan of the tier) is a plan
-    // change without recorded evidence, never inferred from a plan id (same on both releases)
-    if (current.interval != null && id.interval !== current.interval) return fail('interval_mismatch')
-    interval = id.interval
+    if (id) {
+      if (id.tier !== tier) return fail('plan_tier_mismatch')
+      // a renewal keeps the earned interval: an interval change (another plan of the tier) is a plan
+      // change without recorded evidence, never inferred from a plan id (same on both releases)
+      if (current.interval != null && id.interval !== current.interval) return fail('interval_mismatch')
+      interval = id.interval
+    } else {
+      // an unconfigured plan id renews only as the SAME plan the record already holds (a grandfathered
+      // contract): never a new or different plan, and on the earned interval
+      if (!planId || planId !== current.razorpayPlanId) return fail('plan_not_configured')
+      if (current.interval !== 'monthly' && current.interval !== 'yearly') return fail('interval_unknown')
+      interval = current.interval
+    }
   }
-  const id = ident(planId)
-  if (!planId || !id || id.tier !== tier || id.interval !== interval) return fail('plan_not_configured')
+  if (!planId) return fail('plan_not_configured')
   if (next.interval != null && next.interval !== interval) return fail('interval_mismatch')
   if (end - start > MAX_PERIOD_MS[interval] + PERIOD_TOLERANCE_MS) return fail('period_too_long')
-  const opt = planOption(interval, tier)
-  if (!opt) return fail('no_catalog_price')
+  const configured = ident(planId)
+  const catalog = configured && configured.tier === tier && configured.interval === interval ? planOption(interval, tier)?.amountPaise ?? null : null
+  const contract = !raise && planId === current.razorpayPlanId
+  const recorded = contract ? recordedAmountFor(current, S, planId) : null
+  if (!contract && catalog == null) return fail('no_catalog_price')
   return {
     kind, subscriptionId: S,
     query: {
-      kind, subscriptionId: S, uid: current.accountId, razorpayPlanId: planId, tier, interval, expectedAmountPaise: opt.amountPaise,
+      kind, subscriptionId: S, uid: current.accountId, razorpayPlanId: planId, tier, interval,
+      pricing: contract ? 'contract' : 'catalog', catalogAmountPaise: catalog, recordedAmountPaise: recorded,
+      expectedAmountPaise: contract ? recorded ?? catalog : catalog,
       periodStart: start, periodEnd: end, invoiceId: ctx.refs?.invoiceId ?? null, paymentId: ctx.refs?.paymentId ?? null,
     },
   }
+}
+
+/**
+ * PURE: an amount Razorpay already VERIFIED for subscription S on plan id `planId` (this module's
+ * last verified period, or the first-payment release's verified first payment) — recorded evidence,
+ * never a webhook / snapshot field. null when there is none.
+ */
+export function recordedAmountFor(current: Subscription, S: string, planId: string): number | null {
+  for (const e of [current.lastPeriodVerified, current.firstPaymentVerified]) {
+    if (e && e.subscriptionId === S && e.planId === planId && e.currency === 'INR' && typeof e.amount === 'number' && Number.isInteger(e.amount) && e.amount > 0) return e.amount
+  }
+  return null
+}
+
+/** PURE: the billing interval a Razorpay plan entity charges (null = anything else). */
+export function planEntityInterval(p: PeriodPlanFacts): BillingInterval | null {
+  if (p.period === 'monthly' && p.intervalCount === 1) return 'monthly'
+  if ((p.period === 'yearly' && p.intervalCount === 1) || (p.period === 'monthly' && p.intervalCount === 12)) return 'yearly'
+  return null
+}
+
+/**
+ * PURE: the amount the claimed period must have been charged, and its source (see the header). The
+ * plan entity is the contract when readable; otherwise only recorded / catalog evidence in the query.
+ */
+export function expectedPeriodAmount(q: PeriodQuery, plan: PeriodPlanLookup | undefined): { amount: number; source: 'plan' | 'recorded' | 'catalog' } | PeriodCheck {
+  if (plan && typeof plan === 'object') {
+    if (plan.id !== q.razorpayPlanId) return { status: 'mismatch', reason: 'plan_entity' }
+    if (plan.currency == null) return { status: 'unavailable', reason: 'plan_currency_missing' }
+    if (plan.currency !== 'INR') return { status: 'mismatch', reason: 'plan_currency' }
+    const iv = planEntityInterval(plan)
+    if (!iv) return { status: 'unavailable', reason: 'plan_interval_unknown' }
+    if (iv !== q.interval) return { status: 'mismatch', reason: 'plan_interval' }
+    if (typeof plan.amount !== 'number' || !Number.isInteger(plan.amount) || plan.amount <= 0) return { status: 'unavailable', reason: 'plan_amount_missing' }
+    if (q.pricing === 'catalog' && plan.amount !== q.catalogAmountPaise) return { status: 'mismatch', reason: 'plan_price_not_catalog' }
+    return { amount: plan.amount, source: 'plan' }
+  }
+  if (q.expectedAmountPaise == null) return { status: 'unavailable', reason: 'contract_price_unavailable' }
+  return { amount: q.expectedAmountPaise, source: q.pricing === 'contract' && q.recordedAmountPaise === q.expectedAmountPaise ? 'recorded' : 'catalog' }
+}
+
+/** Invoice listing bounds (Razorpay list APIs: count ≤ 100, skip). */
+export const INVOICE_PAGE_SIZE = 100
+export const INVOICE_MAX_PAGES = 5
+
+/**
+ * ASYNC: read a subscription's invoices page by page (skip = page × size) through the injected,
+ * read-only `fetchPage` (null = that page could not be read: error, timeout, malformed). At most
+ * INVOICE_MAX_PAGES requests. Returns every invoice once the provider returns a short page; null
+ * when any page fails (never a partial list); 'incomplete' when the cap is reached on a full page, or
+ * when an invoice id repeats (the listing moved while paging: an invoice may have been missed).
+ */
+export async function collectInvoicePages<T extends { id: string }>(
+  fetchPage: (skip: number, count: number) => Promise<T[] | null>,
+  opts: { pageSize?: number; maxPages?: number } = {},
+): Promise<T[] | null | 'incomplete'> {
+  const size = opts.pageSize ?? INVOICE_PAGE_SIZE, max = opts.maxPages ?? INVOICE_MAX_PAGES
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (let page = 0; page < max; page++) {
+    const items = await fetchPage(page * size, size)
+    if (!Array.isArray(items) || items.length > size) return null
+    for (const it of items) {
+      if (!it || typeof it.id !== 'string' || !it.id) return null
+      if (seen.has(it.id)) return 'incomplete'
+      seen.add(it.id); out.push(it)
+    }
+    if (items.length < size) return out
+  }
+  return 'incomplete'
 }
 
 /** PURE: the invoice of EXACTLY the claimed period (webhook references must be consistent with it). */
@@ -243,12 +359,16 @@ export function evaluatePeriodPayment(
   invoices: PeriodInvoice[] | null | 'incomplete',
   payment: PeriodPaymentLookup | null,
   now: number,
+  plan?: PeriodPlanLookup,
 ): PeriodCheck {
   if (!snap) return { status: 'unavailable', reason: 'subscription_unreadable' }
   if (snap.subscriptionId !== q.subscriptionId) return { status: 'mismatch', reason: 'subscription_id' }
   if (snap.uid == null) return { status: 'unavailable', reason: 'account_unconfirmed' }
   if (snap.uid !== q.uid) return { status: 'mismatch', reason: 'account' }
   if (snap.planId !== q.razorpayPlanId) return { status: 'mismatch', reason: 'plan' }
+  const price = expectedPeriodAmount(q, plan)
+  if ('status' in price) return price
+  const expected = price.amount
   if (invoices === null) return { status: 'unavailable', reason: 'invoice_lookup_failed' }
   if (invoices === 'incomplete') return { status: 'unavailable', reason: 'invoice_list_incomplete' }
   if (invoices.some((i) => i.subscriptionId != null && i.subscriptionId !== q.subscriptionId)) return { status: 'mismatch', reason: 'invoice_subscription' }
@@ -260,7 +380,7 @@ export function evaluatePeriodPayment(
   if (inv.currency == null) return { status: 'unavailable', reason: 'invoice_currency_missing' }
   if (inv.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
   if (typeof inv.amountPaid !== 'number') return { status: 'unavailable', reason: 'invoice_amount_missing' }
-  if (inv.amountPaid !== q.expectedAmountPaise) return { status: 'mismatch', reason: 'amount' }
+  if (inv.amountPaid !== expected) return { status: 'mismatch', reason: 'amount' }
   if (!inv.paymentId) return { status: 'unavailable', reason: 'invoice_without_payment' }
   if (payment === null || payment === 'not_found') return { status: 'unavailable', reason: 'payment_not_found' }
   if (payment === 'error') return { status: 'unavailable', reason: 'payment_lookup_failed' }
@@ -271,12 +391,12 @@ export function evaluatePeriodPayment(
   if (typeof payment.amountRefunded !== 'number' || !Number.isFinite(payment.amountRefunded) || payment.amountRefunded < 0) return { status: 'unavailable', reason: 'payment_refund_state_unknown' }
   if (payment.amountRefunded > 0) return { status: 'mismatch', reason: 'payment_refunded' }
   if (payment.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
-  if (payment.amount !== q.expectedAmountPaise) return { status: 'mismatch', reason: 'amount' }
+  if (payment.amount !== expected) return { status: 'mismatch', reason: 'amount' }
   return {
     status: 'verified',
     evidence: {
       kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: inv.id, paymentId: payment.id, amount: payment.amount, currency: 'INR',
-      planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: now,
+      planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: now, priceSource: price.source,
     },
   }
 }
@@ -309,8 +429,16 @@ export type PeriodOutcome = 'not_needed' | 'verified' | 'pending' | 'mismatch' |
 export interface PeriodGateResult {
   next: Subscription
   outcome: PeriodOutcome
-  kind?: 'renewal' | 'upgrade'
+  kind?: 'renewal' | 'upgrade' | 'change'
   reason?: string
+}
+
+/** PURE: does verified evidence carry an amount the query accepts (see expectedPeriodAmount)? */
+function priceMatches(q: PeriodQuery, e: PeriodEvidence): boolean {
+  if (typeof e.amount !== 'number' || !Number.isInteger(e.amount) || e.amount <= 0) return false
+  if (q.pricing === 'catalog' && e.amount !== q.catalogAmountPaise) return false
+  if (e.priceSource === 'plan') return true // the plan entity's own price (catalog-checked above when required)
+  return q.expectedAmountPaise != null && e.amount === q.expectedAmountPaise
 }
 
 /** PURE: is `p` the marker of exactly this claim (subscription, kind and claimed period end)? */
@@ -335,7 +463,7 @@ export function applyPeriodCheck(
   const q = claim.query
   if (check?.status === 'verified' && q) {
     const e = check.evidence
-    if (e.subscriptionId === q.subscriptionId && e.planId === q.razorpayPlanId && e.amount === q.expectedAmountPaise && e.currency === 'INR'
+    if (e.subscriptionId === q.subscriptionId && e.planId === q.razorpayPlanId && priceMatches(q, e) && e.currency === 'INR'
       && e.periodStart === q.periodStart && e.periodEnd === q.periodEnd && e.tier === q.tier && e.interval === q.interval && e.kind === q.kind) {
       const out: Subscription = { ...next, lastPeriodVerified: e, periodPending: sameClaim(next.periodPending, claim, q.periodEnd) || next.periodPending?.subscriptionId === q.subscriptionId ? null : next.periodPending ?? null }
       if (q.kind === 'upgrade') {
@@ -363,7 +491,7 @@ export function applyPeriodCheck(
 
 /** PURE: memo key of one verification (subscription, kind, plan, price, claimed period, webhook references). */
 export function periodMemoKey(q: PeriodQuery): string {
-  return `${q.subscriptionId}|${q.kind}|${q.razorpayPlanId}|${q.tier}|${q.interval}|${q.expectedAmountPaise}|${q.periodStart}|${q.periodEnd}|${q.invoiceId ?? ''}|${q.paymentId ?? ''}`
+  return `${q.subscriptionId}|${q.kind}|${q.razorpayPlanId}|${q.tier}|${q.interval}|${q.pricing}|${q.catalogAmountPaise ?? ''}|${q.recordedAmountPaise ?? ''}|${q.expectedAmountPaise ?? ''}|${q.periodStart}|${q.periodEnd}|${q.invoiceId ?? ''}|${q.paymentId ?? ''}`
 }
 
 export interface PeriodGateOpts {
@@ -384,7 +512,11 @@ export interface PeriodGateOpts {
  */
 export function settlePeriodPayment(current: Subscription | null, next: Subscription, opts: PeriodGateOpts & { verifierPresent?: boolean }): PeriodGateResult {
   const claim = periodClaim(current, next, { env: opts.env, identify: opts.identify, refs: opts.refs })
-  if (!current || !claim) return { next, outcome: 'not_needed' }
+  if (!current) return { next, outcome: 'not_needed' }
+  if (!claim) {
+    const why = periodChangeHold(current, next, { env: opts.env, identify: opts.identify })
+    return why ? holdPeriodChange(current, next, why, { now: opts.now, eventId: opts.eventId }) : { next, outcome: 'not_needed' }
+  }
   const ctx = { now: opts.now, eventId: opts.eventId, source: opts.source }
   if (!claim.query) return applyPeriodCheck(current, next, claim, null, { ...ctx, attempted: false })
   const q = claim.query
@@ -421,6 +553,54 @@ export async function gatePeriodPayment(
     }
   }
   return settlePeriodPayment(current, next, { ...opts, memo })
+}
+
+/**
+ * PURE: does `next` CHANGE what `current` earned on its subscription WITHOUT claiming a new paid
+ * period — a shorter or missing period, or another plan id / interval of the same tier? Such a change
+ * (subscription.updated / .cancelled, an incomplete event, a stale snapshot) is never applied to an
+ * earned record unverified: returns the reason it is held, or null. Tier changes are the plan-conflict
+ * rules' (and periodClaim's) job; status-only changes and scheduled cancels apply as before.
+ */
+export function periodChangeHold(
+  current: Subscription | null | undefined,
+  next: Subscription,
+  ctx: { env?: Record<string, string | undefined>; identify?: PlanIdentify } = {},
+): string | null {
+  if (!current) return null
+  const S = current.razorpaySubscriptionId
+  if (!S || next.razorpaySubscriptionId !== S || !earnedPeriodOn(current, S)) return null
+  if (next.plan !== current.plan) return null
+  const end = current.currentEnd as number
+  if (typeof next.currentEnd !== 'number') return 'period_missing'
+  if (typeof current.currentStart === 'number' && typeof next.currentStart !== 'number') return 'period_missing'
+  if (next.currentEnd < end - PERIOD_TOLERANCE_MS) return 'period_shortened'
+  const planChanged = !!next.razorpayPlanId && next.razorpayPlanId !== current.razorpayPlanId
+  const id = planChanged ? (ctx.identify ? ctx.identify(next.razorpayPlanId as string) : configuredPlanIdentity(next.razorpayPlanId, ctx.env)) : null
+  const intervalChanged = (next.interval != null && current.interval != null && next.interval !== current.interval) || (!!id && current.interval != null && id.interval !== current.interval)
+  if (intervalChanged) return 'interval_change_unverified'
+  if (planChanged) return 'plan_change_unverified'
+  return null
+}
+
+/** PURE: keep the earned plan, interval and period of `current` and record a 'change' marker for review. */
+function holdPeriodChange(current: Subscription, next: Subscription, reason: string, ctx: { now: number; eventId?: string | null }): PeriodGateResult {
+  const S = current.razorpaySubscriptionId as string
+  const p = current.periodPending
+  const same = !!p && p.kind === 'change' && p.subscriptionId === S && p.reason === reason && p.planId === (next.razorpayPlanId ?? null) && p.periodEnd === (typeof next.currentEnd === 'number' ? next.currentEnd : null)
+  const marker: PeriodPending = {
+    kind: 'change', subscriptionId: S, state: 'pending', reason,
+    tier: isPaidTier(next.plan) ? next.plan : null, interval: next.interval ?? null, planId: next.razorpayPlanId ?? null,
+    periodStart: typeof next.currentStart === 'number' ? next.currentStart : null, periodEnd: typeof next.currentEnd === 'number' ? next.currentEnd : null,
+    eventId: ctx.eventId ?? (same ? p?.eventId ?? null : null), invoiceId: null, paymentId: null,
+    attempts: 0, firstAt: same && p ? p.firstAt : ctx.now, lastAt: ctx.now,
+  }
+  const kept: Subscription = {
+    ...next,
+    plan: current.plan, interval: current.interval, razorpayPlanId: current.razorpayPlanId,
+    currentStart: current.currentStart, currentEnd: current.currentEnd, periodPending: marker,
+  }
+  return { next: kept, outcome: 'pending', kind: 'change', reason }
 }
 
 /** PURE: the operator-visible state of a record's period verification (no customer or payment data). */

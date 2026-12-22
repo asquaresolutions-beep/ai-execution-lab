@@ -118,7 +118,10 @@ for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURE
   // CHANGED (renewal payment verification): with no plan ids configured there is no catalog identity to
   // verify the renewal against, so the earned period is kept (not revoked) and the renewal is pending.
   if (o === CFG) ok(`webhook renewal (${label}): Business kept, period extended (verified)`, r.applied && d.plan === 'business' && d.currentEnd === T + 50 * DAY && tier(d, T + 40 * DAY) === 'business' && d.lastPeriodVerified?.periodEnd === T + 50 * DAY && r.periodVerification?.outcome === 'verified')
-  else ok(`webhook renewal (${label}): Business kept, earned period kept, NOT extended, renewal flagged`, d.plan === 'business' && d.currentEnd === T + 20 * DAY && tier(d, T + 19 * DAY) === 'business' && d.periodPending?.reason === 'plan_not_configured' && r.periodVerification?.outcome === 'mismatch')
+  // CHANGED 2026-12-22 (grandfathered renewals): with no ids configured, a renewal on the plan id the record
+  // already holds is a CONTRACT claim (priced by Razorpay's plan entity), not plan_not_configured. Without a
+  // verifier it stays unverified: tier and earned period kept, NOT extended, flagged (pending, not mismatch).
+  else ok(`webhook renewal (${label}): Business kept, earned period kept, NOT extended, renewal flagged`, d.plan === 'business' && d.currentEnd === T + 20 * DAY && tier(d, T + 19 * DAY) === 'business' && d.periodPending?.kind === 'renewal' && d.periodPending?.state === 'pending' && d.periodPending?.reason === 'no_verifier' && r.periodVerification?.outcome === 'pending')
 }
 // ── 5. Business reconciliation repair (a missed renewal healed from the snapshot) ──────────────────
 for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURED]]) {
@@ -127,7 +130,10 @@ for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURE
   const d = rec(s)
   // CHANGED (renewal payment verification): unconfigured → kept + flagged (see above).
   if (o === CFG) ok(`reconcile repair (${label}): healed and STILL Business (was downgraded to Pro)`, out.healed && d.plan === 'business' && d.currentEnd === T + 50 * DAY && tier(d, T + 40 * DAY) === 'business' && !out.planConflict)
-  else ok(`reconcile repair (${label}): not healed, STILL Business, earned period kept, flagged`, !out.healed && d.plan === 'business' && d.currentEnd === T + 20 * DAY && d.periodPending?.state === 'mismatch' && out.periodVerification?.outcome === 'mismatch')
+  // CHANGED 2026-12-22 (grandfathered renewals): with no ids configured, a renewal on the plan id the record
+  // already holds is a CONTRACT claim (priced by Razorpay's plan entity), not plan_not_configured. Without a
+  // verifier it stays unverified: tier and earned period kept, NOT extended, flagged (pending, not mismatch).
+  else ok(`reconcile repair (${label}): not healed, STILL Business, earned period kept, flagged`, !out.healed && d.plan === 'business' && d.currentEnd === T + 20 * DAY && d.periodPending?.state === 'pending' && d.periodPending?.reason === 'no_verifier' && out.periodVerification?.outcome === 'pending')
 }
 {
   const s = store(biz())

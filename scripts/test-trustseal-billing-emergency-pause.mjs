@@ -45,7 +45,7 @@ const MOCKS = {
   '@/lib/billing/razorpay': `
     const T = () => globalThis.__T
     export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock_new', status: 'created', shortUrl: 'https://example.invalid/checkout', planId: a.planId, customerId: null } }
-    export async function updateSubscriptionPlan(id, plan) { T().rzp.push(['updateSubscriptionPlan', plan]); return true }
+    export async function scheduleSubscriptionPlanChange(id, plan) { T().rzp.push(['scheduleSubscriptionPlanChange', plan]); return true } // CHANGED 2026-12-22: /upgrade schedules the plan change for the next cycle (the immediate change is removed)
     export async function cancelSubscription(id, atEnd) { T().rzp.push(['cancelSubscription', id]); return true }
     export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return T().snapshot }
     // read-only lookups of the first-payment release; results use the real FindByOperationResult /
@@ -123,7 +123,7 @@ const CASES = [
   { label: 'subscribe (pro)', p: 'trustseal/billing/subscribe', body: { interval: 'monthly', plan: 'pro' }, state: null, expect: 'createSubscription' },
   { label: 'subscribe (business)', p: 'trustseal/billing/subscribe', body: { interval: 'monthly', plan: 'business' }, state: null, expect: 'createSubscription' },
   { label: 'reactivate', p: 'trustseal/billing/reactivate', body: {}, state: sub({ cancelAtCycleEnd: true }), expect: 'createSubscription' },
-  { label: 'upgrade', p: 'trustseal/billing/upgrade', body: {}, state: sub(), expect: 'updateSubscriptionPlan' },
+  { label: 'upgrade', p: 'trustseal/billing/upgrade', body: {}, state: sub(), expect: 'scheduleSubscriptionPlanChange', status: 202 }, // CHANGED 2026-12-22: /upgrade schedules the plan change for the next cycle (the immediate change is removed) — answered 202 (scheduled)
 ]
 for (const c of CASES) {
   const { POST } = await route(c.p)
@@ -148,7 +148,7 @@ for (const c of CASES) {
   const off = await route(c.p, true)
   reset(); S.user = { uid: 'u1', email: '' }; await seed(c.state)
   r = await off.POST(post(c.body))
-  ok(`${c.label}: control (pause lifted) reaches Razorpay (${c.expect})`, r.status === 200 && S.rzp.some(([f]) => f === c.expect))
+  ok(`${c.label}: control (pause lifted) reaches Razorpay (${c.expect})`, r.status === (c.status ?? 200) && S.rzp.some(([f]) => f === c.expect))
   ok(`${c.label}: control (pause lifted) reads the store`, S.reads > 0)
 }
 ok('no network attempt so far', netCalls === 0)
@@ -227,7 +227,7 @@ for (const name of ['subscribe', 'reactivate', 'upgrade']) {
   const body = src.slice(src.indexOf('export async function POST'))
   const auth = body.indexOf("status: 401")
   const gate = body.indexOf('if (PAID_BILLING_PAUSED)')
-  const firstSide = Math.min(...['getStore(', 'getEntitlement(', 'getSubscription(', 'createSubscription(', 'updateSubscriptionPlan(', 'createPendingSubscription(', 'req.json('].map((k) => { const i = body.indexOf(k); return i < 0 ? Infinity : i }))
+  const firstSide = Math.min(...['getStore(', 'getEntitlement(', 'getSubscription(', 'createSubscription(', 'scheduleSubscriptionPlanChange(', 'planCycleEndUpgrade(', 'createPendingSubscription(', 'req.json('].map((k) => { const i = body.indexOf(k); return i < 0 ? Infinity : i }))
   ok(`${name}: gate follows the 401 check`, auth > 0 && gate > auth)
   ok(`${name}: gate precedes every store, Razorpay and body access`, gate > 0 && gate < firstSide)
 }

@@ -50,7 +50,7 @@ const MOCKS = {
   '@/lib/billing/razorpay': `
     const T = () => globalThis.__T
     export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock_new', status: 'created', shortUrl: 'https://example.invalid/checkout', planId: a.planId, customerId: null } }
-    export async function updateSubscriptionPlan(id, plan) { T().rzp.push(['updateSubscriptionPlan', plan]); return true }
+    export async function scheduleSubscriptionPlanChange(id, plan) { T().rzp.push(['scheduleSubscriptionPlanChange', plan]); return true } // CHANGED 2026-12-22: /upgrade schedules the plan change for the next cycle (the immediate change is removed)
     export async function cancelSubscription(id, atEnd) { T().rzp.push(['cancelSubscription', id]); return true }
     export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return T().snapshot }
     export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q?.operationId]); return { status: 'not_found' } }
@@ -175,7 +175,7 @@ for (const c of PAUSED_CASES) {
 for (const n of ['upgrade']) {
   const body = read(`app/api/trustseal/billing/${n}/route.ts`); const b = body.slice(body.indexOf('export async function POST'))
   const gate = b.indexOf('if (PAID_BILLING_PAUSED)'), sw = b.indexOf('if (!IN_PLACE_UPGRADE_ENABLED)')
-  const first = Math.min(...['billingRateLimited(', 'getStore(', 'getEntitlement(', 'getSubscription(', 'updateSubscriptionPlan(', 'req.json(', 'process.env'].map((k) => { const i = b.indexOf(k); return i < 0 ? Infinity : i }))
+  const first = Math.min(...['billingRateLimited(', 'getStore(', 'getEntitlement(', 'getSubscription(', 'scheduleSubscriptionPlanChange(', 'planCycleEndUpgrade(', 'req.json(', 'process.env'].map((k) => { const i = b.indexOf(k); return i < 0 ? Infinity : i }))
   ok('upgrade route: switch gate follows the pause gate and precedes every rate-limit, store, Razorpay, body or env access', gate > 0 && sw > gate && sw < first)
 }
 

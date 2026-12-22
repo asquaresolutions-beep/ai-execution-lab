@@ -7,8 +7,8 @@
 // downgrades local state on a transient API failure.
 // ─────────────────────────────────────────────────────────────────
 import type { RazorpaySnapshot } from '@/lib/billing/webhook'
-import { evaluatePeriodPayment, selectPeriodPaymentId } from '@/lib/billing/period-payment'
-import type { PeriodQuery, PeriodCheck, PeriodInvoice, PeriodPaymentLookup } from '@/lib/billing/period-payment'
+import { evaluatePeriodPayment, selectPeriodPaymentId, collectInvoicePages, INVOICE_PAGE_SIZE, INVOICE_MAX_PAGES } from './period-payment.ts'
+import type { PeriodQuery, PeriodCheck, PeriodInvoice, PeriodPaymentLookup, PeriodPlanLookup } from './period-payment.ts'
 
 const API_BASE = 'https://api.razorpay.com/v1'
 
@@ -104,27 +104,8 @@ export async function createSubscription(opts: { planId: string; uid: string; to
   return { id, status: str(j.status) ?? '', shortUrl: str(j.short_url), planId: str(j.plan_id), customerId: str(j.customer_id) }
 }
 
-/**
- * POST /subscriptions/:id — UPDATE an existing subscription's plan (in-place
- * upgrade, e.g. Pro → Business) with no cancel/rebuy. schedule_change_at='now'
- * applies immediately. Server-authoritative: local state changes only after the
- * caller persists + the subscription.updated webhook reconciles. False on failure.
- */
-export async function updateSubscriptionPlan(subscriptionId: string, planId: string): Promise<boolean> {
-  const auth = authHeader()
-  if (!auth || !subscriptionId || !planId) return false
-  try {
-    const res = await fetch(`${API_BASE}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
-      method: 'PATCH',
-      headers: { Authorization: auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ plan_id: planId, schedule_change_at: 'now', customer_notify: 1 }),
-      cache: 'no-store',
-    })
-    return res.ok
-  } catch {
-    return false
-  }
-}
+// (2026-12-22) The immediate plan change (schedule_change_at 'now') is removed: /upgrade schedules
+// the change for the next cycle only (scheduleSubscriptionPlanChange, below).
 
 /**
  * POST /subscriptions/:id/cancel — request cancellation (default: at cycle end).
@@ -150,7 +131,8 @@ export async function cancelSubscription(subscriptionId: string, atCycleEnd = tr
 // ── Renewal / upgrade payment evidence (2026-12-22; same endpoints and fields as the first-payment release) ──
 // READ-ONLY lookups used before an already-paid subscription's period is extended or its tier raised
 // (lib/billing/period-payment.ts). Documented endpoints and fields only (Razorpay API):
-//   GET /v1/invoices?subscription_id=…&count=… → { entity: 'collection', count, items: invoice[] }
+//   GET /v1/invoices?subscription_id=…&count=…&skip=… → { entity: 'collection', count, items: invoice[] }
+//   GET /v1/plans/:id → plan: id, period, interval, item.amount, item.currency (the contracted price)
 //       invoice: id, status, subscription_id, payment_id, amount_paid, currency, billing_start, billing_end
 //   GET /v1/payments/:id → payment: id, entity, status, captured, invoice_id, amount, currency, amount_refunded
 // Nothing here creates, captures, refunds or changes anything. Fail-closed: any error → null / 'error'.
@@ -163,16 +145,18 @@ function requestTimeout(deadlineAt?: number): number {
 }
 
 /** Page size of the invoice lookup (Razorpay's documented maximum `count`). */
-export const INVOICE_LOOKUP_PAGE_SIZE = 100
+export const INVOICE_LOOKUP_PAGE_SIZE = INVOICE_PAGE_SIZE
+/** Most invoice pages read per lookup (bounded request count). */
+export const INVOICE_LOOKUP_MAX_PAGES = INVOICE_MAX_PAGES
 
-/** The invoices of a subscription (one page). null on any error / malformed response; 'incomplete' when the page is full. */
-export async function listSubscriptionInvoices(subscriptionId: string, opts: { deadlineAt?: number } = {}): Promise<PeriodInvoice[] | null | 'incomplete'> {
+/** One page of a subscription's invoices (skip / count). null on any error / malformed response. */
+async function fetchInvoicePage(subscriptionId: string, skip: number, count: number, opts: { deadlineAt?: number }): Promise<PeriodInvoice[] | null> {
   const auth = authHeader()
   if (!auth || !subscriptionId) return null
   if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return null
   let res: Response
   try {
-    res = await fetch(`${API_BASE}/invoices?subscription_id=${encodeURIComponent(subscriptionId)}&count=${INVOICE_LOOKUP_PAGE_SIZE}`, {
+    res = await fetch(`${API_BASE}/invoices?subscription_id=${encodeURIComponent(subscriptionId)}&count=${count}&skip=${skip}`, {
       headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
     })
   } catch {
@@ -184,7 +168,7 @@ export async function listSubscriptionInvoices(subscriptionId: string, opts: { d
   if (!j || typeof j !== 'object' || Array.isArray(j)) return null
   const o = j as Record<string, unknown>
   if (o.entity !== undefined && o.entity !== 'collection') return null
-  if (!Array.isArray(o.items) || o.items.length > INVOICE_LOOKUP_PAGE_SIZE) return null
+  if (!Array.isArray(o.items) || o.items.length > count) return null
   if (o.count !== undefined && o.count !== o.items.length) return null
   const items: PeriodInvoice[] = []
   for (const it of o.items) {
@@ -204,7 +188,77 @@ export async function listSubscriptionInvoices(subscriptionId: string, opts: { d
       billingEnd: numToMs(r.billing_end),
     })
   }
-  return items.length === INVOICE_LOOKUP_PAGE_SIZE ? 'incomplete' : items
+  return items
+}
+
+/**
+ * The invoices of a subscription, ALL pages (2026-12-22): Razorpay's documented list contract is
+ * count (≤ 100) + skip, with no total / has-more field — a page shorter than `count` ends the list.
+ * Read through collectInvoicePages (period-payment.ts): at most INVOICE_MAX_PAGES requests; a failed,
+ * timed-out or malformed page → null (never a partial list); the cap reached on a full page, or an
+ * invoice id seen twice (the listing moved while paging) → 'incomplete'. Callers never decide from
+ * anything but a complete list.
+ */
+export async function listSubscriptionInvoices(subscriptionId: string, opts: { deadlineAt?: number } = {}): Promise<PeriodInvoice[] | null | 'incomplete'> {
+  if (!subscriptionId) return null
+  return collectInvoicePages((skip, count) => fetchInvoicePage(subscriptionId, skip, count, opts), { pageSize: INVOICE_LOOKUP_PAGE_SIZE, maxPages: INVOICE_MAX_PAGES })
+}
+
+/**
+ * GET /v1/plans/:id → the plan's own price and interval (period + interval count, item.amount +
+ * item.currency): the contracted price of every subscription on it, current or grandfathered.
+ * 'not_found' (404) / 'error' otherwise. Read-only.
+ */
+export async function fetchPlanEntity(planId: string, opts: { deadlineAt?: number } = {}): Promise<PeriodPlanLookup> {
+  const auth = authHeader()
+  if (!auth || !planId) return 'error'
+  if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return 'error'
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/plans/${encodeURIComponent(planId)}`, {
+      headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
+    })
+  } catch {
+    return 'error'
+  }
+  if (res.status === 404) return 'not_found'
+  if (!res.ok) return 'error'
+  let j: unknown
+  try { j = await res.json() } catch { return 'error' }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return 'error'
+  const o = j as Record<string, unknown>
+  const id = str(o.id)
+  if (!id || (o.entity !== undefined && o.entity !== 'plan')) return 'error'
+  const item = o.item && typeof o.item === 'object' && !Array.isArray(o.item) ? (o.item as Record<string, unknown>) : null
+  return {
+    id,
+    amount: item && typeof item.amount === 'number' && Number.isFinite(item.amount) ? item.amount : null,
+    currency: item ? str(item.currency) : null,
+    period: str(o.period),
+    intervalCount: typeof o.interval === 'number' && Number.isFinite(o.interval) ? o.interval : null,
+  }
+}
+
+/**
+ * PATCH /subscriptions/:id with schedule_change_at 'cycle_end' — ask Razorpay to move the
+ * subscription to `planId` from its NEXT billing cycle (the paid cycle is not changed or prorated).
+ * Used only by the cycle-end upgrade (after its intent is recorded). False on any failure.
+ */
+export async function scheduleSubscriptionPlanChange(subscriptionId: string, planId: string): Promise<boolean> {
+  const auth = authHeader()
+  if (!auth || !subscriptionId || !planId) return false
+  try {
+    const res = await fetch(`${API_BASE}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+      method: 'PATCH',
+      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan_id: planId, schedule_change_at: 'cycle_end', customer_notify: 1 }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(RAZORPAY_TIMEOUT_MS),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
 }
 
 /** GET /v1/payments/:id → normalized payment, 'not_found' (404) or 'error'. */
@@ -250,8 +304,9 @@ export async function verifyPeriodPaymentWithRazorpay(q: PeriodQuery): Promise<P
   const o = q.deadlineAt != null ? { deadlineAt: q.deadlineAt } : {}
   const snap = await fetchSubscriptionSnapshot(q.subscriptionId, o)
   if (!snap) return evaluatePeriodPayment(q, null, null, null, Date.now())
+  const plan = await fetchPlanEntity(q.razorpayPlanId, o) // the contracted price (current or grandfathered)
   const invoices = await listSubscriptionInvoices(q.subscriptionId, o)
   const pid = selectPeriodPaymentId(q, invoices)
   const payment = pid && Array.isArray(invoices) ? await fetchPaymentEntity(pid, o) : null
-  return evaluatePeriodPayment(q, snap, invoices, payment, Date.now())
+  return evaluatePeriodPayment(q, snap, invoices, payment, Date.now(), plan)
 }
