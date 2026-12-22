@@ -8,10 +8,12 @@
 import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { getStore } from '@/lib/store/adapter'
-import { reconcileDue } from '@/lib/billing/reconcile'
-import { fetchSubscriptionSnapshot, verifyPeriodPaymentWithRazorpay } from '@/lib/billing/razorpay'
+import { reconcileDue, recoverOperatorOps } from '@/lib/billing/reconcile'
+import { fetchSubscriptionSnapshot, verifyPeriodPaymentWithRazorpay, fetchPaymentRefunds } from '@/lib/billing/razorpay'
+import { reconcileRefunds } from '@/lib/billing/refunds'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
+import type { PeriodReviewDetail } from '@/lib/billing/period-payment'
 
 export const dynamic = 'force-dynamic'
 
@@ -26,7 +28,9 @@ export async function GET(req: Request) {
     const planConflicts = { open: 0, detected: 0, resolved: 0, auditPending: 0 }
     // Renewal / upgrade payment verification: aggregate counts; unverified accounts are one review warning.
     const periodVerification = { verified: 0, pending: 0, mismatch: 0, exhausted: 0 }
-    const periodReview: Array<{ uid: string; outcome: string; kind: string | null; reason: string | null }> = []
+    // Stage 1: each entry also carries the review detail — subscription id, plan id, affected period,
+    // paid-through date, attempt count, last attempt, next scheduled recheck, pending reason (no customer data)
+    const periodReview: Array<{ uid: string; outcome: string; kind: string | null; reason: string | null } & Partial<PeriodReviewDetail>> = []
     const review: Array<{ uid: string; mode: string; storedTier: string; seenTier: string | null; detectedAt: number; newlyDetected: boolean }> = []
     for (const o of outcomes) {
       if (o.healed) {
@@ -42,7 +46,7 @@ export async function GET(req: Request) {
       const pv = o.periodVerification
       if (pv) {
         periodVerification[pv.outcome]++
-        if (pv.outcome !== 'verified') periodReview.push({ uid: o.uid, outcome: pv.outcome, kind: pv.kind ?? null, reason: pv.reason ?? null })
+        if (pv.outcome !== 'verified') periodReview.push({ uid: o.uid, outcome: pv.outcome, kind: pv.kind ?? null, reason: pv.reason ?? null, ...(pv.review ?? {}) })
       }
     }
     if (periodReview.length) {
@@ -54,6 +58,24 @@ export async function GET(req: Request) {
       await reportError('cron.billing_reconcile.plan_conflict', new Error('plan conflict: Razorpay plan id contradicts the stored tier (tier kept, paid access not extended; owner review)'), {
         severity: 'warning', meta: { ...planConflicts, accounts: review.slice(0, 50) },
       })
+    }
+    // Commit contention (nothing written for those accounts; the next run retries) is an operator warning.
+    const contended = outcomes.filter((o) => o.skipped === 'commit_conflict').length
+    if (contended) {
+      await reportError('cron.billing_reconcile.commit_conflict', new Error('billing commit did not complete after bounded retries (nothing written; retried next run)'), { severity: 'warning', meta: { accounts: contended } })
+    }
+    // Late refunds (2026-12-22): a separate, bounded sweep of verified payments (a missed refund webhook
+    // cannot leave a refunded payment supporting access), and recovery of crashed operator operations.
+    // Aggregate counts in the warning only; the response below is unchanged.
+    try {
+      const refunds = await reconcileRefunds(getStore(), fetchPaymentRefunds, { limit: 50 })
+      if (refunds.revoked || refunds.reviews || refunds.conflicts || refunds.unavailable) {
+        await reportError('cron.billing_reconcile.refunds', new Error('refund sweep: refunded periods revoked / reviews open / checks unavailable (owner review)'), { severity: 'warning', meta: { ...refunds } })
+      }
+      const ops = await recoverOperatorOps(getStore())
+      if (ops.abandoned) await reportError('cron.billing_reconcile.operator_ops', new Error('operator billing operations abandoned after a crash (audited; nothing was committed)'), { severity: 'warning', meta: ops })
+    } catch (err) {
+      await reportError('cron.billing_reconcile.refunds', err, { severity: 'error' })
     }
     return NextResponse.json({ ok: true, scanned, healed, planConflicts, periodVerification })
   } catch (err) {

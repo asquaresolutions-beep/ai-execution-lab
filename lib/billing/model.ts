@@ -18,6 +18,24 @@ export const BILLING_EVENTS = 'ts_billing_events'
 export const INVOICES = 'ts_invoices'
 /** The audit collection (lib/ai/audit.ts writes the same one); plan-conflict entries use deterministic ids. */
 export const AUDIT_LOG = 'audit_log'
+/**
+ * Release 1 Stage 1 (2026-12-22): immutable plan-facts records — one create-only document per Razorpay
+ * plan id (doc id = plan id) holding the facts of a SUCCESSFUL plan read; never overwritten. A
+ * different read of the same plan id never replaces it: it opens a review marker (doc id = plan id,
+ * create-only) and verification on that plan's stored facts stops until an owner resolves it.
+ */
+export const PLAN_FACTS = 'ts_billing_plan_facts'
+export const PLAN_FACTS_REVIEW = 'ts_billing_plan_facts_review'
+/** Operator billing operations (period recheck / refund review): one row per operationId, bound to account + claim. */
+export const OPERATOR_OPS = 'ts_billing_operator_ops'
+/** Per-operator hourly request counters (hashed operator identity + hour bucket; counts only). */
+export const OPERATOR_RATE = 'ts_billing_operator_rate'
+/** Refund ledger: one row per Razorpay refund id (status pending → processed | failed; never regresses). */
+export const REFUNDS = 'ts_billing_refunds'
+/** Payment → account index of verified paid periods (create-only; lets a refund find its period). */
+export const PAYMENT_INDEX = 'ts_billing_payment_index'
+/** Refund re-check bookkeeping per verified payment (the reconcile sweep's bounded, oldest-first queue). */
+export const REFUND_CHECKS = 'ts_billing_refund_checks'
 
 /**
  * Deterministic audit-entry id of one plan-conflict transition — the SAME id Phase 1 uses, so an entry
@@ -86,6 +104,12 @@ export interface Subscription {
   periodPending?: PeriodPending | null
   /** Provider evidence of the latest verified paid period (renewal or upgrade). */
   lastPeriodVerified?: PeriodEvidence | null
+  /** (2026-12-22) Bounded history of verified paid periods, newest last (refund attribution). */
+  verifiedPeriods?: PeriodEvidence[] | null
+  /** (2026-12-22) Full refunds applied to attributed periods (history). */
+  refundCorrections?: RefundCorrection[] | null
+  /** (2026-12-22) An open (or the last resolved) refund review of this subscription. */
+  refundReview?: RefundReview | null
 }
 
 /**
@@ -122,9 +146,66 @@ export interface PeriodEvidence {
   /**
    * Where the expected amount came from: 'plan' = Razorpay's plan entity of the subscription's own
    * plan (the contracted price, current or grandfathered); 'recorded' = an amount Razorpay already
-   * verified for this subscription and plan id; 'catalog' = the current catalog price (plans.ts).
+   * verified for this subscription and plan id; 'catalog' = the current catalog price (plans.ts);
+   * 'plan_record' (Release 1 Stage 1) = the immutable plan-facts record of an earlier successful plan
+   * read, used only while the plan entity itself cannot be read (lib/billing/plan-facts.ts).
    */
-  priceSource?: 'plan' | 'recorded' | 'catalog'
+  priceSource?: 'plan' | 'recorded' | 'catalog' | 'plan_record'
+  /**
+   * (2026-12-22, refund attribution) What the record had earned IMMEDIATELY before this period was
+   * applied — the paid-through date, start, tier, interval and plan id. A full refund of THIS period's
+   * payment restores exactly these. Absent on evidence verified before this field existed (then a
+   * refund of it is held for review instead of guessing).
+   */
+  previousEnd?: number | null
+  previousStart?: number | null
+  previousPlan?: 'pro' | 'business' | null
+  previousInterval?: BillingInterval | null
+  previousPlanId?: string | null
+}
+
+/** A full refund applied to an attributed verified period (history; never deleted). */
+export interface RefundCorrection {
+  paymentId: string
+  invoiceId: string | null
+  subscriptionId: string
+  /** The refunded period (null for a first payment, whose period is not proven: review_kept only). */
+  periodStart: number | null
+  periodEnd: number | null
+  /**
+   * full_revoked: the refunded period was the latest earned one → the record's paid-through date was
+   *   restored to the period's recorded previousEnd (no grace on that restored date);
+   * full_later_period_kept: a later period was independently verified → nothing changed;
+   * full_already_superseded: the record no longer holds that period (e.g. already corrected) → nothing changed;
+   * review_kept: an operator resolved the review with keep_access → nothing changed; it stands until the
+   *   processed refund total or the refund set of that payment changes (then the payment is evaluated again).
+   */
+  kind: 'full_revoked' | 'full_later_period_kept' | 'full_already_superseded' | 'review_kept'
+  paymentAmount: number
+  refundedAmount: number
+  refundIds: string[]
+  /** full_revoked: the paid-through date restored (no grace is added on it); else null. */
+  restoredEnd: number | null
+  /** The record's paid-through date when the correction was applied. */
+  previousCurrentEnd: number | null
+  appliedAt: number
+  source: 'webhook' | 'reconcile' | 'operator'
+}
+
+/** An open refund review: no new paid period is verified while it is open; access is not shortened by it. */
+export interface RefundReview {
+  subscriptionId: string
+  paymentId: string
+  invoiceId: string | null
+  reason: 'partial_refund' | 'attribution_unclear' | 'restore_point_unproven' | 'previous_period_refunded' | 'first_payment_period_unknown' | 'subscription_changed' | 'refund_status_conflict'
+  refundedAmount: number
+  paymentAmount: number | null
+  refundIds: string[]
+  openedAt: number
+  source: 'webhook' | 'reconcile'
+  resolvedAt: number | null
+  resolvedBy?: string | null
+  resolution?: 'keep_access' | 'revoke_period' | 'became_full' | null
 }
 
 /**
@@ -149,6 +230,17 @@ export interface PeriodPending {
   attempts: number
   firstAt: number
   lastAt: number
+  /**
+   * Release 1 Stage 1 (2026-12-22) retry recovery — present only once the initial budget
+   * (PERIOD_MAX_ATTEMPTS) is spent: when it was first reached, and when the automatic weekly recheck
+   * is next due (lastAt + PERIOD_RECHECK_INTERVAL_MS). Attempts keep counting; history is never reset.
+   */
+  exhaustedAt?: number
+  nextRecheckAt?: number
+  /** Operator-triggered rechecks of this claim (audited in audit_log; never resets attempts). */
+  operatorRechecks?: number
+  /** When the last operator recheck of this claim was made (per-claim cooldown). */
+  lastOperatorRecheckAt?: number
 }
 
 export interface PlanConflict {
@@ -408,7 +500,7 @@ export function deriveEntitlement(sub: Subscription | null | undefined, now: num
   const s = sub.status
   if (s === 'active' || s === 'past_due') {
     if (now <= end) return paidEntitlement(plan, s, end, false)
-    if (now <= end + GRACE_MS) return paidEntitlement(plan, s, end, true)
+    if (!refundRestoredEnd(sub, end) && now <= end + GRACE_MS) return paidEntitlement(plan, s, end, true)
     return freeEntitlement(s)
   }
   if (s === 'cancelled' || s === 'halted') {
@@ -428,7 +520,17 @@ export function paidAccessUntil(sub: Subscription | null | undefined): number {
   if (billingHoldFor(sub, sub.razorpaySubscriptionId)) return -Infinity
   const end = sub.currentEnd
   if (typeof end !== 'number') return -Infinity
-  if (sub.status === 'active' || sub.status === 'past_due') return end + GRACE_MS
+  if (sub.status === 'active' || sub.status === 'past_due') return refundRestoredEnd(sub, end) ? end : end + GRACE_MS
   if (sub.status === 'cancelled' || sub.status === 'halted') return end
   return -Infinity
+}
+
+/**
+ * PURE (2026-12-22): is `end` a paid-through date RESTORED by a full refund of this subscription's
+ * later period? Then no grace is added on it (the refunded period must not buy 3 more days). The
+ * 3-day grace is unchanged for every other paid-through date.
+ */
+export function refundRestoredEnd(sub: Subscription, end: number): boolean {
+  const list = Array.isArray(sub.refundCorrections) ? sub.refundCorrections : []
+  return list.some((c) => c && c.kind === 'full_revoked' && c.restoredEnd === end && c.subscriptionId === sub.razorpaySubscriptionId)
 }

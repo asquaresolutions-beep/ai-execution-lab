@@ -1,6 +1,7 @@
 // ─────────────────────────────────────────────────────────────────
 // lib/billing/period-payment.ts  (TrustSeal billing — renewal + upgrade payment verification, 2026-12-22)
-// The SAME file ships on Release 1 and on the first-payment release (Phase 1).
+// The SAME file ships on Release 1 and on the first-payment release (Phase 1). (2026-12-22: Release 1
+// carries the B1 renewal-price fix ahead of Phase 1; the byte-parity check fails until it is ported.)
 //
 // A paid period is only EXTENDED, and a tier only RAISED, on PROVIDER-VERIFIED payment evidence for
 // exactly that period. A webhook payload or a subscription snapshot is never proof of payment: its
@@ -23,12 +24,17 @@
 // Expected price (2026-12-22, grandfathered renewals):
 //   - a RENEWAL on the plan the record already holds ('contract'): the price of that plan as Razorpay
 //     itself defines it (its plan entity: amount, INR, interval) — current or grandfathered. When the
-//     plan entity cannot be read, an amount Razorpay already verified for this subscription and plan
-//     id ('recorded'), else — only for a currently configured plan id — the catalog price. Nothing
-//     else (never a webhook amount, never a guess): otherwise the claim stays unverified (kept).
+//     plan entity cannot be read, only an amount Razorpay already verified for this subscription and
+//     plan id ('recorded'; never an amount that was itself priced by the catalog). Nothing else —
+//     never the catalog price, a webhook amount or a guess: otherwise the claim stays unverified,
+//     PENDING and retryable (Release 1, 2026-12-22 B1: a failed plan lookup never becomes a permanent
+//     price mismatch, and the catalog is never recorded as a verified contract price). An amount
+//     differing from a recorded one while the plan entity is unreadable is also only pending
+//     (contract_price_unconfirmed): a price mismatch is final only against the plan entity.
 //   - an UPGRADE, or a renewal on a DIFFERENT configured plan id ('catalog'): exactly the current
-//     catalog price (and the plan entity, when readable, must agree). A different, unconfigured plan
-//     id is never accepted, so a new plan cannot borrow the grandfathered path.
+//     catalog price, and the plan entity must be read and agree (Release 1 B1: with the plan entity
+//     unreadable the claim stays pending — the catalog alone never grants or raises). A different,
+//     unconfigured plan id is never accepted, so a new plan cannot borrow the grandfathered path.
 // A plan / interval / period change WITHOUT a new paid period (subscription.updated / .cancelled, a
 // snapshot) never applies to an earned record either: periodChangeHold keeps the earned plan,
 // interval and period and records a 'change' marker for review.
@@ -37,10 +43,21 @@
 // listing moved while paging) or a full last page is 'incomplete', a failed page is null — never a
 // partial list read as complete.
 //
+// Retry recovery (Release 1 Stage 1, 2026-12-22): a claim gets PERIOD_MAX_ATTEMPTS provider checks;
+// once they are spent it is rechecked automatically every PERIOD_RECHECK_INTERVAL_MS (the same gate, the
+// same verifier), and an operator may request an audited recheck (lib/billing/reconcile.ts
+// recheckPeriodPayment: gatePeriodPayment with force). Attempts keep counting (history is never reset);
+// a recheck that does not verify grants, extends and records nothing; a mismatch stays final.
+// Stored plan facts (Stage 1, lib/billing/plan-facts.ts): while the plan entity cannot be read, the
+// immutable record of an earlier successful plan read prices the claim ('plan_record'); it never
+// verifies on its own (subscription, invoice and payment are still required) and a disagreement with
+// it is never a final mismatch (pending until the plan entity itself is read).
+//
 // PURE except gatePeriodPayment / collectInvoicePages (the injected, read-only provider ports).
 // ─────────────────────────────────────────────────────────────────
 import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PeriodEvidence, PeriodPending, UpgradeIntent } from './model.ts'
 import { PLAN_OPTIONS, planOption } from './plans.ts'
+import type { PeriodVerifyContext } from './plan-facts.ts'
 
 /** Clock skew accepted between the event / snapshot, the invoice's billing period and the record. */
 export const PERIOD_TOLERANCE_MS = 5 * 60 * 1000
@@ -48,6 +65,8 @@ export const PERIOD_TOLERANCE_MS = 5 * 60 * 1000
 export const MAX_PERIOD_MS: Record<BillingInterval, number> = { monthly: 32 * 24 * 60 * 60 * 1000, yearly: 367 * 24 * 60 * 60 * 1000 }
 /** Provider checks per claimed period before it is left for manual review (no further calls). */
 export const PERIOD_MAX_ATTEMPTS = 24
+/** Release 1 Stage 1: after the budget is spent, one automatic recheck per claim every 7 days. */
+export const PERIOD_RECHECK_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000
 
 export type PaidTier = Exclude<BillingPlan, 'free'>
 
@@ -99,7 +118,9 @@ export interface PeriodQuery {
   /**
    * The amount required when the plan entity cannot be read (catalog: the catalog price; contract:
    * the recorded amount, else the catalog price of a configured plan id). null = no authoritative
-   * price without the plan entity (the claim then stays unverified).
+   * price without the plan entity (the claim then stays unverified). Release 1 (2026-12-22 B1): for
+   * 'contract' only an equal recordedAmountPaise prices the claim; a catalog value here is a hint
+   * that never verifies a contract (expectedPeriodAmount).
    */
   expectedAmountPaise: number | null
   periodStart: number
@@ -116,8 +137,11 @@ export type PeriodCheck =
   | { status: 'mismatch'; reason: string }
   | { status: 'unavailable'; reason: string }
 
-/** Port: verify a claimed period's payment with the provider (read-only). A throw = unavailable. */
-export type PeriodVerifier = (q: PeriodQuery) => Promise<PeriodCheck>
+/**
+ * Port: verify a claimed period's payment with the provider (read-only). A throw = unavailable.
+ * `ctx` (Release 1 Stage 1) carries the plan-facts record port; a verifier may ignore it.
+ */
+export type PeriodVerifier = (q: PeriodQuery, ctx?: PeriodVerifyContext) => Promise<PeriodCheck>
 
 const isPaidTier = (p: unknown): p is PaidTier => p === 'pro' || p === 'business'
 const near = (a: number | null | undefined, b: number) => typeof a === 'number' && Math.abs(a - b) <= PERIOD_TOLERANCE_MS
@@ -257,10 +281,12 @@ export function periodClaim(
 /**
  * PURE: an amount Razorpay already VERIFIED for subscription S on plan id `planId` (this module's
  * last verified period, or the first-payment release's verified first payment) — recorded evidence,
- * never a webhook / snapshot field. null when there is none.
+ * never a webhook / snapshot field. null when there is none. A verified period whose price came from
+ * the catalog (priceSource 'catalog') is not a contract amount and is never used (Release 1 B1).
  */
 export function recordedAmountFor(current: Subscription, S: string, planId: string): number | null {
   for (const e of [current.lastPeriodVerified, current.firstPaymentVerified]) {
+    if (e && 'priceSource' in e && e.priceSource === 'catalog') continue
     if (e && e.subscriptionId === S && e.planId === planId && e.currency === 'INR' && typeof e.amount === 'number' && Number.isInteger(e.amount) && e.amount > 0) return e.amount
   }
   return null
@@ -275,9 +301,16 @@ export function planEntityInterval(p: PeriodPlanFacts): BillingInterval | null {
 
 /**
  * PURE: the amount the claimed period must have been charged, and its source (see the header). The
- * plan entity is the contract when readable; otherwise only recorded / catalog evidence in the query.
+ * plan entity is the contract when readable; otherwise only a recorded amount (contract), never the catalog.
  */
-export function expectedPeriodAmount(q: PeriodQuery, plan: PeriodPlanLookup | undefined): { amount: number; source: 'plan' | 'recorded' | 'catalog' } | PeriodCheck {
+export function expectedPeriodAmount(q: PeriodQuery, plan: PeriodPlanLookup | undefined, planSource: 'live' | 'record' = 'live'): { amount: number; source: PriceSource } | PeriodCheck {
+  if (plan && typeof plan === 'object' && planSource === 'record') {
+    // Stage 1: stored facts of an earlier successful read of THIS plan id. They price the claim like
+    // the plan entity, but a disagreement is never final (the live plan entity decides): pending.
+    const r = expectedPeriodAmount(q, plan, 'live')
+    if ('status' in r) return r.status === 'mismatch' ? { status: 'unavailable', reason: `plan_record_${r.reason}` } : r
+    return { amount: r.amount, source: 'plan_record' }
+  }
   if (plan && typeof plan === 'object') {
     if (plan.id !== q.razorpayPlanId) return { status: 'mismatch', reason: 'plan_entity' }
     if (plan.currency == null) return { status: 'unavailable', reason: 'plan_currency_missing' }
@@ -289,8 +322,27 @@ export function expectedPeriodAmount(q: PeriodQuery, plan: PeriodPlanLookup | un
     if (q.pricing === 'catalog' && plan.amount !== q.catalogAmountPaise) return { status: 'mismatch', reason: 'plan_price_not_catalog' }
     return { amount: plan.amount, source: 'plan' }
   }
-  if (q.expectedAmountPaise == null) return { status: 'unavailable', reason: 'contract_price_unavailable' }
-  return { amount: q.expectedAmountPaise, source: q.pricing === 'contract' && q.recordedAmountPaise === q.expectedAmountPaise ? 'recorded' : 'catalog' }
+  // no plan entity (lookup failed / timed out / not found / malformed). A contract is priced ONLY by
+  // an amount Razorpay already verified for it; the catalog price never stands in for it (B1): the
+  // claim stays pending and is retried, never verified or mismatched on a catalog guess.
+  if (q.pricing === 'contract') {
+    const r = q.recordedAmountPaise
+    if (typeof r === 'number' && Number.isInteger(r) && r > 0 && q.expectedAmountPaise === r) return { amount: r, source: 'recorded' }
+    return { status: 'unavailable', reason: 'contract_price_unavailable' }
+  }
+  // an upgrade / another configured plan id: its price is the catalog AND the plan entity must agree;
+  // the catalog alone never grants or raises access (B1) — pending until the plan entity is readable
+  return { status: 'unavailable', reason: 'plan_price_unavailable' }
+}
+
+/**
+ * PURE: the outcome of a paid amount that differs from the expected one. Against the plan entity this
+ * is a real contradiction (mismatch); against a recorded amount while the plan entity could not be
+ * read it is not yet decidable (pending, retried — B1).
+ */
+type PriceSource = 'plan' | 'recorded' | 'plan_record'
+function amountDiffers(source: PriceSource): PeriodCheck {
+  return source !== 'plan' ? { status: 'unavailable', reason: 'contract_price_unconfirmed' } : { status: 'mismatch', reason: 'amount' }
 }
 
 /** Invoice listing bounds (Razorpay list APIs: count ≤ 100, skip). */
@@ -360,13 +412,17 @@ export function evaluatePeriodPayment(
   payment: PeriodPaymentLookup | null,
   now: number,
   plan?: PeriodPlanLookup,
+  planCtx: { source?: 'live' | 'record'; conflict?: boolean } = {},
 ): PeriodCheck {
   if (!snap) return { status: 'unavailable', reason: 'subscription_unreadable' }
   if (snap.subscriptionId !== q.subscriptionId) return { status: 'mismatch', reason: 'subscription_id' }
   if (snap.uid == null) return { status: 'unavailable', reason: 'account_unconfirmed' }
   if (snap.uid !== q.uid) return { status: 'mismatch', reason: 'account' }
   if (snap.planId !== q.razorpayPlanId) return { status: 'mismatch', reason: 'plan' }
-  const price = expectedPeriodAmount(q, plan)
+  // Stage 1: conflicting stored facts for this plan id are an owner review condition — nothing is
+  // verified on this plan until it is resolved (pending, retried; never a mismatch, never a grant)
+  if (planCtx.conflict) return { status: 'unavailable', reason: 'plan_facts_conflict' }
+  const price = expectedPeriodAmount(q, plan, planCtx.source ?? 'live')
   if ('status' in price) return price
   const expected = price.amount
   if (invoices === null) return { status: 'unavailable', reason: 'invoice_lookup_failed' }
@@ -380,7 +436,7 @@ export function evaluatePeriodPayment(
   if (inv.currency == null) return { status: 'unavailable', reason: 'invoice_currency_missing' }
   if (inv.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
   if (typeof inv.amountPaid !== 'number') return { status: 'unavailable', reason: 'invoice_amount_missing' }
-  if (inv.amountPaid !== expected) return { status: 'mismatch', reason: 'amount' }
+  if (inv.amountPaid !== expected) return amountDiffers(price.source)
   if (!inv.paymentId) return { status: 'unavailable', reason: 'invoice_without_payment' }
   if (payment === null || payment === 'not_found') return { status: 'unavailable', reason: 'payment_not_found' }
   if (payment === 'error') return { status: 'unavailable', reason: 'payment_lookup_failed' }
@@ -391,7 +447,7 @@ export function evaluatePeriodPayment(
   if (typeof payment.amountRefunded !== 'number' || !Number.isFinite(payment.amountRefunded) || payment.amountRefunded < 0) return { status: 'unavailable', reason: 'payment_refund_state_unknown' }
   if (payment.amountRefunded > 0) return { status: 'mismatch', reason: 'payment_refunded' }
   if (payment.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
-  if (payment.amount !== expected) return { status: 'mismatch', reason: 'amount' }
+  if (payment.amount !== expected) return amountDiffers(price.source)
   return {
     status: 'verified',
     evidence: {
@@ -437,7 +493,7 @@ export interface PeriodGateResult {
 function priceMatches(q: PeriodQuery, e: PeriodEvidence): boolean {
   if (typeof e.amount !== 'number' || !Number.isInteger(e.amount) || e.amount <= 0) return false
   if (q.pricing === 'catalog' && e.amount !== q.catalogAmountPaise) return false
-  if (e.priceSource === 'plan') return true // the plan entity's own price (catalog-checked above when required)
+  if (e.priceSource === 'plan' || e.priceSource === 'plan_record') return true // the plan's own price (catalog-checked above when required)
   return q.expectedAmountPaise != null && e.amount === q.expectedAmountPaise
 }
 
@@ -458,14 +514,20 @@ export function applyPeriodCheck(
   next: Subscription,
   claim: PeriodClaim,
   check: PeriodCheck | null,
-  ctx: { now: number; eventId?: string | null; attempted: boolean; exhausted?: boolean; source?: 'webhook' | 'reconcile' },
+  ctx: { now: number; eventId?: string | null; attempted: boolean; exhausted?: boolean; source?: 'webhook' | 'reconcile'; operator?: boolean },
 ): PeriodGateResult {
   const q = claim.query
+  // B1 (Release 1): nothing is verified on a catalog price alone — such evidence is not recorded and
+  // the claim stays pending (retried), never a permanent mismatch
+  if (check?.status === 'verified' && q && check.evidence?.priceSource === 'catalog') check = { status: 'unavailable', reason: q.pricing === 'contract' ? 'contract_price_unavailable' : 'plan_price_unavailable' }
   if (check?.status === 'verified' && q) {
     const e = check.evidence
     if (e.subscriptionId === q.subscriptionId && e.planId === q.razorpayPlanId && priceMatches(q, e) && e.currency === 'INR'
       && e.periodStart === q.periodStart && e.periodEnd === q.periodEnd && e.tier === q.tier && e.interval === q.interval && e.kind === q.kind) {
       const out: Subscription = { ...next, lastPeriodVerified: e, periodPending: sameClaim(next.periodPending, claim, q.periodEnd) || next.periodPending?.subscriptionId === q.subscriptionId ? null : next.periodPending ?? null }
+      // refund attribution (2026-12-22): the verified period joins a bounded history together with what
+      // the record had earned immediately before it (restored exactly if THIS payment is fully refunded)
+      out.verifiedPeriods = appendVerifiedPeriod(current, e)
       if (q.kind === 'upgrade') {
         out.plan = 'business'; out.interval = q.interval; out.razorpayPlanId = q.razorpayPlanId; out.upgradeIntent = null
         const c = out.planConflict
@@ -486,7 +548,37 @@ export function applyPeriodCheck(
     eventId: ctx.eventId ?? prev?.eventId ?? null, invoiceId: q?.invoiceId ?? prev?.invoiceId ?? null, paymentId: q?.paymentId ?? prev?.paymentId ?? null,
     attempts: (prev?.attempts ?? 0) + (ctx.attempted ? 1 : 0), firstAt: prev?.firstAt ?? ctx.now, lastAt: ctx.attempted ? ctx.now : prev?.lastAt ?? ctx.now,
   }
-  return { next: { ...keepEarnedPeriod(current, next), periodPending: marker }, outcome: ctx.exhausted ? 'exhausted' : state, kind: claim.kind, reason: marker.reason }
+  // Stage 1 retry recovery: once the budget is spent the marker says when it was and when the next
+  // automatic recheck is due; operator rechecks are counted. Attempt history is never reset.
+  const rechecks = (prev?.operatorRechecks ?? 0) + (ctx.operator && ctx.attempted ? 1 : 0)
+  if (marker.attempts >= PERIOD_MAX_ATTEMPTS) { marker.exhaustedAt = prev?.exhaustedAt ?? ctx.now; marker.nextRecheckAt = marker.lastAt + PERIOD_RECHECK_INTERVAL_MS }
+  if (rechecks > 0) marker.operatorRechecks = rechecks
+  // a recheck after the budget was spent that still does not verify reports 'exhausted' (not a new claim)
+  const recheckFailed = ctx.attempted && !!prev && prev.attempts >= PERIOD_MAX_ATTEMPTS && state === 'pending'
+  return { next: { ...keepEarnedPeriod(current, next), periodPending: marker }, outcome: ctx.exhausted || recheckFailed ? 'exhausted' : state, kind: claim.kind, reason: marker.reason }
+}
+
+/** Verified periods kept per record (refund attribution history). */
+export const VERIFIED_PERIOD_HISTORY = 24
+
+/** PURE (2026-12-22): the record's verified-period history with `e` appended, carrying what `current` earned before it. */
+export function appendVerifiedPeriod(current: Subscription, e: PeriodEvidence): PeriodEvidence[] {
+  const hist = (Array.isArray(current.verifiedPeriods) ? current.verifiedPeriods : []).filter((x) => x && x.paymentId !== e.paymentId)
+  const entry: PeriodEvidence = {
+    ...e,
+    previousEnd: typeof current.currentEnd === 'number' ? current.currentEnd : null,
+    previousStart: typeof current.currentStart === 'number' ? current.currentStart : null,
+    previousPlan: isPaidTier(current.plan) ? current.plan : null,
+    previousInterval: current.interval ?? null,
+    previousPlanId: current.razorpayPlanId ?? null,
+  }
+  return [...hist, entry].slice(-VERIFIED_PERIOD_HISTORY)
+}
+
+/** PURE (2026-12-22): an OPEN refund review of subscription `S` on the record (no new paid period is verified while it is open). */
+export function openRefundReview(sub: Subscription | null | undefined, S: string | null | undefined): boolean {
+  const r = sub?.refundReview
+  return !!r && !!S && r.resolvedAt == null && r.subscriptionId === S
 }
 
 /** PURE: memo key of one verification (subscription, kind, plan, price, claimed period, webhook references). */
@@ -503,6 +595,18 @@ export interface PeriodGateOpts {
   /** Provider checks already made (by query): the synchronous step reads only these. */
   memo?: Map<string, PeriodCheck>
   source?: 'webhook' | 'reconcile'
+  /** Stage 1: the plan-facts port handed to the verifier (writer / reconcile supply a store-backed one). */
+  verifyCtx?: PeriodVerifyContext
+  /**
+   * Stage 1: an audited operator recheck (reconcile.ts recheckPeriodPayment) — one provider check even
+   * past the budget or before the weekly recheck is due. Never past a mismatch; never verifies by itself.
+   */
+  force?: boolean
+}
+
+/** PURE (Stage 1): is the automatic weekly recheck of an exhausted pending claim due at `now`? */
+export function periodRecheckDue(p: PeriodPending | null | undefined, now: number): boolean {
+  return !!p && p.state === 'pending' && p.attempts >= PERIOD_MAX_ATTEMPTS && now >= p.lastAt + PERIOD_RECHECK_INTERVAL_MS
 }
 
 /**
@@ -517,9 +621,12 @@ export function settlePeriodPayment(current: Subscription | null, next: Subscrip
     const why = periodChangeHold(current, next, { env: opts.env, identify: opts.identify })
     return why ? holdPeriodChange(current, next, why, { now: opts.now, eventId: opts.eventId }) : { next, outcome: 'not_needed' }
   }
-  const ctx = { now: opts.now, eventId: opts.eventId, source: opts.source }
+  const ctx = { now: opts.now, eventId: opts.eventId, source: opts.source, operator: !!opts.force }
   if (!claim.query) return applyPeriodCheck(current, next, claim, null, { ...ctx, attempted: false })
   const q = claim.query
+  // refunds (2026-12-22): while a refund review of this subscription is open, no new paid period is
+  // verified (kept pending, not counted, earned period unchanged) — resolved only by operator review
+  if (openRefundReview(current, q.subscriptionId)) return applyPeriodCheck(current, next, claim, { status: 'unavailable', reason: 'refund_review_open' }, { ...ctx, attempted: false })
   const prev = sameClaim(current.periodPending, claim, q.periodEnd) ? current.periodPending as PeriodPending : null
   if (prev?.state === 'mismatch') return applyPeriodCheck(current, next, claim, { status: 'mismatch', reason: prev.reason }, { ...ctx, attempted: false })
   const check = opts.memo?.get(periodMemoKey(q))
@@ -530,7 +637,8 @@ export function settlePeriodPayment(current: Subscription | null, next: Subscrip
 
 /**
  * ASYNC gate: verify the claim of `next` (if any) with the provider — at most once per query per
- * memo, never for an invalid claim, a claim already found contradictory, or past the retry budget —
+ * memo, never for an invalid claim, a claim already found contradictory, or past the retry budget
+ * (except the weekly recheck, periodRecheckDue, and an operator's forced recheck) —
  * then settle it (settlePeriodPayment). No verifier ⇒ fail-closed (earned period kept, marker).
  * A throwing / malformed verifier result = unavailable.
  */
@@ -545,9 +653,11 @@ export async function gatePeriodPayment(
     const q = claim.query
     const prev = sameClaim(current.periodPending, claim, q.periodEnd) ? current.periodPending as PeriodPending : null
     const key = periodMemoKey(q)
-    if (prev?.state !== 'mismatch' && !(prev && prev.attempts >= PERIOD_MAX_ATTEMPTS) && !memo.has(key)) {
+    const budget = !(prev && prev.attempts >= PERIOD_MAX_ATTEMPTS) || periodRecheckDue(prev, opts.now) || !!opts.force
+    if (prev?.state !== 'mismatch' && budget && !memo.has(key) && !openRefundReview(current, q.subscriptionId)) {
       let check: PeriodCheck
-      try { check = await opts.verify({ ...q, ...(opts.deadlineAt != null ? { deadlineAt: opts.deadlineAt } : {}) }) } catch { check = { status: 'unavailable', reason: 'lookup_failed' } }
+      const vq = { ...q, ...(opts.deadlineAt != null ? { deadlineAt: opts.deadlineAt } : {}) }
+      try { check = await (opts.verifyCtx ? opts.verify(vq, opts.verifyCtx) : opts.verify(vq)) } catch { check = { status: 'unavailable', reason: 'lookup_failed' } }
       if (!check || typeof check !== 'object' || !('status' in check)) check = { status: 'unavailable', reason: 'lookup_failed' }
       memo.set(key, check)
     }
@@ -601,6 +711,35 @@ function holdPeriodChange(current: Subscription, next: Subscription, reason: str
     currentStart: current.currentStart, currentEnd: current.currentEnd, periodPending: marker,
   }
   return { next: kept, outcome: 'pending', kind: 'change', reason }
+}
+
+/** Operator review detail of an unverified claim (internal ids, plan id, dates, counts; no customer or payment data). */
+export interface PeriodReviewDetail {
+  subscriptionId: string
+  planId: string | null
+  periodStart: number | null
+  periodEnd: number | null
+  /** The record's earned paid-through date (currentEnd), kept unchanged while the claim is unverified. */
+  paidThrough: number | null
+  attempts: number
+  lastAttemptAt: number
+  nextRecheckAt: number | null
+  pendingReason: string
+  state: 'pending' | 'mismatch'
+}
+
+/** PURE (Stage 1): the review detail of a record's current period marker, or null. */
+export function periodReviewDetail(sub: Subscription | null | undefined): PeriodReviewDetail | null {
+  const p = sub?.periodPending
+  if (!p || p.subscriptionId !== sub?.razorpaySubscriptionId) return null
+  return {
+    subscriptionId: p.subscriptionId, planId: p.planId, periodStart: p.periodStart, periodEnd: p.periodEnd,
+    paidThrough: typeof sub.currentEnd === 'number' ? sub.currentEnd : null,
+    attempts: p.attempts, lastAttemptAt: p.lastAt,
+    // before the budget is spent the next check is the next webhook / daily reconcile run (not scheduled here)
+    nextRecheckAt: p.state === 'pending' && p.kind !== 'change' ? p.nextRecheckAt ?? null : null,
+    pendingReason: p.reason, state: p.state,
+  }
 }
 
 /** PURE: the operator-visible state of a record's period verification (no customer or payment data). */

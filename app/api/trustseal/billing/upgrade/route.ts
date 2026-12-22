@@ -19,6 +19,7 @@ import { getEntitlement, getSubscription } from '@/lib/billing/entitlement'
 import { scheduleSubscriptionPlanChange } from '@/lib/billing/razorpay'
 import { planCycleEndUpgrade, withUpgradeIntent, withoutUpgradeIntent } from '@/lib/billing/upgrade-intent'
 import { SUBSCRIPTIONS } from '@/lib/billing/model'
+import { commitSubscription } from '@/lib/billing/writer'
 import type { Subscription } from '@/lib/billing/model'
 import { reportError } from '@/lib/observability/errors'
 
@@ -45,17 +46,14 @@ export async function POST(req: Request) {
   const { intent } = plan
   const store = getStore()
   if (!plan.reused) {
-    // record the intent on the SAME record first (re-read; only the intent field is written)
-    const fresh = (await store.get<Subscription>(SUBSCRIPTIONS, user.uid))?.data ?? null
-    const next = withUpgradeIntent(fresh, intent, Date.now())
-    if (!next) return NextResponse.json({ error: 'upgrade_target_changed' }, { status: 409, headers: NO_STORE })
-    await store.update<Subscription>(SUBSCRIPTIONS, user.uid, { upgradeIntent: intent, updatedAt: next.updatedAt })
+    // record the intent on the SAME record first (one conditional commit over the fresh record)
+    const c = await commitSubscription(store, user.uid, (fresh) => ({ next: withUpgradeIntent(fresh, intent, Date.now()) }), { label: 'upgrade.intent' })
+    if (!c.written) return NextResponse.json({ error: 'upgrade_target_changed' }, { status: 409, headers: NO_STORE })
   }
   const ok = await scheduleSubscriptionPlanChange(intent.subscriptionId, intent.toPlanId)
   if (!ok) {
     try {
-      const fresh = (await store.get<Subscription>(SUBSCRIPTIONS, user.uid))?.data ?? null
-      if (withoutUpgradeIntent(fresh, intent.operationId, Date.now())) await store.update<Subscription>(SUBSCRIPTIONS, user.uid, { upgradeIntent: null, updatedAt: Date.now() })
+      await commitSubscription(store, user.uid, (fresh) => ({ next: withoutUpgradeIntent(fresh, intent.operationId, Date.now()) }), { label: 'upgrade.intent_withdraw' })
     } catch { /* the unused intent grants nothing; a later request reuses or replaces it */ }
     return NextResponse.json({ error: 'razorpay_error' }, { status: 502, headers: NO_STORE })
   }

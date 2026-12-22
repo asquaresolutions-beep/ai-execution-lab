@@ -9,6 +9,10 @@
 import type { RazorpaySnapshot } from '@/lib/billing/webhook'
 import { evaluatePeriodPayment, selectPeriodPaymentId, collectInvoicePages, INVOICE_PAGE_SIZE, INVOICE_MAX_PAGES } from './period-payment.ts'
 import type { PeriodQuery, PeriodCheck, PeriodInvoice, PeriodPaymentLookup, PeriodPlanLookup } from './period-payment.ts'
+import { resolvePlanFacts } from './plan-facts.ts'
+import type { PeriodVerifyContext } from './plan-facts.ts'
+import { refundFactFrom } from './refunds.ts'
+import type { RefundListLookup } from './refunds.ts'
 
 const API_BASE = 'https://api.razorpay.com/v1'
 
@@ -261,6 +265,38 @@ export async function scheduleSubscriptionPlanChange(subscriptionId: string, pla
   }
 }
 
+/**
+ * GET /v1/payments/:id/refunds (READ-ONLY, 2026-12-22) → the payment's refunds (status pending /
+ * processed / failed), 'not_found' (404) or 'error'. One page of up to 100; a fuller page, a malformed
+ * item or any failure → 'error' (the caller keeps the signed ledger facts and re-checks later).
+ */
+export async function fetchPaymentRefunds(paymentId: string, opts: { deadlineAt?: number } = {}): Promise<RefundListLookup> {
+  const auth = authHeader()
+  if (!auth || !paymentId) return 'error'
+  if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return 'error'
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/payments/${encodeURIComponent(paymentId)}/refunds?count=100`, {
+      headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
+    })
+  } catch {
+    return 'error'
+  }
+  if (res.status === 404) return 'not_found'
+  if (!res.ok) return 'error'
+  let j: Record<string, unknown>
+  try { j = (await res.json()) as Record<string, unknown> } catch { return 'error' }
+  const items = j && Array.isArray(j.items) ? j.items : null
+  if (!items || items.length >= 100) return 'error'
+  const out = []
+  for (const it of items) {
+    const f = refundFactFrom(it)
+    if (!f || f.paymentId !== paymentId) return 'error'
+    out.push(f)
+  }
+  return out
+}
+
 /** GET /v1/payments/:id → normalized payment, 'not_found' (404) or 'error'. */
 export async function fetchPaymentEntity(paymentId: string, opts: { deadlineAt?: number } = {}): Promise<PeriodPaymentLookup> {
   const auth = authHeader()
@@ -299,14 +335,19 @@ export async function fetchPaymentEntity(paymentId: string, opts: { deadlineAt?:
  * (identity + plan), its invoices (the one of exactly the claimed billing period) and that invoice's
  * payment; the PURE evaluatePeriodPayment decides. At most three GETs per call; any error → the
  * claim stays unverified (the earned period is kept, nothing is extended).
+ * Release 1 Stage 1: with `ctx.planFacts` (writer / reconcile supply a store-backed port), a
+ * successful plan read is recorded create-only, and a transiently failed one falls back to that
+ * record (plan-facts.ts resolvePlanFacts). The same function serves the webhook, the daily reconcile,
+ * the weekly recheck and the operator recheck.
  */
-export async function verifyPeriodPaymentWithRazorpay(q: PeriodQuery): Promise<PeriodCheck> {
+export async function verifyPeriodPaymentWithRazorpay(q: PeriodQuery, ctx: PeriodVerifyContext = {}): Promise<PeriodCheck> {
   const o = q.deadlineAt != null ? { deadlineAt: q.deadlineAt } : {}
   const snap = await fetchSubscriptionSnapshot(q.subscriptionId, o)
   if (!snap) return evaluatePeriodPayment(q, null, null, null, Date.now())
-  const plan = await fetchPlanEntity(q.razorpayPlanId, o) // the contracted price (current or grandfathered)
+  const live = await fetchPlanEntity(q.razorpayPlanId, o) // the contracted price (current or grandfathered)
+  const facts = await resolvePlanFacts(live, q.razorpayPlanId, ctx.planFacts, { now: Date.now(), subscriptionId: q.subscriptionId, kind: q.kind })
   const invoices = await listSubscriptionInvoices(q.subscriptionId, o)
   const pid = selectPeriodPaymentId(q, invoices)
   const payment = pid && Array.isArray(invoices) ? await fetchPaymentEntity(pid, o) : null
-  return evaluatePeriodPayment(q, snap, invoices, payment, Date.now(), plan)
+  return evaluatePeriodPayment(q, snap, invoices, payment, Date.now(), facts.plan, { source: facts.source, conflict: facts.conflict })
 }

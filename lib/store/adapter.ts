@@ -33,6 +33,8 @@ export interface StoredDoc<T extends object = DocData> {
   data: T
 }
 
+import type { Versioned, AtomicWrite } from './conditional-commit'
+
 export interface DocumentStore {
   readonly name: string
   /** Create or fully overwrite a document. Generates an id when omitted. */
@@ -55,6 +57,18 @@ export interface DocumentStore {
   delete(collection: string, id: string): Promise<void>
   /** Atomic-ish numeric increment for counters (rate limits, metrics). */
   increment(collection: string, id: string, field: string, by: number): Promise<number>
+  /**
+   * OPTIONAL (2026-12-22, lib/store/conditional-commit.ts): read a document with its opaque version.
+   * Implemented by the Firestore backend only; no other backend or consumer is required to support it.
+   */
+  getVersioned?<T extends object = DocData>(collection: string, id: string): Promise<Versioned<T> | null>
+  /** OPTIONAL: true only on a backend whose getVersioned / commitAtomic are real conditional commits. */
+  readonly conditionalCommits?: true
+  /**
+   * OPTIONAL: apply every write atomically (all or nothing), each guarded by its precondition.
+   * true = committed; false = a precondition failed / the commit contended (nothing written).
+   */
+  commitAtomic?(writes: AtomicWrite[]): Promise<boolean>
 }
 
 // ── Shared query evaluation (used by every in-process backend) ─────

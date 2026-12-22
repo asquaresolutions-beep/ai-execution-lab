@@ -53,6 +53,15 @@ function razorpay() {
       const s = subs.get(pm[1])
       return s ? Response.json({ id: `pay_rz_${s.id}_${pm[2]}`, entity: 'payment', status: 'captured', captured: true, invoice_id: `inv_rz_${s.id}_${pm[2]}`, amount: PRICE[s.plan_id], currency: 'INR', amount_refunded: 0 }) : new Response('{}', { status: 404 })
     }
+    // CHANGED 2026-12-22 (B1, Release 1): the synthetic Razorpay also serves the plan entity (GET
+    // /v1/plans/:id) at the plan's price, as the real Razorpay does. A renewal is no longer verified on
+    // the catalog price when the plan cannot be read, so without this endpoint the valid evidence of
+    // this scenario would (correctly) stay pending.
+    const pl = u.pathname.match(/^\/v1\/plans\/([^/]+)$/)
+    if (pl) {
+      const id = decodeURIComponent(pl[1])
+      return PRICE[id] ? Response.json({ id, entity: 'plan', period: 'monthly', interval: 1, item: { amount: PRICE[id], currency: 'INR' } }) : new Response('{}', { status: 404 })
+    }
     const m = u.pathname.match(/^\/v1\/subscriptions\/([^/]+)$/)
     const r = m && subs.get(m[1])
     return r ? Response.json(r) : new Response('{}', { status: 404 })

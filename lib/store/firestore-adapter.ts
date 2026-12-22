@@ -22,6 +22,7 @@ import {
   genId,
 } from './adapter'
 import { getAccessToken, hasVertexAuth } from '@/lib/ai/vertex-auth'
+import { type AtomicWrite, type Versioned, RetryableStoreError, classifyStoreFailure } from './conditional-commit'
 
 const PROJECT = process.env.FIREBASE_PROJECT_ID || ''
 const API_KEY = process.env.FIREBASE_API_KEY || ''
@@ -31,6 +32,8 @@ const ROOT = `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/
 
 export class FirestoreStore implements DocumentStore {
   readonly name = 'firestore'
+  /** Opt-in (lib/store/conditional-commit.ts): getVersioned / commitAtomic below are real conditional commits. */
+  readonly conditionalCommits = true as const
 
   // Auth precedence: explicit FIREBASE_ACCESS_TOKEN → service-account/ADC token
   // (admin-level, BYPASSES security rules → credits persist with locked rules)
@@ -152,6 +155,53 @@ export class FirestoreStore implements DocumentStore {
     if (!res.ok && res.status !== 404) throw new Error(`Firestore delete ${res.status}`)
   }
 
+  // ── Conditional atomic commits (2026-12-22, OPT-IN: lib/store/conditional-commit.ts) ──
+  // Additive: no existing method changes. Used only by TrustSeal billing writes.
+
+  /** GET the document with its `updateTime` (the version a commit precondition must match, verbatim). */
+  async getVersioned<T extends object = DocData>(collection: string, id: string): Promise<Versioned<T> | null> {
+    const { qs, headers } = await this.auth()
+    let res: Response
+    try {
+      res = await fetch(`${ROOT}/${collection}/${encodeURIComponent(id)}${qs}`, { headers, cache: 'no-store' })
+    } catch (e) {
+      throw new RetryableStoreError(`Firestore getVersioned network: ${(e as Error).message}`)
+    }
+    if (res.status === 404) return null
+    const body = await readBody(res, 'getVersioned')
+    if (!res.ok) {
+      if (classifyStoreFailure(res.status, body) === 'retryable') throw new RetryableStoreError(`Firestore getVersioned ${res.status}`)
+      throw new Error(`Firestore getVersioned ${res.status}`)
+    }
+    const doc = JSON.parse(body) as FirestoreDoc
+    if (!doc.updateTime) throw new Error('Firestore getVersioned: response has no updateTime')
+    return { id, data: fromFirestoreFields(doc.fields) as T, version: doc.updateTime }
+  }
+
+  /**
+   * documents:commit — every write applied atomically and in order, each with a currentDocument
+   * precondition (`exists: false` or the `updateTime` read). Any failed precondition → nothing written
+   * → false. Transient failures throw RetryableStoreError (a retry re-reads first; if the commit did
+   * land, its precondition then fails, so retrying never applies a decision twice).
+   */
+  async commitAtomic(writes: AtomicWrite[]): Promise<boolean> {
+    if (!writes.length) return true
+    const { qs, headers } = await this.auth()
+    const url = `${ROOT}:commit${qs}`
+    let res: Response
+    try {
+      res = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ writes: buildCommitWrites(writes) }), cache: 'no-store' })
+    } catch (e) {
+      throw new RetryableStoreError(`Firestore commit network: ${(e as Error).message}`)
+    }
+    if (res.ok) return true
+    const text = await readBody(res, 'commit')
+    const kind = classifyStoreFailure(res.status, text)
+    if (kind === 'conflict') return false
+    if (kind === 'retryable') throw new RetryableStoreError(`Firestore commit ${res.status}`)
+    throw new Error(`Firestore commit ${res.status}`)
+  }
+
   async increment(collection: string, id: string, field: string, by: number): Promise<number> {
     // Firestore supports server-side transforms; use commit with increment.
     const { qs, headers } = await this.auth()
@@ -185,6 +235,24 @@ const FS_OP: Record<string, string> = {
 interface FirestoreDoc {
   name?: string
   fields?: Record<string, FirestoreValue>
+  updateTime?: string
+}
+
+/** A response body; a transport failure while reading it is retryable (a retry re-reads first). */
+async function readBody(res: Response, what: string): Promise<string> {
+  try {
+    return await res.text()
+  } catch (e) {
+    throw new RetryableStoreError(`Firestore ${what} body read interrupted: ${(e as Error)?.message ?? e}`)
+  }
+}
+
+/** The `writes` of a documents:commit request (exported for request-shape tests). */
+export function buildCommitWrites(writes: AtomicWrite[]): Array<Record<string, unknown>> {
+  return writes.map((w) => ({
+    update: { name: `projects/${PROJECT}/databases/${DB}/documents/${w.collection}/${w.id}`, fields: toFirestoreFields({ ...w.data, id: w.id } as DocData) },
+    currentDocument: 'exists' in w.precondition ? { exists: false } : { updateTime: w.precondition.version },
+  }))
 }
 type FirestoreValue = Record<string, unknown>
 

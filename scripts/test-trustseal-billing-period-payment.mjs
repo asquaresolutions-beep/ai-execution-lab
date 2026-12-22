@@ -106,17 +106,23 @@ const snapFromEvent = (e) => snapOf({ subscriptionId: e.subscriptionId, planId: 
 
 // Provider facts → the REAL decision (evaluatePeriodPayment), so each scenario states what Razorpay has.
 // `invoice` / `payment` describe the invoice of the claimed period and its payment.
-// `plan`: Razorpay's plan entity facts (undefined = not readable → the query's recorded / catalog fallback).
+// `plan`: Razorpay's plan entity facts. CHANGED 2026-12-22 (B1): undefined = Razorpay serves the plan
+// entity of a synthetic configured plan id at its PRICE (as the real Razorpay always has the plan);
+// `plan: null`, or a plan id with no PRICE (legacy ids), = not readable → only a recorded amount prices
+// a contract. (Before: undefined = not readable → the catalog fallback, which B1 removes.)
+const planEntityOf = (q) => PRICE[q.razorpayPlanId] == null ? undefined
+  : { amount: PRICE[q.razorpayPlanId], currency: 'INR', period: /_y$/.test(q.razorpayPlanId) ? 'yearly' : 'monthly', intervalCount: 1 }
 function provider({ invoice = {}, payment = {}, snapshot = {}, invoices, plan } = {}) {
   const calls = []
   const verify = async (q) => {
     calls.push(q)
+    const facts = plan === undefined ? planEntityOf(q) : plan ?? undefined
     // the provider's invoice of the period is the one the webhook referenced (when it referenced one)
-    const price = plan?.amount ?? q.expectedAmountPaise
+    const price = facts?.amount ?? q.expectedAmountPaise
     const inv = { id: q.invoiceId ?? 'inv_syn_p', status: 'paid', subscriptionId: q.subscriptionId, paymentId: q.paymentId ?? 'pay_syn_p', amountPaid: price, currency: 'INR', billingStart: q.periodStart, billingEnd: q.periodEnd, ...invoice }
     const pay = payment === 'not_found' ? 'not_found' : { id: inv.paymentId, entity: 'payment', status: 'captured', captured: true, invoiceId: inv.id, amount: price, currency: 'INR', amountRefunded: 0, ...payment }
     const snap = { subscriptionId: q.subscriptionId, uid: q.uid, planId: q.razorpayPlanId, ...snapshot }
-    const planFacts = plan ? { id: q.razorpayPlanId, ...plan } : undefined
+    const planFacts = facts ? { id: q.razorpayPlanId, ...facts } : undefined
     return PP.evaluatePeriodPayment(q, snap, invoices ?? [inv], pay, NOW, planFacts)
   }
   return { verify, calls }
@@ -350,7 +356,10 @@ for (const [label, mk] of [['Business', biz], ['Pro', pro]]) {
   const inv = { id: 'inv_1', status: 'paid', subscriptionId: SUB, paymentId: 'pay_1', amountPaid: 49900, currency: 'INR', billingStart: T + 20 * DAY, billingEnd: T + 50 * DAY }
   const pay = { id: 'pay_1', entity: 'payment', status: 'captured', captured: true, invoiceId: 'inv_1', amount: 49900, currency: 'INR', amountRefunded: 0 }
   const snap = { subscriptionId: SUB, uid: UID, planId: 'plan_syn_pro_m' }
-  const ev = (o = {}) => PP.evaluatePeriodPayment({ ...q, ...(o.q || {}) }, o.snap === undefined ? snap : o.snap, o.invoices === undefined ? [inv] : o.invoices, o.pay === undefined ? pay : o.pay, NOW)
+  // CHANGED 2026-12-22 (B1): these invoice / payment rules now get Razorpay's plan entity (at the same
+  // price), because the catalog price alone no longer prices any claim; every assertion is unchanged.
+  const planOfQ = { id: 'plan_syn_pro_m', amount: 49900, currency: 'INR', period: 'monthly', intervalCount: 1 }
+  const ev = (o = {}) => PP.evaluatePeriodPayment({ ...q, ...(o.q || {}) }, o.snap === undefined ? snap : o.snap, o.invoices === undefined ? [inv] : o.invoices, o.pay === undefined ? pay : o.pay, NOW, o.plan === undefined ? planOfQ : o.plan)
   const good = ev()
   ok('evaluate: complete evidence → verified with the invoice, payment, price and period', good.status === 'verified' && good.evidence.invoiceId === 'inv_1' && good.evidence.paymentId === 'pay_1' && good.evidence.amount === 49900 && good.evidence.periodEnd === T + 50 * DAY)
   ok('evaluate: subscription unreadable → unavailable', ev({ snap: null }).status === 'unavailable')
@@ -465,10 +474,17 @@ for (const path of ['webhook', 'reconcile']) {
     ['current Pro yearly', proY, 'plan_syn_pro_y', YEAR_END, planFacts(499000, { period: 'yearly' }), 499000],
     ['Business monthly', biz, 'plan_syn_bus_m', T + 50 * DAY, planFacts(199900), 199900],
   ]) {
-    for (const [how, pv, src] of [['plan entity', provider({ plan: pf }), 'plan'], ['plan entity unreadable', provider(), 'catalog']]) {
+    {
       const s = newStore(make())
-      await viaPath(path, s, planId, amount, end, pv, 'evt_syn_cur' + label.length + how.length + path)
-      ok(`${label} renewal at the current price (${path}, ${how}): verified, extended, tier kept (${src})`, rec(s).currentEnd === end && rec(s).plan === make().plan && rec(s).lastPeriodVerified?.amount === amount && rec(s).lastPeriodVerified?.priceSource === src && rec(s).periodPending == null)
+      await viaPath(path, s, planId, amount, end, provider({ plan: pf }), 'evt_syn_cur' + label.length + 'plan entity'.length + path)
+      ok(`${label} renewal at the current price (${path}, plan entity): verified, extended, tier kept (plan)`, rec(s).currentEnd === end && rec(s).plan === make().plan && rec(s).lastPeriodVerified?.amount === amount && rec(s).lastPeriodVerified?.priceSource === 'plan' && rec(s).periodPending == null)
+    }
+    {
+      // CHANGED 2026-12-22 (B1): was "plan entity unreadable → verified at the catalog price (priceSource
+      // 'catalog')". The catalog price never verifies a contract renewal: kept, pending, retryable.
+      const s = newStore(make())
+      await viaPath(path, s, planId, amount, end, provider({ plan: null }), 'evt_syn_cur' + label.length + 'plan entity unreadable'.length + path)
+      ok(`${label} renewal at the current price (${path}, plan entity unreadable): kept, pending contract_price_unavailable, never verified on the catalog`, rec(s).currentEnd === T + 20 * DAY && rec(s).plan === make().plan && rec(s).lastPeriodVerified == null && rec(s).periodPending?.state === 'pending' && rec(s).periodPending?.reason === 'contract_price_unavailable')
     }
   }
   {
@@ -553,13 +569,17 @@ for (const path of ['webhook', 'reconcile']) {
   process.env.RAZORPAY_KEY_ID = 'key_syn_local'; process.env.RAZORPAY_KEY_SECRET = 'syn_local_only' // synthetic, never sent anywhere
   const inv = (id, start, end, o = {}) => ({ id, entity: 'invoice', status: 'paid', subscription_id: SUB, payment_id: 'pay_' + id.slice(4), amount_paid: 49900, currency: 'INR', billing_start: S(start), billing_end: S(end), ...o })
   const old = (n, tag = '') => Array.from({ length: n }, (_, k) => inv('inv_syn_old' + tag + k, T - 10 * DAY - (k + 1) * 30 * DAY, T - 10 * DAY - k * 30 * DAY))
-  function fakeRazorpay({ pages, planId = 'plan_syn_pro_m', planAmount = null, failPage = -1, throwPage = -1 }) {
+  // CHANGED 2026-12-22 (B1): planAmount defaults to the synthetic PRICE of planId (the plan entity is
+  // served, as by the real Razorpay); planAmount: null = the plan lookup 404s. (Before: default null,
+  // which priced configured plans by the catalog fallback that B1 removes.)
+  function fakeRazorpay({ pages, planId = 'plan_syn_pro_m', planAmount = PRICE[planId] ?? null, failPage = -1, throwPage = -1, planFail = false }) {
     const calls = [], served = new Map()
     globalThis.fetch = async (url) => {
       const u = new URL(String(url)); calls.push(u.pathname + u.search)
       const J = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } })
       if (u.hostname !== 'api.razorpay.com') throw new Error('unexpected host')
       if (u.pathname === '/v1/subscriptions/' + SUB) return J({ id: SUB, entity: 'subscription', status: 'active', plan_id: planId, notes: { uid: UID }, current_start: S(T + 20 * DAY), current_end: S(T + 50 * DAY), paid_count: 2 })
+      if (u.pathname.startsWith('/v1/plans/') && planFail) throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       if (u.pathname.startsWith('/v1/plans/')) return planAmount == null ? J({}, 404) : J({ id: decodeURIComponent(u.pathname.slice(10)), entity: 'plan', period: 'monthly', interval: 1, item: { amount: planAmount, currency: 'INR' } })
       if (u.pathname === '/v1/invoices') {
         const count = Number(u.searchParams.get('count')), skip = Number(u.searchParams.get('skip')), page = skip / count
@@ -699,6 +719,138 @@ for (const path of ['webhook', 'reconcile']) {
   ok('static: the provider verifier only READS (no POST / PATCH / DELETE)', fn.length > 0 && !/method:\s*'(POST|PATCH|PUT|DELETE)'/.test(fn.split('\nexport ')[0]))
   const up = fs.readFileSync(path.join(ROOT, 'app/api/trustseal/billing/upgrade/route.ts'), 'utf8')
   ok('static: /upgrade stays disabled behind IN_PLACE_UPGRADE_ENABLED = false', /IN_PLACE_UPGRADE_ENABLED/.test(up) && /export const IN_PLACE_UPGRADE_ENABLED(?::\s*boolean)?\s*=\s*false/.test(fs.readFileSync(path.join(ROOT, 'lib/billing/pause.ts'), 'utf8')))
+}
+
+// ══ 19. B1 (2026-12-22): a failed / unavailable plan lookup never becomes a permanent price conflict ══
+// The record holds an OLD price on its own plan (Razorpay's plan entity: 39900; today's catalog for the
+// plan id: 49900) and has NO earlier verified amount — the state of every existing customer.
+{
+  const OLD = 39900, CAT = PL.planOption('monthly', 'pro').amountPaise
+  const paidOld = { invoice: { amountPaid: OLD }, payment: { amount: OLD } }
+  const down = (o = {}) => provider({ plan: null, ...paidOld, ...o }) // plan lookup failed / timed out
+  const up = (o = {}) => provider({ plan: planFacts(OLD), ...paidOld, ...o }) // plan entity readable
+  const charged = (id) => evt('subscription.charged', id, { planId: 'plan_syn_pro_m', amount: OLD })
+  const keptPending = (d, reason = 'contract_price_unavailable') => d.currentStart === T - 10 * DAY && d.currentEnd === T + 20 * DAY && d.plan === 'pro' && d.razorpayPlanId === 'plan_syn_pro_m'
+    && d.periodPending?.kind === 'renewal' && d.periodPending?.state === 'pending' && d.periodPending?.reason === reason && d.lastPeriodVerified == null
+  ok('b1 precondition: the old price differs from the catalog, and the record has no verified amount', OLD !== CAT && pro().lastPeriodVerified == null && pro().firstPaymentVerified == null)
+
+  // 1. the first-ever renewal lookup fails, a later retry succeeds
+  for (const path of ['webhook', 'reconcile']) {
+    const s = newStore(pro())
+    if (path === 'webhook') await webhook(s, charged('evt_syn_b1a'), down())
+    else await reconcile(s, snapOf(), down())
+    const held = rec(s)
+    ok(`b1-1 (${path}): first renewal, plan lookup failed → kept, pending (contract_price_unavailable), never mismatch`, keptPending(held))
+    await reconcile(s, snapOf(), up())
+    const d = rec(s)
+    ok(`b1-1 (${path}): the retry with the plan entity readable → verified at the contracted old price, extended, marker cleared`, d.currentEnd === T + 50 * DAY && d.lastPeriodVerified?.amount === OLD && d.lastPeriodVerified?.priceSource === 'plan' && d.periodPending == null && d.plan === 'pro')
+  }
+
+  // 2. repeated lookup failures stay retryable — never permanently mismatched
+  {
+    const s = newStore(pro())
+    let calls = 0, everMismatch = false
+    for (let i = 0; i < 5; i++) {
+      const pv = down(); await reconcile(s, snapOf(), pv); calls += pv.calls.length
+      if (rec(s).periodPending?.state === 'mismatch') everMismatch = true
+    }
+    ok('b1-2: five failed lookups → still pending, never mismatch; each retry re-asks the provider', !everMismatch && keptPending(rec(s)) && calls === 5 && rec(s).periodPending.attempts === 5)
+    await reconcile(s, snapOf(), up())
+    ok('b1-2: after repeated failures the claim is still verifiable (not sticky)', rec(s).currentEnd === T + 50 * DAY && rec(s).periodPending == null)
+    // a recorded amount differing from the paid one while the plan is unreadable is only pending
+    const r = newStore(pro({ lastPeriodVerified: verifiedBefore('plan_syn_pro_m', OLD, { priceSource: 'plan' }) }))
+    await reconcile(r, snapOf(), down({ invoice: { amountPaid: 45000 }, payment: { amount: 45000 } }))
+    ok('b1-2: plan unreadable, paid ≠ recorded amount → pending contract_price_unconfirmed (decided only against the plan entity)', rec(r).currentEnd === T + 20 * DAY && rec(r).periodPending?.state === 'pending' && rec(r).periodPending?.reason === 'contract_price_unconfirmed')
+    // the retry budget: exhaustion stops provider calls but is never a mismatch (operator-visible pending)
+    let cur = pro(), n = 0
+    const failing = async () => { n++; return { status: 'unavailable', reason: 'contract_price_unavailable' } }
+    const claimNext = () => ({ ...pro(), currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY })
+    let g
+    for (let i = 0; i < PP.PERIOD_MAX_ATTEMPTS + 3; i++) { g = await PP.gatePeriodPayment(cur, claimNext(), { now: NOW, env: ENV, identify: RES ?? undefined, verify: failing }); cur = g.next }
+    ok('b1-2: past the retry budget → exhausted, state still pending (never mismatch), period kept, bounded provider calls', g.outcome === 'exhausted' && cur.periodPending?.state === 'pending' && cur.currentEnd === T + 20 * DAY && n === PP.PERIOD_MAX_ATTEMPTS)
+  }
+
+  // 3. a catalog fallback never becomes a verified (stored) amount
+  {
+    const s = newStore(pro())
+    await webhook(s, evt('subscription.charged', 'evt_syn_b1c', { planId: 'plan_syn_pro_m', amount: CAT }), provider({ plan: null }))
+    ok('b1-3: plan unreadable, charged at today\'s catalog price → NOT verified on the catalog: kept, pending, nothing recorded', keptPending(rec(s)))
+    const cq = PP.periodClaim(pro(), { ...pro(), currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }, { env: ENV, identify: RES ?? undefined }).query
+    ok('b1-3: expectedPeriodAmount: contract with the plan lookup failed / not found / absent → unavailable even with a catalog hint', cq.pricing === 'contract' && cq.expectedAmountPaise === CAT
+      && ['error', 'not_found', null, undefined].every((pl) => PP.expectedPeriodAmount(cq, pl).reason === 'contract_price_unavailable'))
+    ok('b1-3: a recorded amount prices a contract only as the claim\'s own expected amount (never alongside another)', PP.expectedPeriodAmount({ ...cq, recordedAmountPaise: OLD, expectedAmountPaise: CAT }, 'error').reason === 'contract_price_unavailable'
+      && PP.expectedPeriodAmount({ ...cq, recordedAmountPaise: OLD, expectedAmountPaise: OLD }, 'error').source === 'recorded')
+    const catEvidence = verifiedBefore('plan_syn_pro_m', CAT, { priceSource: 'catalog' })
+    ok('b1-3: recordedAmountFor ignores evidence priced by the catalog; plan / recorded evidence counts', PP.recordedAmountFor(pro({ lastPeriodVerified: catEvidence }), SUB, 'plan_syn_pro_m') === null
+      && PP.recordedAmountFor(pro({ lastPeriodVerified: { ...catEvidence, priceSource: 'plan' } }), SUB, 'plan_syn_pro_m') === CAT
+      && PP.recordedAmountFor(pro({ lastPeriodVerified: { ...catEvidence, priceSource: 'recorded' } }), SUB, 'plan_syn_pro_m') === CAT)
+    const s2 = newStore(pro({ lastPeriodVerified: catEvidence }))
+    await reconcile(s2, snapOf(), provider({ plan: null }))
+    ok('b1-3: a stored catalog-priced amount is never the contract fallback → pending, not verified as "recorded"', rec(s2).currentEnd === T + 20 * DAY && rec(s2).periodPending?.reason === 'contract_price_unavailable' && rec(s2).lastPeriodVerified?.priceSource === 'catalog')
+    const stub = { calls: [], verify: async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: 'inv_syn_stub', paymentId: 'pay_syn_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: NOW, priceSource: 'catalog' } }) }
+    const s3 = newStore(pro())
+    await reconcile(s3, snapOf(), stub)
+    ok('b1-3: a verifier result priced by the catalog is not accepted or recorded → pending (never mismatch)', rec(s3).currentEnd === T + 20 * DAY && rec(s3).lastPeriodVerified == null && rec(s3).periodPending?.state === 'pending' && rec(s3).periodPending?.reason === 'contract_price_unavailable')
+  }
+
+  // 4. an existing verified period is never shortened; 5. no unverified extension or grant
+  {
+    const s = newStore(pro())
+    await webhook(s, charged('evt_syn_b1d'), down())
+    ok('b1-4: lookup failure keeps the paid-through period (start + end) and Pro access to its end', keptPending(rec(s)) && tier(rec(s), T + 20 * DAY - HOUR) === 'pro')
+    ok('b1-5: … and grants nothing beyond it (no Pro inside the claimed, unverified period)', tier(rec(s), T + 45 * DAY) !== 'pro')
+    const pd = newStore(pro({ status: 'past_due' }))
+    await reconcile(pd, snapOf(), down())
+    ok('b1-5: a past_due record is not raised to active on a failed lookup', rec(pd).status === 'past_due' && rec(pd).currentEnd === T + 20 * DAY)
+    const fresh = newStore(created())
+    await reconcile(fresh, snapOf({ currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }), down())
+    ok('b1-5: no first paid grant from a failed price lookup (no Pro access inside the claimed period)', tier(rec(fresh), T + 30 * DAY) !== 'pro')
+  }
+
+  // 6. a genuinely verified discrepancy is still a conflict
+  {
+    const s = newStore(pro())
+    await reconcile(s, snapOf(), provider({ plan: planFacts(OLD), invoice: { amountPaid: CAT }, payment: { amount: CAT } }))
+    ok('b1-6: plan entity read (39900), charged 49900 → mismatch (amount), kept', rec(s).currentEnd === T + 20 * DAY && rec(s).periodPending?.state === 'mismatch' && rec(s).periodPending?.reason === 'amount')
+    const r = newStore(pro())
+    await reconcile(r, snapOf(), down({ payment: { amount: OLD, amountRefunded: OLD } }))
+    const pending = rec(r).periodPending?.state
+    await reconcile(r, snapOf(), up({ payment: { amount: OLD, amountRefunded: OLD } }))
+    ok('b1-6: refunded payment: pending while the plan is unreadable, a mismatch once it is read — never extended', pending === 'pending' && rec(r).periodPending?.state === 'mismatch' && rec(r).periodPending?.reason === 'payment_refunded' && rec(r).currentEnd === T + 20 * DAY)
+    const c = newStore(pro())
+    await reconcile(c, snapOf(), up({ invoice: { currency: 'USD' } }))
+    ok('b1-6: wrong currency with the plan entity read → mismatch (currency)', rec(c).periodPending?.state === 'mismatch' && rec(c).periodPending?.reason === 'currency')
+  }
+
+  // 7. retries stay idempotent under repeated events
+  {
+    const s = newStore(pro())
+    const e = charged('evt_syn_b1g')
+    for (let i = 0; i < 3; i++) await webhook(s, e, down())
+    const afterDup = rec(s)
+    ok('b1-7: the same failing event delivered 3× → one pending marker, period kept', keptPending(afterDup))
+    await reconcile(s, snapOf(), up())
+    const verified = rec(s)
+    const pv = up()
+    await webhook(s, e, pv)
+    await reconcile(s, snapOf(), up())
+    ok('b1-7: verified once; redelivery / a second reconcile change nothing (no re-extension, same evidence)', verified.currentEnd === T + 50 * DAY && rec(s).currentEnd === T + 50 * DAY && rec(s).lastPeriodVerified?.invoiceId === verified.lastPeriodVerified?.invoiceId && rec(s).lastPeriodVerified?.verifiedAt === verified.lastPeriodVerified?.verifiedAt && rec(s).periodPending == null)
+  }
+
+  // 8. Pro and Business tier protections stay intact
+  {
+    const b = newStore(biz())
+    await reconcile(b, snapOf({ planId: 'plan_syn_bus_m' }), provider({ plan: null }))
+    ok('b1-8: Business renewal with the plan lookup failed → Business kept, period kept, pending', rec(b).plan === 'business' && rec(b).currentEnd === T + 20 * DAY && rec(b).periodPending?.state === 'pending' && rec(b).periodPending?.reason === 'contract_price_unavailable')
+    const u = newStore(proWithIntent())
+    await webhook(u, evt('subscription.charged', 'evt_syn_b1h', { planId: 'plan_syn_bus_m', amount: 199900 }), provider({ plan: null }))
+    ok('b1-8: upgrade with an intent but the Business plan entity unreadable → stays Pro, pending (the catalog alone never raises)', rec(u).plan === 'pro' && rec(u).currentEnd === T + 20 * DAY && rec(u).periodPending?.kind === 'upgrade' && rec(u).periodPending?.state === 'pending' && rec(u).periodPending?.reason === 'plan_price_unavailable')
+    const n = newStore(pro())
+    const pvn = provider({ plan: null })
+    await webhook(n, evt('subscription.charged', 'evt_syn_b1i', { planId: 'plan_syn_bus_m', amount: 199900 }), pvn)
+    ok('b1-8: Business plan id without an intent → stays Pro, no provider call', rec(n).plan === 'pro' && rec(n).currentEnd === T + 20 * DAY && pvn.calls.length === 0)
+    ok('b1-8: billing stays paused and /upgrade stays off', PAUSE.PAID_BILLING_PAUSED === true && PAUSE.IN_PLACE_UPGRADE_ENABLED === false)
+  }
 }
 
 console.log(`\nTrustSeal billing period-payment (${RELEASE}) tests: ${pass} passed, ${fail} failed`)
