@@ -14,6 +14,13 @@ import { SUBSCRIPTIONS, BILLING_EVENTS } from '../lib/billing/model.ts'
 // (scripts/test-trustseal-billing-paused-grant.mjs pins that), so every call here passes UNPAUSED
 // explicitly. No assertion, input or expected value was changed.
 const UNPAUSED = { paused: false }
+// CHANGED (renewal payment verification, 2026-12-22): an extension of an earned paid period is now
+// committed only with verified provider evidence. VERIFIED is a stub provider that confirms exactly the
+// claimed period (same subscription, configured plan, exact INR catalog price, captured payment linked to
+// that period's invoice). Scenarios that expect a renewal to apply pass it; without it (or with no
+// configured plan ids) the earned period is kept and a periodPending marker is recorded instead.
+const VERIFIED = async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_stub', paymentId: q.paymentId ?? 'pay_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } })
+const PAY = { ...UNPAUSED, env: { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_pro_monthly' }, verifyPeriodPayment: VERIFIED }
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -72,10 +79,13 @@ const E = (event, eventId, over = {}, createdAtSec = T) => parseRazorpayEvent(pa
   ok('apply: activated → applied, none→active', r1.applied && r1.previousStatus === 'none' && r1.nextStatus === 'active')
   ok('apply: subscription persisted active pro', (await s.get(SUBSCRIPTIONS, 'user_1')).data.status === 'active')
 
-  const r2 = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 55 * 86400 }, T + 1), UNPAUSED)
+  // CHANGED (renewal payment verification): the renewal is a real next cycle (it starts where the stored
+  // period ends) on the configured Pro plan id, verified by the stub provider (PAY).
+  const r2 = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_start: T + 25 * 86400, current_end: T + 55 * 86400 }, T + 1), PAY)
+  ok('apply: verified renewal reports periodVerification verified', r2.periodVerification?.outcome === 'verified')
   ok('apply: charged renewal → applied active→active', r2.applied && r2.previousStatus === 'active' && r2.nextStatus === 'active')
 
-  const rIdem = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1), UNPAUSED)
+  const rIdem = await applyAndUpsert(s, E('subscription.charged', 'e2', { current_end: T + 999 * 86400 }, T + 1), PAY)
   ok('apply: same eventId again → applied=false (idempotent state machine)', rIdem.applied === false)
   ok('apply: idempotent no-op did NOT change currentEnd', (await s.get(SUBSCRIPTIONS, 'user_1')).data.currentEnd === (T + 55 * 86400) * 1000)
 
@@ -101,7 +111,7 @@ eq('audit: →created = null (not audited)', auditActionFor('none', 'created'), 
 async function ingest(store, event, digest = 'd') {
   const { firstSeen } = await persistEventOnce(store, event, digest)
   if (!firstSeen) return { duplicate: true }
-  const r = await applyAndUpsert(store, event, UNPAUSED)
+  const r = await applyAndUpsert(store, event, PAY) // CHANGED: + verifier/plan ids (the route passes the period verifier)
   await markProcessed(store, event.eventId, r.applied ? `applied:${r.nextStatus}` : 'noop')
   const action = r.applied && r.nextStatus !== 'none' ? auditActionFor(r.previousStatus, r.nextStatus) : null
   return { duplicate: false, ...r, action }
@@ -117,9 +127,10 @@ async function ingest(store, event, digest = 'd') {
   ok('ingest REPLAY: currentEnd unchanged by replay', (await s.get(SUBSCRIPTIONS, 'user_1')).data.currentEnd === (T + 25 * 86400) * 1000)
 
   // lifecycle: charged(renew) → pending → charged(recovery) → cancelled(future end)
-  eq('ingest: charged → renew', (await ingest(s, E('subscription.charged', 'A2', { current_end: T + 55 * 86400 }, T + 1))).action, 'billing.renew')
+  // CHANGED (renewal payment verification): each renewal is a real next cycle (it starts at the stored end).
+  eq('ingest: charged → renew', (await ingest(s, E('subscription.charged', 'A2', { current_start: T + 25 * 86400, current_end: T + 55 * 86400 }, T + 1))).action, 'billing.renew')
   eq('ingest: pending → past_due', (await ingest(s, E('subscription.pending', 'A3', {}, T + 2))).action, 'billing.past_due')
-  eq('ingest: recovery charge → renew', (await ingest(s, E('subscription.charged', 'A4', { current_end: T + 85 * 86400 }, T + 3))).action, 'billing.renew')
+  eq('ingest: recovery charge → renew', (await ingest(s, E('subscription.charged', 'A4', { current_start: T + 55 * 86400, current_end: T + 85 * 86400 }, T + 3))).action, 'billing.renew')
   const cancelled = await ingest(s, E('subscription.cancelled', 'A5', { current_end: T + 100 * 86400 }, T + 4))
   eq('ingest: cancel → billing.cancel', cancelled.action, 'billing.cancel')
   ok('ingest: cancelAtCycleEnd persisted', (await s.get(SUBSCRIPTIONS, 'user_1')).data.cancelAtCycleEnd === true)

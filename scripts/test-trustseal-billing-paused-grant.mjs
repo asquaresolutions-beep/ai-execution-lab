@@ -47,6 +47,14 @@ const NOW = T + 2 * DAY
 const S = (ms) => Math.round(ms / 1000)
 const UID = 'user_syn'
 const isPaid = (sub, now = NOW) => deriveEntitlement(sub, now).plan !== 'free'
+// CHANGED (renewal payment verification, 2026-12-22): an extension of an earned paid period is now
+// committed only with verified provider evidence. VERIFIED is a stub provider that confirms exactly the
+// claimed period (same subscription, configured plan, exact INR catalog price, captured payment linked to
+// that period's invoice). Scenarios that expect a renewal to apply pass it; without it (or with no
+// configured plan ids) the earned period is kept and a periodPending marker is recorded instead.
+const VERIFIED = async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_stub', paymentId: q.paymentId ?? 'pay_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } })
+// PAY: the configured Pro monthly plan id + the stub provider (paused stays PAID_BILLING_PAUSED).
+const PAY = { env: { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_syn_pro_m' }, verifyPeriodPayment: VERIFIED }
 const created = (over = {}) => ({ ...pendingSubscription(UID, { interval: 'monthly', razorpaySubscriptionId: 'sub_syn_N', razorpayPlanId: 'plan_syn_pro_m', plan: 'pro' }, T - DAY), lastEventAt: S(T - DAY) * 1000, ...over })
 const legacyPaid = (over = {}) => ({ ...created(), status: 'active', razorpaySubscriptionId: 'sub_syn_L', currentStart: T - 10 * DAY, currentEnd: T + 20 * DAY, lastEventId: 'evt_syn_l0', lastEventAt: T - 10 * DAY, ...over })
 const evt = (event, eventId, { sub = 'sub_syn_N', uid = UID, at = T + DAY, start = T + DAY, end = T + 31 * DAY, cae = false, pay = true } = {}) => parseRazorpayEvent({
@@ -168,27 +176,27 @@ ok('reason constant is paused_unverified', PAUSED_UNVERIFIED === 'paused_unverif
 // ── 7. already-paying customers: renewals, recovery, cancellation, halt unchanged ───────────
 {
   const s = store(legacyPaid())
-  await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_r1', { sub: 'sub_syn_L', at: T + 20 * DAY, start: T + 20 * DAY, end: T + 50 * DAY }))
+  await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_r1', { sub: 'sub_syn_L', at: T + 20 * DAY, start: T + 20 * DAY, end: T + 50 * DAY }), PAY) // CHANGED: + PAY (verified renewal)
   ok('legacy paid: renewal extends the period', rec(s).status === 'active' && rec(s).currentEnd === T + 50 * DAY && isPaid(rec(s), T + 40 * DAY) && !rec(s).firstPaymentPending && !rec(s).pausedGrantEvidence)
-  await applyAndUpsert(s, evt('subscription.pending', 'evt_syn_r2', { sub: 'sub_syn_L', at: T + 50 * DAY }))
+  await applyAndUpsert(s, evt('subscription.pending', 'evt_syn_r2', { sub: 'sub_syn_L', at: T + 50 * DAY }), PAY)
   ok('legacy paid: a failed renewal → past_due, paid through the grace window', rec(s).status === 'past_due' && isPaid(rec(s), T + 50 * DAY + 1))
-  await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_r3', { sub: 'sub_syn_L', at: T + 52 * DAY, start: T + 50 * DAY, end: T + 80 * DAY }))
+  await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_r3', { sub: 'sub_syn_L', at: T + 52 * DAY, start: T + 50 * DAY, end: T + 80 * DAY }), PAY)
   ok('legacy paid: past_due recovery charge → active, extended', rec(s).status === 'active' && rec(s).currentEnd === T + 80 * DAY && isPaid(rec(s), T + 70 * DAY))
-  await applyAndUpsert(s, evt('subscription.updated', 'evt_syn_r4', { sub: 'sub_syn_L', at: T + 53 * DAY, end: T + 80 * DAY, cae: true }))
+  await applyAndUpsert(s, evt('subscription.updated', 'evt_syn_r4', { sub: 'sub_syn_L', at: T + 53 * DAY, end: T + 80 * DAY, cae: true }), PAY)
   ok('legacy paid: scheduled cancellation (updated) sets the flag, stays paid', rec(s).cancelAtCycleEnd === true && rec(s).status === 'active' && isPaid(rec(s), T + 70 * DAY))
-  await applyAndUpsert(s, evt('subscription.cancelled', 'evt_syn_r5', { sub: 'sub_syn_L', at: T + 54 * DAY, end: T + 80 * DAY }))
+  await applyAndUpsert(s, evt('subscription.cancelled', 'evt_syn_r5', { sub: 'sub_syn_L', at: T + 54 * DAY, end: T + 80 * DAY }), PAY)
   ok('legacy paid: cancellation rides out the paid period, then free', rec(s).status === 'cancelled' && isPaid(rec(s), T + 79 * DAY) && !isPaid(rec(s), T + 80 * DAY))
   const h = store(legacyPaid())
   await applyAndUpsert(h, evt('subscription.halted', 'evt_syn_h1', { sub: 'sub_syn_L', at: T + 5 * DAY }))
   ok('legacy paid: halt keeps access only until the period end', rec(h).status === 'halted' && isPaid(rec(h), T + 19 * DAY) && !isPaid(rec(h), T + 20 * DAY))
-  await applyAndUpsert(h, evt('subscription.charged', 'evt_syn_h2', { sub: 'sub_syn_L', at: T + 6 * DAY, start: T + 6 * DAY, end: T + 36 * DAY }))
+  await applyAndUpsert(h, evt('subscription.charged', 'evt_syn_h2', { sub: 'sub_syn_L', at: T + 6 * DAY, start: T + 6 * DAY, end: T + 36 * DAY }), PAY) // CHANGED: + PAY
   ok('legacy paid: recovery from halt → active, extended (not a first grant)', rec(h).status === 'active' && rec(h).currentEnd === T + 36 * DAY && isPaid(rec(h), T + 30 * DAY))
   // reconcile on an already-paying customer
   const rs = store(legacyPaid())
   const w = rs.writes()
   const nd = await reconcileAccount(rs, async (id) => snap({ subscriptionId: id, currentStart: T - 10 * DAY, currentEnd: T + 20 * DAY }), UID, NOW)
   ok('legacy paid: reconcile with no drift → no write', nd.changed === false && rs.writes() === w)
-  await reconcileAccount(rs, async (id) => snap({ subscriptionId: id, currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }), UID, T + 21 * DAY)
+  await reconcileAccount(rs, async (id) => snap({ subscriptionId: id, currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }), UID, T + 21 * DAY, PAY) // CHANGED: + PAY
   ok('legacy paid: reconcile heals a missed renewal', rec(rs).currentEnd === T + 50 * DAY && rec(rs).status === 'active' && !rec(rs).firstPaymentPending)
   await reconcileAccount(rs, async (id) => snap({ subscriptionId: id, status: 'halted', currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY }), UID, T + 22 * DAY)
   ok('legacy paid: reconcile follows a halt (paid until end)', rec(rs).status === 'halted' && isPaid(rec(rs), T + 49 * DAY) && !isPaid(rec(rs), T + 50 * DAY))
@@ -213,7 +221,7 @@ ok('reason constant is paused_unverified', PAUSED_UNVERIFIED === 'paused_unverif
 {
   const v = legacyPaid({ razorpaySubscriptionId: 'sub_syn_V', firstPaymentVerified: { subscriptionId: 'sub_syn_V', invoiceId: 'inv_v', paymentId: 'pay_v', amount: 49900, currency: 'INR', planId: 'plan_syn_pro_m', verifiedAt: T - 10 * DAY } })
   const s = store(v)
-  await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_v1', { sub: 'sub_syn_V', at: T + 20 * DAY, start: T + 20 * DAY, end: T + 50 * DAY }))
+  await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_v1', { sub: 'sub_syn_V', at: T + 20 * DAY, start: T + 20 * DAY, end: T + 50 * DAY }), PAY) // CHANGED: + PAY
   ok('verified customer: renewal applies (not a first grant)', rec(s).currentEnd === T + 50 * DAY && isPaid(rec(s), T + 40 * DAY) && !rec(s).firstPaymentPending)
   const intent = legacyPaid({ replacementIntent: { operationId: 'op_syn', state: 'awaiting_payment', razorpaySubscriptionId: 'sub_syn_R' } })
   const t = applyTransition(intent, evt('subscription.activated', 'evt_syn_ri', { sub: 'sub_syn_R' }))
@@ -225,7 +233,13 @@ ok('reason constant is paused_unverified', PAUSED_UNVERIFIED === 'paused_unverif
   const a = applyTransition(created(), evt('subscription.activated', 'evt_syn_u1'), { paused: false })
   ok('unpaused: a first activation is applied as before (status active, period, Pro)', a.status === 'active' && a.currentEnd === T + 31 * DAY && isPaid(a) && !a.firstPaymentPending && !a.pausedGrantEvidence)
   const f = applyTransition(legacyPaid(), evt('subscription.activated', 'evt_syn_u2', { sub: 'sub_syn_A' }), { paused: false })
-  ok('unpaused: another subscription is adopted as before', f.razorpaySubscriptionId === 'sub_syn_A')
+  // CHANGED (upgrade remediation, 2026-12-22): even unpaused, another subscription never replaces an
+  // earned subscription whose paid period still grants access (the record is kept unchanged).
+  ok('unpaused: another subscription does NOT replace a paid subscription that still grants access', f.razorpaySubscriptionId === 'sub_syn_L' && f.currentStart === T - 10 * DAY && f.currentEnd === T + 20 * DAY && f.status === 'active')
+  // CHANGED (upgrade remediation, 2026-12-22): the reconcile path holds the same rule unpaused — a
+  // snapshot of another subscription never replaces an earned, still-granting record.
+  const rf = reconcileSubscription(legacyPaid(), snap(), NOW, { paused: false })
+  ok('unpaused: reconcile does NOT adopt another subscription over a paid, still-granting record', !rf.changed && rf.next.razorpaySubscriptionId === 'sub_syn_L' && rf.next.currentEnd === T + 20 * DAY)
   const managed = [
     ['verified', legacyPaid({ firstPaymentVerified: { subscriptionId: 'sub_syn_L', invoiceId: 'i', paymentId: 'p', amount: 49900, currency: 'INR', planId: 'plan_syn_pro_m', verifiedAt: T } })],
     ['intent', legacyPaid({ replacementIntent: { operationId: 'op', state: 'awaiting_payment', razorpaySubscriptionId: 'sub_syn_A' } })],
@@ -258,8 +272,10 @@ ok('reason constant is paused_unverified', PAUSED_UNVERIFIED === 'paused_unverif
   const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8')
   const wh = read('app/api/trustseal/webhooks/razorpay/route.ts'), cron = read('app/api/cron/billing-reconcile/route.ts')
-  ok('webhook route calls applyAndUpsert(store, event) with no pause override', /applyAndUpsert\(store, event\)/.test(wh) && !/paused/.test(wh))
-  ok('cron route calls reconcileDue without a pause override', /reconcileDue\(getStore\(\), fetchSubscriptionSnapshot, \{ limit: 200 \}\)/.test(cron) && !/paused/.test(cron))
+  // CHANGED (renewal payment verification): the production callers now pass the read-only period
+  // verifier and still no pause override.
+  ok('webhook route calls applyAndUpsert(store, event, { verifyPeriodPayment }) with no pause override', /applyAndUpsert\(store, event, \{ verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(wh) && !/paused/.test(wh))
+  ok('cron route calls reconcileDue without a pause override', /reconcileDue\(getStore\(\), fetchSubscriptionSnapshot, \{ limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(cron) && !/paused/.test(cron))
   const webhook = read('lib/billing/webhook.ts')
   ok('the state machine defaults to the pause constant on both paths', (webhook.match(/opts\.paused \?\? PAID_BILLING_PAUSED/g) || []).length === 2)
   const pause = read('lib/billing/pause.ts')

@@ -17,6 +17,7 @@ import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, Pl
 import { billingHoldFor, managedByFirstPaymentRelease, grantCapable, earnedPaidAccess, pausedFirstGrantHold, paidAccessUntil } from './model.ts'
 import { PAID_BILLING_PAUSED } from './pause.ts'
 import { planEvidenceTier } from './plans.ts'
+import { upgradeIntentFor, atUpgradeBoundary } from './period-payment.ts'
 
 /** Options of the state machine / reconcile (tests inject them; production passes none). */
 export interface BillingOpts {
@@ -29,9 +30,14 @@ export interface BillingOpts {
  * /subscribe (or /upgrade) time; a Razorpay plan id only counts as evidence of a tier when it is the
  * id already stored on the record or a configured plan id of that tier (planEvidenceTier).
  *  - trust      : no contradiction — record `tier` (the stored tier when there is one).
- *  - proOnly    : stored Pro, the plan id is a configured BUSINESS id — never raise the tier; the change
- *                 applies as Pro (a Pro renewal is not lost) and the stored plan id is kept, so the
- *                 conflict stays visible to every later run.
+ *  - proOnly    : stored Pro, the plan id is a configured BUSINESS id without a recorded upgrade intent at
+ *                 the next billing-cycle boundary — the tier, plan id AND paid period are kept (2026-12-22
+ *                 owner policy: a Business plan id is not evidence of a paid upgrade, so it never extends
+ *                 the Pro period either); only a change that does not extend paid access applies.
+ *  - trust Business on a stored Pro record: ONLY with a recorded upgrade intent of this subscription and
+ *                 account, at (never before) the next billing-cycle boundary. The raise is a CLAIM: the
+ *                 writer / reconcile verify the Business period's payment with Razorpay before it is
+ *                 kept (lib/billing/period-payment.ts); without verification nothing is raised or extended.
  *  - reduceOnly : stored Business with a Pro / unknown id, or stored Pro with an unknown id that differs
  *                 from the stored one — the tier, plan id and paid period are kept; only a change that does
  *                 not extend paid access (paidAccessUntil) is applied. A Business customer never silently
@@ -43,21 +49,36 @@ export function planRule(
   planId: string | null | undefined,
   fallback: BillingPlan,
   env: Record<string, string | undefined> = process.env,
+  periodStart: number | null = null,
 ): PlanRule {
   const stored = local?.plan === 'pro' || local?.plan === 'business' ? local.plan : null
   const seen = planEvidenceTier(planId, env)
   if (!local || !stored) return { mode: 'trust', tier: seen ?? fallback }
   if (!planId || planId === local.razorpayPlanId || seen === stored) return { mode: 'trust', tier: stored }
-  if (stored === 'pro' && seen === 'business') return { mode: 'proOnly' }
+  if (stored === 'pro' && seen === 'business') return upgradeAtBoundary(local, planId, periodStart) ? { mode: 'trust', tier: 'business' } : { mode: 'proOnly' }
   if (stored === 'pro' && seen === null && !local.razorpayPlanId) return { mode: 'trust', tier: 'pro' } // nothing on record to contradict
   return { mode: 'reduceOnly' }
 }
 
-/** Apply a non-trust PlanRule to `next` (computed from `current`). */
+/**
+ * PURE: does `local` carry a recorded upgrade intent for its own subscription and this Business plan id, and
+ * does the claimed period start at (never before) the next billing-cycle boundary? (period-payment.ts)
+ */
+function upgradeAtBoundary(local: Subscription, planId: string | null | undefined, periodStart: number | null | undefined): boolean {
+  const S = local.razorpaySubscriptionId
+  if (!S || !earnedPaidPeriod(local, S)) return false
+  const intent = upgradeIntentFor(local, S, planId)
+  return !!intent && atUpgradeBoundary(local, intent, periodStart)
+}
+
+/**
+ * Apply a non-trust PlanRule to `next` (computed from `current`). proOnly and reduceOnly both keep the
+ * stored tier, plan id and paid period (CHANGED 2026-12-22: proOnly used to apply the change as Pro,
+ * which extended the Pro period on a Business plan id — not evidence of a Pro payment).
+ */
 function constrainTier(current: Subscription, next: Subscription, rule: PlanRule): void {
   if (rule.mode === 'trust') { next.plan = rule.tier; return }
   next.razorpayPlanId = current.razorpayPlanId
-  if (rule.mode === 'proOnly') { next.plan = 'pro'; return }
   next.plan = current.plan
   next.currentStart = current.currentStart
   next.currentEnd = current.currentEnd
@@ -88,13 +109,16 @@ export function openPlanConflict(c: PlanConflict | null | undefined): boolean {
  * PURE: is the plan id Razorpay reports for the stored, EARNED subscription `S` contradictory
  * evidence (Phase 1's detection, with Release 1's never-raise rule for a Business id on Pro)?
  *  - the stored plan id, or a configured id of the stored tier → no conflict;
- *  - stored Pro, a configured Business id → pro_only (never raised while upgrades are not verified);
+ *  - stored Pro, a configured Business id → pro_only (never raised, never extended), unless a recorded
+ *    upgrade intent of this subscription starts at this period's (next cycle) boundary — then no conflict:
+ *    the raise is a claim the writer / reconcile verify with Razorpay (period-payment.ts);
  *  - anything else (stored Business on a Pro id, any unknown id) → reduce_only;
  *  - no plan id is no evidence: an OPEN conflict of S stays in force (reduce_only only).
  */
 export function planConflictFor(
   current: Subscription | null, S: string, planId: string | null | undefined,
   env: Record<string, string | undefined> = process.env,
+  periodStart: number | null = null,
 ): PlanConflictDecision | null {
   if (!current || !earnedPaidPeriod(current, S)) return null
   if (!planId) {
@@ -104,7 +128,7 @@ export function planConflictFor(
   if (current.razorpayPlanId != null && planId === current.razorpayPlanId) return null
   const seenTier = planEvidenceTier(planId, env)
   if (seenTier === current.plan) return null
-  if (current.plan === 'pro' && seenTier === 'business') return { mode: 'pro_only', seenTier }
+  if (current.plan === 'pro' && seenTier === 'business') return upgradeAtBoundary(current, planId, periodStart) ? null : { mode: 'pro_only', seenTier }
   return { mode: 'reduce_only', seenTier }
 }
 
@@ -117,8 +141,9 @@ export function planConflictFor(
 export function markPlanConflict(
   current: Subscription | null, next: Subscription, S: string, planId: string | null | undefined,
   env: Record<string, string | undefined> | undefined, at: number, source: PlanConflict['source'],
+  periodStart: number | null = null,
 ): PlanConflictDecision | null {
-  const c = planConflictFor(current, S, planId, env)
+  const c = planConflictFor(current, S, planId, env, periodStart)
   const prev = current?.planConflict
   if (!c) {
     if (current && planId && prev && openPlanConflict(prev) && prev.subscriptionId === S
@@ -356,6 +381,12 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
     return held
   }
 
+  // Release 1 (2026-12-22): a DIFFERENT subscription never replaces one whose earned paid period still
+  // grants access — paused or not (Release 1 cannot verify a replacement's payment). The stored
+  // subscription, its status and its paid period are kept.
+  if (current && current.razorpaySubscriptionId && event.subscriptionId !== current.razorpaySubscriptionId
+    && earnedPaidPeriod(current, current.razorpaySubscriptionId) && paidAccessUntil(current) > event.createdAt) return current
+
   // Release 1 — paid billing PAUSED (lib/billing/pause.ts): never ADOPT a different subscription onto
   // a stored record, whatever the event (an old checkout paid late, or a late event of an abandoned
   // one): the stored subscription, its status and its paid period are kept.
@@ -398,10 +429,12 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
 
   // Release 1 — Business protection: the tier never follows an unproven plan id (see planRule). An
   // earned record's contradictory evidence is also recorded as a plan conflict (markPlanConflict).
-  const conflict = markPlanConflict(current, next, event.subscriptionId, event.planId, opts.env, event.createdAt, 'webhook')
-  const rule = effectiveRule(conflict, () => planRule(current, event.planId, current?.plan ?? 'pro', opts.env))
+  const conflict = markPlanConflict(current, next, event.subscriptionId, event.planId, opts.env, event.createdAt, 'webhook', event.currentStart)
+  const rule = effectiveRule(conflict, () => planRule(current, event.planId, current?.plan ?? 'pro', opts.env, event.currentStart))
   if (current) constrainTier(current, next, rule)
   else if (rule.mode === 'trust') next.plan = rule.tier
+  // an intent-backed raise claims the intent's interval (verified, with its payment, by the writer)
+  if (current?.plan === 'pro' && next.plan === 'business' && current.upgradeIntent) next.interval = current.upgradeIntent.toInterval
 
   // Release 1 — paid billing PAUSED: a FIRST paid grant (this record never earned paid access on this
   // subscription) is not granted. The record stays unpaid, keeps the subscription identity, and gets a
@@ -423,7 +456,7 @@ export function applyTransition(current: Subscription | null, event: NormalizedS
   // Contradictory plan evidence: apply only a change that does not extend paid access, and only when it
   // changes something (status / scheduled cancel); otherwise the event is a no-op on this record.
   // A newly recorded conflict is still persisted (the stored record + the marker; nothing else changes).
-  if (rule.mode === 'reduceOnly' && current && (paidAccessUntil(next) > paidAccessUntil(current)
+  if (rule.mode !== 'trust' && current && (paidAccessUntil(next) > paidAccessUntil(current)
     || (next.status === current.status && next.cancelAtCycleEnd === current.cancelAtCycleEnd))) {
     if (next.planConflict === current.planConflict) return current
     return { ...current, planConflict: next.planConflict, lastEventId: event.eventId, lastEventAt: event.createdAt, updatedAt: event.createdAt }
@@ -516,6 +549,12 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
     return { changed: true, next: held, from: local.status, to: held.status, ...reportOf(local, held) }
   }
 
+  // Release 1 (2026-12-22): a different subscription never replaces an earned, still-granting one.
+  if (local && local.razorpaySubscriptionId && snap.subscriptionId !== local.razorpaySubscriptionId
+    && earnedPaidPeriod(local, local.razorpaySubscriptionId) && paidAccessUntil(local) > now) {
+    return { changed: false, next: local, from: local.status, to: local.status, ...reportOf(local, local) }
+  }
+
   // Release 1 — paid billing PAUSED: never adopt a snapshot of a different subscription.
   const paused = opts.paused ?? PAID_BILLING_PAUSED
   if (paused && local && local.razorpaySubscriptionId && snap.subscriptionId !== local.razorpaySubscriptionId) {
@@ -537,12 +576,13 @@ export function reconcileSubscription(local: Subscription | null, snap: Razorpay
 
   // Release 1 — Business protection: the heal keeps the stored tier (this path used to write 'pro' on
   // every heal, downgrading a Business record); an unproven plan id never raises it (see planRule).
-  const conflict = markPlanConflict(local, next, snap.subscriptionId, snap.planId, opts.env, now, 'reconcile')
-  const rule = effectiveRule(conflict, () => planRule(local, snap.planId, 'pro', opts.env))
+  const conflict = markPlanConflict(local, next, snap.subscriptionId, snap.planId, opts.env, now, 'reconcile', snap.currentStart)
+  const rule = effectiveRule(conflict, () => planRule(local, snap.planId, 'pro', opts.env, snap.currentStart))
   if (local) constrainTier(local, next, rule)
   else if (rule.mode === 'trust') next.plan = rule.tier
+  if (local?.plan === 'pro' && next.plan === 'business' && local.upgradeIntent) next.interval = local.upgradeIntent.toInterval
   const planConflict = rule.mode !== 'trust'
-  if (local && rule.mode === 'reduceOnly' && paidAccessUntil(next) > paidAccessUntil(local)) {
+  if (local && rule.mode !== 'trust' && paidAccessUntil(next) > paidAccessUntil(local)) {
     if (next.planConflict === local.planConflict) {
       return { changed: false, next: local, from: local.status, to: local.status, planConflict, ...reportOf(local, local) }
     }

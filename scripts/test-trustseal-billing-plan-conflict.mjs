@@ -52,7 +52,13 @@ const S = (ms) => Math.round(ms / 1000)
 const UID = 'user_syn_pc'
 const SUB = 'sub_syn_PC'
 const ENV = { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_syn_pro_m', RAZORPAY_PLAN_PRO_YEARLY: 'plan_syn_pro_y', RAZORPAY_PLAN_BUSINESS_MONTHLY: 'plan_syn_bus_m', RAZORPAY_PLAN_BUSINESS_YEARLY: 'plan_syn_bus_y' }
-const CFG = { env: ENV }
+// CHANGED (renewal payment verification, 2026-12-22): an extension of an earned paid period is now
+// committed only with verified provider evidence. VERIFIED is a stub provider that confirms exactly the
+// claimed period (same subscription, configured plan, exact INR catalog price, captured payment linked to
+// that period's invoice). Scenarios that expect a renewal to apply pass it; without it (or with no
+// configured plan ids) the earned period is kept and a periodPending marker is recorded instead.
+const VERIFIED = async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_stub', paymentId: q.paymentId ?? 'pay_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } })
+const CFG = { env: ENV, verifyPeriodPayment: VERIFIED }
 const tier = (sub, now = NOW) => deriveEntitlement(sub, now).plan
 
 const paying = (plan, planId, over = {}) => ({
@@ -134,7 +140,10 @@ ok('pause: PAID_BILLING_PAUSED is true in this build', PAID_BILLING_PAUSED === t
   const s = store(biz())
   await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_x' })), UID, NOW, CFG)
   await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_bus_y' })), UID, NOW + DAY, CFG)
-  ok('valid evidence (another configured Business id) resolves too', rec(s).planConflict?.resolvedAt === NOW + DAY && rec(s).currentEnd === T + 50 * DAY && rec(s).razorpayPlanId === 'plan_syn_bus_y')
+  // CHANGED (renewal payment verification): the other Business id is the YEARLY plan of a monthly
+  // record; it still resolves the tier conflict, but the interval change is not verifiable, so the plan id
+  // and earned period are kept and the renewal is flagged (mismatch) instead of applied.
+  ok('valid evidence (another configured Business id) resolves too; its other-interval renewal is flagged, period kept', rec(s).planConflict?.resolvedAt === NOW + DAY && rec(s).currentEnd === T + 20 * DAY && rec(s).razorpayPlanId === 'plan_syn_bus_m' && rec(s).plan === 'business' && rec(s).periodPending?.reason === 'interval_mismatch')
   const s2 = store(biz())
   await reconcileAccount(s2, fetcher(renewed({ planId: 'plan_syn_x' })), UID, NOW, CFG)
   await reconcileAccount(s2, fetcher(renewed({ planId: 'plan_syn_pro_m' })), UID, NOW + DAY, CFG)
@@ -144,7 +153,8 @@ ok('pause: PAID_BILLING_PAUSED is true in this build', PAID_BILLING_PAUSED === t
   // pro_only: the Pro renewal applies, the tier is never raised, the conflict is visible until resolved.
   const s = store(pro())
   const o = await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_bus_m' })), UID, NOW, CFG)
-  ok('pro_only: Pro renewal applies, never Business, Pro id kept, reported + audited', rec(s).plan === 'pro' && rec(s).currentEnd === T + 50 * DAY && rec(s).razorpayPlanId === 'plan_syn_pro_m' && tier(rec(s), T + 40 * DAY) === 'pro'
+  // CHANGED (upgrade remediation, 2026-12-22): a Business id on a Pro record no longer extends the Pro period.
+  ok('pro_only: never Business, Pro period NOT extended, Pro id kept, reported + audited', rec(s).plan === 'pro' && rec(s).currentEnd === T + 20 * DAY && rec(s).razorpayPlanId === 'plan_syn_pro_m' && tier(rec(s), T + 19 * DAY) === 'pro' && tier(rec(s), T + 40 * DAY) === 'free'
     && o.conflictReport?.mode === 'pro_only' && o.conflictReport?.state === 'open' && audits(s).length === 1 && audits(s)[0].meta.mode === 'pro_only')
   await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_pro_m' })), UID, NOW + DAY, CFG)
   ok('pro_only: resolved by the stored Pro id', rec(s).planConflict?.resolvedAt === NOW + DAY && rec(s).plan === 'pro')
@@ -284,7 +294,7 @@ ok('pause: PAID_BILLING_PAUSED is true in this build', PAID_BILLING_PAUSED === t
   ok('static: both paths record conflicts (markPlanConflict ×2 call sites)', (wh.match(/= markPlanConflict\(/g) || []).length === 2)
   const cron = read('app/api/cron/billing-reconcile/route.ts')
   ok('static: cron is gated by isAuthorizedCron before any work', cron.indexOf('if (!isAuthorizedCron(req))') > -1 && cron.indexOf('if (!isAuthorizedCron(req))') < cron.indexOf('reconcileDue('))
-  ok('static: cron response carries counts only (no account list)', /NextResponse\.json\(\{ ok: true, scanned, healed, planConflicts \}\)/.test(cron))
+  ok('static: cron response carries counts only (no account list)', /NextResponse\.json\(\{ ok: true, scanned, healed, planConflicts, periodVerification \}\)/.test(cron)) // CHANGED: + periodVerification counts (aggregate only)
   const wr = read('app/api/trustseal/webhooks/razorpay/route.ts')
   ok('static: webhook public response unchanged (no conflict detail)', /return NextResponse\.json\(\{ ok: true, applied, status: nextStatus \}\)/.test(wr))
 }

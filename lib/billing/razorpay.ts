@@ -7,6 +7,8 @@
 // downgrades local state on a transient API failure.
 // ─────────────────────────────────────────────────────────────────
 import type { RazorpaySnapshot } from '@/lib/billing/webhook'
+import { evaluatePeriodPayment, selectPeriodPaymentId } from '@/lib/billing/period-payment'
+import type { PeriodQuery, PeriodCheck, PeriodInvoice, PeriodPaymentLookup } from '@/lib/billing/period-payment'
 
 const API_BASE = 'https://api.razorpay.com/v1'
 
@@ -14,7 +16,7 @@ const numToMs = (v: unknown): number | null => (typeof v === 'number' && Number.
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null)
 
 /** GET /subscriptions/:id → normalized snapshot, or null on missing config / non-OK / error. */
-export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise<RazorpaySnapshot | null> {
+export async function fetchSubscriptionSnapshot(subscriptionId: string, opts: { deadlineAt?: number } = {}): Promise<RazorpaySnapshot | null> {
   const keyId = process.env.RAZORPAY_KEY_ID
   const keySecret = process.env.RAZORPAY_KEY_SECRET
   if (!keyId || !keySecret || !subscriptionId) return null
@@ -22,9 +24,11 @@ export async function fetchSubscriptionSnapshot(subscriptionId: string): Promise
   const auth = Buffer.from(`${keyId}:${keySecret}`).toString('base64')
   let res: Response
   try {
+    if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return null
     res = await fetch(`${API_BASE}/subscriptions/${encodeURIComponent(subscriptionId)}`, {
       headers: { Authorization: `Basic ${auth}` },
       cache: 'no-store',
+      signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
     })
   } catch {
     return null // network error → fail-closed (caller skips, keeps local state)
@@ -141,4 +145,113 @@ export async function cancelSubscription(subscriptionId: string, atCycleEnd = tr
   } catch {
     return false
   }
+}
+
+// ── Renewal / upgrade payment evidence (2026-12-22; same endpoints and fields as the first-payment release) ──
+// READ-ONLY lookups used before an already-paid subscription's period is extended or its tier raised
+// (lib/billing/period-payment.ts). Documented endpoints and fields only (Razorpay API):
+//   GET /v1/invoices?subscription_id=…&count=… → { entity: 'collection', count, items: invoice[] }
+//       invoice: id, status, subscription_id, payment_id, amount_paid, currency, billing_start, billing_end
+//   GET /v1/payments/:id → payment: id, entity, status, captured, invoice_id, amount, currency, amount_refunded
+// Nothing here creates, captures, refunds or changes anything. Fail-closed: any error → null / 'error'.
+
+/** Bound of one Razorpay request (ms). */
+export const RAZORPAY_TIMEOUT_MS = 10_000
+function requestTimeout(deadlineAt?: number): number {
+  if (deadlineAt == null) return RAZORPAY_TIMEOUT_MS
+  return Math.max(1, Math.min(RAZORPAY_TIMEOUT_MS, deadlineAt - Date.now()))
+}
+
+/** Page size of the invoice lookup (Razorpay's documented maximum `count`). */
+export const INVOICE_LOOKUP_PAGE_SIZE = 100
+
+/** The invoices of a subscription (one page). null on any error / malformed response; 'incomplete' when the page is full. */
+export async function listSubscriptionInvoices(subscriptionId: string, opts: { deadlineAt?: number } = {}): Promise<PeriodInvoice[] | null | 'incomplete'> {
+  const auth = authHeader()
+  if (!auth || !subscriptionId) return null
+  if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return null
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/invoices?subscription_id=${encodeURIComponent(subscriptionId)}&count=${INVOICE_LOOKUP_PAGE_SIZE}`, {
+      headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
+    })
+  } catch {
+    return null
+  }
+  if (!res.ok) return null
+  let j: unknown
+  try { j = await res.json() } catch { return null }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null
+  const o = j as Record<string, unknown>
+  if (o.entity !== undefined && o.entity !== 'collection') return null
+  if (!Array.isArray(o.items) || o.items.length > INVOICE_LOOKUP_PAGE_SIZE) return null
+  if (o.count !== undefined && o.count !== o.items.length) return null
+  const items: PeriodInvoice[] = []
+  for (const it of o.items) {
+    if (!it || typeof it !== 'object' || Array.isArray(it)) return null
+    const r = it as Record<string, unknown>
+    const id = str(r.id)
+    if (!id) return null
+    if (r.entity !== undefined && r.entity !== 'invoice') return null
+    items.push({
+      id,
+      status: str(r.status),
+      subscriptionId: str(r.subscription_id),
+      paymentId: str(r.payment_id),
+      amountPaid: typeof r.amount_paid === 'number' && Number.isFinite(r.amount_paid) ? r.amount_paid : null,
+      currency: str(r.currency),
+      billingStart: numToMs(r.billing_start),
+      billingEnd: numToMs(r.billing_end),
+    })
+  }
+  return items.length === INVOICE_LOOKUP_PAGE_SIZE ? 'incomplete' : items
+}
+
+/** GET /v1/payments/:id → normalized payment, 'not_found' (404) or 'error'. */
+export async function fetchPaymentEntity(paymentId: string, opts: { deadlineAt?: number } = {}): Promise<PeriodPaymentLookup> {
+  const auth = authHeader()
+  if (!auth || !paymentId) return 'error'
+  if (opts.deadlineAt != null && opts.deadlineAt - Date.now() <= 0) return 'error'
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/payments/${encodeURIComponent(paymentId)}`, {
+      headers: { Authorization: auth }, cache: 'no-store', signal: AbortSignal.timeout(requestTimeout(opts.deadlineAt)),
+    })
+  } catch {
+    return 'error'
+  }
+  if (res.status === 404) return 'not_found'
+  if (!res.ok) return 'error'
+  let j: Record<string, unknown>
+  try { j = (await res.json()) as Record<string, unknown> } catch { return 'error' }
+  if (!j || typeof j !== 'object') return 'error'
+  const id = str(j.id)
+  if (!id) return 'error'
+  return {
+    id,
+    entity: str(j.entity),
+    status: str(j.status),
+    captured: typeof j.captured === 'boolean' ? j.captured : null,
+    invoiceId: str(j.invoice_id),
+    amount: typeof j.amount === 'number' && Number.isFinite(j.amount) ? j.amount : null,
+    currency: str(j.currency),
+    amountRefunded: typeof j.amount_refunded === 'number' && Number.isFinite(j.amount_refunded) ? j.amount_refunded : null,
+  }
+}
+
+/**
+ * Production PeriodVerifier (lib/billing/period-payment.ts): before an already-paid subscription's
+ * period is EXTENDED or its tier RAISED, Razorpay is asked — read-only — for the subscription
+ * (identity + plan), its invoices (the one of exactly the claimed billing period) and that invoice's
+ * payment; the PURE evaluatePeriodPayment decides. At most three GETs per call; any error → the
+ * claim stays unverified (the earned period is kept, nothing is extended).
+ */
+export async function verifyPeriodPaymentWithRazorpay(q: PeriodQuery): Promise<PeriodCheck> {
+  const o = q.deadlineAt != null ? { deadlineAt: q.deadlineAt } : {}
+  const snap = await fetchSubscriptionSnapshot(q.subscriptionId, o)
+  if (!snap) return evaluatePeriodPayment(q, null, null, null, Date.now())
+  const invoices = await listSubscriptionInvoices(q.subscriptionId, o)
+  const pid = selectPeriodPaymentId(q, invoices)
+  const payment = pid && Array.isArray(invoices) ? await fetchPaymentEntity(pid, o) : null
+  return evaluatePeriodPayment(q, snap, invoices, payment, Date.now())
 }

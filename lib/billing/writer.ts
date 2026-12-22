@@ -17,6 +17,22 @@ import { applyTransition, pendingSubscription, planConflictReport, openPlanConfl
 import type { NormalizedSubEvent, BillingOpts, PlanConflictReport } from './webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, planConflictAuditId } from './model.ts'
 import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
+import { gatePeriodPayment } from './period-payment.ts'
+import type { PeriodVerifier, PeriodOutcome } from './period-payment.ts'
+
+/**
+ * Renewal / upgrade payment verification (2026-12-22). A change that would extend an earned paid
+ * period, or raise Pro to Business at the cycle boundary, is committed only with verified provider
+ * evidence (same subscription, account, configured plan, exact INR catalog price, captured +
+ * unrefunded payment linked to that subscription's invoice for that period). Otherwise the paid
+ * period already earned is kept unchanged (never revoked) and an operator-visible periodPending
+ * marker is stored. No verifier ⇒ fail-closed (no extension).
+ */
+export interface PeriodVerifyOpts {
+  verifyPeriodPayment?: PeriodVerifier
+  now?: number
+}
+export interface PeriodVerificationReport { outcome: Exclude<PeriodOutcome, 'not_needed'>; kind?: 'renewal' | 'upgrade'; reason?: string }
 import type { DocumentStore } from '@/lib/store/adapter'
 
 /**
@@ -76,6 +92,8 @@ export interface ApplyResult {
   planConflict?: PlanConflictReport
   /** The write only recorded / resolved the plan conflict marker (no status, period, tier or plan change). */
   conflictOnly?: boolean
+  /** A period extension / upgrade claim was checked against provider payment evidence. */
+  periodVerification?: PeriodVerificationReport
 }
 
 /**
@@ -83,10 +101,22 @@ export interface ApplyResult {
  * persist only when state actually changed. No account (no notes.uid, no existing
  * doc) or a no-op (idempotent / out-of-order) returns applied=false.
  */
-export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent, opts: BillingOpts = {}): Promise<ApplyResult> {
+export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubEvent, opts: BillingOpts & PeriodVerifyOpts = {}): Promise<ApplyResult> {
   const uid = event.uid
   const current = uid ? (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null : null
-  const next = applyTransition(current, event, opts) // opts.paused defaults to PAID_BILLING_PAUSED
+  const candidate = applyTransition(current, event, opts) // opts.paused defaults to PAID_BILLING_PAUSED
+  // Renewal / upgrade payment verification: an extension or raise of an earned period needs verified
+  // payment evidence; otherwise the earned period is kept and a periodPending marker recorded.
+  let next = candidate
+  let periodVerification: PeriodVerificationReport | undefined
+  if (candidate && candidate !== current) {
+    const g = await gatePeriodPayment(current, candidate, {
+      verify: opts.verifyPeriodPayment, now: opts.now ?? Date.now(), eventId: event.eventId,
+      refs: { invoiceId: event.invoiceId, paymentId: event.paymentId }, env: opts.env, source: 'webhook',
+    })
+    next = g.next
+    if (g.outcome !== 'not_needed') periodVerification = { outcome: g.outcome, ...(g.kind ? { kind: g.kind } : {}), ...(g.reason ? { reason: g.reason } : {}) }
+  }
 
   if (!next) return { applied: false, previousStatus: current?.status ?? 'none', nextStatus: 'none' }
   if (current && next === current) {
@@ -106,7 +136,7 @@ export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubE
   const conflictOnly = !!current && next.planConflict !== current.planConflict && next.status === current.status
     && next.plan === current.plan && next.razorpayPlanId === current.razorpayPlanId && next.currentStart === current.currentStart
     && next.currentEnd === current.currentEnd && next.cancelAtCycleEnd === current.cancelAtCycleEnd
-  return { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status, ...(planConflict ? { planConflict } : {}), ...(conflictOnly ? { conflictOnly } : {}) }
+  return { applied: true, previousStatus: current?.status ?? 'none', nextStatus: next.status, ...(planConflict ? { planConflict } : {}), ...(conflictOnly ? { conflictOnly } : {}), ...(periodVerification ? { periodVerification } : {}) }
 }
 
 /**

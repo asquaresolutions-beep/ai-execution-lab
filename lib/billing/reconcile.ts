@@ -21,6 +21,9 @@ import { ensurePlanConflictAudit } from './writer.ts'
 import { SUBSCRIPTIONS } from './model.ts'
 import type { Subscription, SubscriptionStatus } from './model.ts'
 import type { DocumentStore } from '@/lib/store/adapter'
+import { gatePeriodPayment } from './period-payment.ts'
+import type { PeriodVerifier } from './period-payment.ts'
+import type { PeriodVerificationReport } from './writer.ts'
 
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
 export type SubscriptionFetcher = (subscriptionId: string) => Promise<RazorpaySnapshot | null>
@@ -35,7 +38,11 @@ export interface ReconcileOutcome {
   planConflict?: boolean // Release 1: Razorpay's plan id contradicted the stored tier (no tier change, no extension)
   conflictReport?: PlanConflictReport // the record's open (or just resolved) plan conflict
   conflictAuditPending?: boolean // its audit entry could not be written this run (the next run backfills it)
+  periodVerification?: PeriodVerificationReport // a period extension / upgrade was checked against payment evidence
 }
+
+/** Reconcile options: BillingOpts plus the renewal payment verifier (absent ⇒ fail-closed: no extension). */
+export type ReconcileOpts = BillingOpts & { verifyPeriodPayment?: PeriodVerifier }
 
 /** Reconcile one account's subscription against Razorpay. Fail-closed + idempotent. */
 export async function reconcileAccount(
@@ -43,7 +50,7 @@ export async function reconcileAccount(
   fetcher: SubscriptionFetcher,
   uid: string,
   now: number = Date.now(),
-  opts: BillingOpts = {}, // paused defaults to PAID_BILLING_PAUSED (Release 1 first-grant hold); env to process.env
+  opts: ReconcileOpts = {}, // paused defaults to PAID_BILLING_PAUSED (Release 1 first-grant hold); env to process.env
 ): Promise<ReconcileOutcome> {
   const local = (await store.get<Subscription>(SUBSCRIPTIONS, uid))?.data ?? null
   const from = local?.status ?? 'none'
@@ -63,8 +70,14 @@ export async function reconcileAccount(
   const pc = { ...(r.planConflict ? { planConflict: true } : {}), ...(r.conflictReport ? { conflictReport: r.conflictReport } : {}) }
   if (!r.changed || !r.next) return { uid, changed: false, healed: false, from: r.from, to: r.to, ...pc, ...(await conflictAudit(store, uid, local, now)) }
 
-  await store.set<Subscription>(SUBSCRIPTIONS, r.next.id, r.next)
-  return { uid, changed: true, healed: true, from: r.from, to: r.to, ...pc, ...(await conflictAudit(store, uid, r.next, now)) }
+  // Renewal / upgrade payment verification: never an extension or raise from a snapshot alone. Without
+  // verified evidence the earned period is kept (never revoked) and a periodPending marker stored.
+  const g = await gatePeriodPayment(local, r.next, { verify: opts.verifyPeriodPayment, now, env: opts.env, source: 'reconcile' })
+  const next = g.next
+  const held = g.outcome !== 'not_needed' && g.outcome !== 'verified'
+  const pv = g.outcome !== 'not_needed' ? { periodVerification: { outcome: g.outcome, ...(g.kind ? { kind: g.kind } : {}), ...(g.reason ? { reason: g.reason } : {}) } } : {}
+  await store.set<Subscription>(SUBSCRIPTIONS, next.id, next)
+  return { uid, changed: true, healed: !held, from: r.from, to: held ? next.status : r.to, ...pc, ...pv, ...(await conflictAudit(store, uid, next, now)) }
 }
 
 // The conflict's audit entry, after the record is stored (also backfills one written by an
@@ -92,7 +105,7 @@ const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', '
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number; paused?: boolean; env?: Record<string, string | undefined> } = {},
+  opts: { now?: number; limit?: number; paused?: boolean; env?: Record<string, string | undefined>; verifyPeriodPayment?: PeriodVerifier } = {},
 ): Promise<ReconcileSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 100
@@ -108,7 +121,8 @@ export async function reconcileDue(
     for (const row of rows) {
       if (seen.has(row.id)) continue
       seen.add(row.id)
-      const fwd: BillingOpts = {}
+      const fwd: ReconcileOpts = {}
+      if (opts.verifyPeriodPayment) fwd.verifyPeriodPayment = opts.verifyPeriodPayment
       if (opts.paused !== undefined) fwd.paused = opts.paused
       if (opts.env !== undefined) fwd.env = opts.env
       outcomes.push(await reconcileAccount(store, fetcher, row.id, now, fwd))

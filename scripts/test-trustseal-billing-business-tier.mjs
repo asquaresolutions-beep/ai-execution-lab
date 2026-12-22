@@ -55,7 +55,13 @@ const UID = 'user_syn_biz'
 const SUB = 'sub_syn_B'
 // Fake configuration (never real ids): the plan ids each tier is configured with.
 const ENV = { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_syn_pro_m', RAZORPAY_PLAN_PRO_YEARLY: 'plan_syn_pro_y', RAZORPAY_PLAN_BUSINESS_MONTHLY: 'plan_syn_bus_m', RAZORPAY_PLAN_BUSINESS_YEARLY: 'plan_syn_bus_y' }
-const CFG = { env: ENV }            // paused stays PAID_BILLING_PAUSED (true): production mode
+// CHANGED (renewal payment verification, 2026-12-22): an extension of an earned paid period is now
+// committed only with verified provider evidence. VERIFIED is a stub provider that confirms exactly the
+// claimed period (same subscription, configured plan, exact INR catalog price, captured payment linked to
+// that period's invoice). Scenarios that expect a renewal to apply pass it; without it (or with no
+// configured plan ids) the earned period is kept and a periodPending marker is recorded instead.
+const VERIFIED = async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_stub', paymentId: q.paymentId ?? 'pay_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } })
+const CFG = { env: ENV, verifyPeriodPayment: VERIFIED } // paused stays PAID_BILLING_PAUSED (true): production mode
 const UNCONFIGURED = { env: {} }    // no plan ids configured at all
 const tier = (sub, now = NOW) => deriveEntitlement(sub, now).plan
 
@@ -109,18 +115,23 @@ for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURE
   const s = store(biz())
   const r = await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_ren_' + label.length), o)
   const d = rec(s)
-  ok(`webhook renewal (${label}): Business kept, period extended`, r.applied && d.plan === 'business' && d.currentEnd === T + 50 * DAY && tier(d, T + 40 * DAY) === 'business')
+  // CHANGED (renewal payment verification): with no plan ids configured there is no catalog identity to
+  // verify the renewal against, so the earned period is kept (not revoked) and the renewal is pending.
+  if (o === CFG) ok(`webhook renewal (${label}): Business kept, period extended (verified)`, r.applied && d.plan === 'business' && d.currentEnd === T + 50 * DAY && tier(d, T + 40 * DAY) === 'business' && d.lastPeriodVerified?.periodEnd === T + 50 * DAY && r.periodVerification?.outcome === 'verified')
+  else ok(`webhook renewal (${label}): Business kept, earned period kept, NOT extended, renewal flagged`, d.plan === 'business' && d.currentEnd === T + 20 * DAY && tier(d, T + 19 * DAY) === 'business' && d.periodPending?.reason === 'plan_not_configured' && r.periodVerification?.outcome === 'mismatch')
 }
 // ── 5. Business reconciliation repair (a missed renewal healed from the snapshot) ──────────────────
 for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURED]]) {
   const s = store(biz())
   const out = await reconcileAccount(s, fetcher(renewed()), UID, NOW, o)
   const d = rec(s)
-  ok(`reconcile repair (${label}): healed and STILL Business (was downgraded to Pro)`, out.healed && d.plan === 'business' && d.currentEnd === T + 50 * DAY && tier(d, T + 40 * DAY) === 'business' && !out.planConflict)
+  // CHANGED (renewal payment verification): unconfigured → kept + flagged (see above).
+  if (o === CFG) ok(`reconcile repair (${label}): healed and STILL Business (was downgraded to Pro)`, out.healed && d.plan === 'business' && d.currentEnd === T + 50 * DAY && tier(d, T + 40 * DAY) === 'business' && !out.planConflict)
+  else ok(`reconcile repair (${label}): not healed, STILL Business, earned period kept, flagged`, !out.healed && d.plan === 'business' && d.currentEnd === T + 20 * DAY && d.periodPending?.state === 'mismatch' && out.periodVerification?.outcome === 'mismatch')
 }
 {
   const s = store(biz())
-  const sweep = await reconcileDue(s, fetcher(renewed()), { now: NOW, limit: 50, env: ENV })
+  const sweep = await reconcileDue(s, fetcher(renewed()), { now: NOW, limit: 50, env: ENV, verifyPeriodPayment: VERIFIED }) // CHANGED: + verifier
   ok('reconcileDue sweep repair: Business kept', sweep.healed === 1 && rec(s).plan === 'business' && rec(s).currentEnd === T + 50 * DAY)
   const pure = reconcileSubscription(biz(), renewed(), NOW, CFG)
   ok('pure reconcile: the heal never writes plan pro onto a Business record', pure.changed && pure.next.plan === 'business')
@@ -165,15 +176,24 @@ for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURE
 for (const [label, o] of [['configured', CFG], ['no ids configured', UNCONFIGURED]]) {
   const s = store(pro())
   await applyAndUpsert(s, evt('subscription.charged', 'evt_syn_pren' + label.length, { planId: 'plan_syn_pro_m' }), o)
-  ok(`Pro webhook renewal (${label}): Pro, period extended`, rec(s).plan === 'pro' && rec(s).currentEnd === T + 50 * DAY && tier(rec(s), T + 40 * DAY) === 'pro')
   const s2 = store(pro())
   const out = await reconcileAccount(s2, fetcher(renewed({ planId: 'plan_syn_pro_m' })), UID, NOW, o)
-  ok(`Pro reconcile renewal (${label}): Pro, period extended`, out.healed && rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 50 * DAY && !out.planConflict)
+  if (o === CFG) {
+    ok(`Pro webhook renewal (${label}): Pro, period extended`, rec(s).plan === 'pro' && rec(s).currentEnd === T + 50 * DAY && tier(rec(s), T + 40 * DAY) === 'pro')
+    ok(`Pro reconcile renewal (${label}): Pro, period extended`, out.healed && rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 50 * DAY && !out.planConflict)
+  } else {
+    // CHANGED (renewal payment verification): unconfigured → earned Pro period kept, not extended, flagged.
+    ok(`Pro webhook renewal (${label}): Pro, earned period kept, NOT extended, flagged`, rec(s).plan === 'pro' && rec(s).currentEnd === T + 20 * DAY && tier(rec(s), T + 19 * DAY) === 'pro' && rec(s).periodPending?.kind === 'renewal')
+    ok(`Pro reconcile renewal (${label}): Pro, earned period kept, NOT extended, flagged`, !out.healed && rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 20 * DAY && !out.planConflict && rec(s2).periodPending?.kind === 'renewal')
+  }
 }
 {
   const s = store(pro())
   await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_pro_y' })), UID, NOW, CFG)
-  ok('Pro moved to the other configured Pro id: renewal applies, id refreshed, still Pro', rec(s).plan === 'pro' && rec(s).razorpayPlanId === 'plan_syn_pro_y' && rec(s).currentEnd === T + 50 * DAY)
+  // CHANGED (renewal payment verification): the other Pro id is the YEARLY plan while the record is
+  // monthly; an interval change is not verifiable from the event, so the earned period, plan id and
+  // tier are kept and the claim is flagged (mismatch) instead of renewing on the other id.
+  ok('Pro moved to the other configured Pro id (other interval): still Pro, plan id + earned period kept, flagged', rec(s).plan === 'pro' && rec(s).razorpayPlanId === 'plan_syn_pro_m' && rec(s).currentEnd === T + 20 * DAY && rec(s).periodPending?.state === 'mismatch' && rec(s).periodPending?.reason === 'interval_mismatch')
   const legacyNoId = pro({ razorpayPlanId: null })
   const s2 = store(legacyNoId)
   await reconcileAccount(s2, fetcher(renewed({ planId: 'plan_syn_unlisted' })), UID, NOW, UNCONFIGURED)
@@ -237,13 +257,16 @@ for (const [who, mk, ent] of [['Business', biz, 'business'], ['Pro', pro, 'pro']
   const s = store(pro())
   const out = await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_bus_m' })), UID, NOW, CFG)
   const d = rec(s)
-  ok('stored Pro, snapshot on a Business id: stays Pro (never raised), renewal applies, Pro id kept, conflict reported', out.healed && d.plan === 'pro' && tier(d, T + 40 * DAY) === 'pro' && d.currentEnd === T + 50 * DAY && d.razorpayPlanId === 'plan_syn_pro_m' && out.planConflict === true)
+  // CHANGED (upgrade remediation, 2026-12-22): a Business plan id on a Pro record no longer extends the
+  // Pro period either (pro_only now keeps the period like reduce_only): only the conflict is recorded.
+  ok('stored Pro, snapshot on a Business id: stays Pro (never raised), period NOT extended, Pro id kept, conflict reported', d.plan === 'pro' && tier(d, T + 19 * DAY) === 'pro' && d.currentEnd === T + 20 * DAY && d.razorpayPlanId === 'plan_syn_pro_m' && out.planConflict === true && !d.periodPending)
   const again = await reconcileAccount(s, fetcher(renewed({ planId: 'plan_syn_bus_m' })), UID, NOW + DAY, CFG)
   ok('… the conflict stays visible on the next run (no write, still reported)', again.changed === false && again.planConflict === true && again.conflictReport?.state === 'open' && again.conflictReport?.changedNow === false && rec(s).plan === 'pro')
   ok('… recorded as a pro_only conflict (Release 1 never raises; Phase 1 reads the same marker)', rec(s).planConflict?.mode === 'pro_only' && rec(s).planConflict?.seenTier === 'business' && rec(s).planConflict?.storedTier === 'pro')
   const s2 = store(pro())
   await applyAndUpsert(s2, evt('subscription.charged', 'evt_syn_pb', { planId: 'plan_syn_bus_m' }), CFG)
-  ok('stored Pro, webhook charge on a Business id: Pro renewal, never Business', rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 50 * DAY && tier(rec(s2), T + 40 * DAY) === 'pro')
+  // CHANGED (upgrade remediation): never Business, and no longer a Pro extension either.
+  ok('stored Pro, webhook charge on a Business id: never Business, Pro period NOT extended', rec(s2).plan === 'pro' && rec(s2).currentEnd === T + 20 * DAY && tier(rec(s2), T + 19 * DAY) === 'pro' && tier(rec(s2), T + 40 * DAY) === 'free')
 }
 {
   // The upgrade route's flow: local write sets Business + the Business id, then Razorpay events follow.

@@ -40,6 +40,19 @@ function razorpay() {
     calls.push(`${method} ${u.pathname}`)
     if (u.hostname !== 'api.razorpay.com') throw new Error('unexpected host')
     if (method !== 'GET') throw new Error('a write to Razorpay is never allowed here')
+    // CHANGED 2026-12-22 (renewal payment verification): the synthetic Razorpay also answers the two
+    // documented read endpoints the renewal check uses: the subscription's invoice for its CURRENT cycle
+    // (billing_start / billing_end, paid at the catalog price of its plan) and that invoice's captured payment.
+    if (u.pathname === '/v1/invoices') {
+      const s = subs.get(u.searchParams.get('subscription_id'))
+      const items = s ? [{ id: `inv_rz_${s.id}_${s.current_start}`, entity: 'invoice', subscription_id: s.id, status: 'paid', payment_id: `pay_rz_${s.id}_${s.current_start}`, amount_paid: PRICE[s.plan_id], currency: 'INR', billing_start: s.current_start, billing_end: s.current_end }] : []
+      return Response.json({ entity: 'collection', count: items.length, items })
+    }
+    const pm = u.pathname.match(/^\/v1\/payments\/pay_rz_(.+)_(\d+)$/)
+    if (pm) {
+      const s = subs.get(pm[1])
+      return s ? Response.json({ id: `pay_rz_${s.id}_${pm[2]}`, entity: 'payment', status: 'captured', captured: true, invoice_id: `inv_rz_${s.id}_${pm[2]}`, amount: PRICE[s.plan_id], currency: 'INR', amount_refunded: 0 }) : new Response('{}', { status: 404 })
+    }
     const m = u.pathname.match(/^\/v1\/subscriptions\/([^/]+)$/)
     const r = m && subs.get(m[1])
     return r ? Response.json(r) : new Response('{}', { status: 404 })
@@ -51,7 +64,11 @@ const businessRecord = (over = {}) => ({
   razorpaySubscriptionId: SID, razorpayPlanId: 'plan_syn_biz_m', currentStart: NOW - 10 * DAY, currentEnd: NOW + 20 * DAY,
   cancelAtCycleEnd: false, scheduledChange: null, lastEventId: 'evt_syn_r0', lastEventAt: NOW - 10 * DAY, updatedAt: NOW - 10 * DAY, ...over,
 })
-const rzSub = (planId, over = {}) => ({ id: SID, entity: 'subscription', plan_id: planId, status: 'active', paid_count: 2, notes: { uid: UID }, current_start: sec(NOW - 10 * DAY), current_end: sec(NOW + 50 * DAY), cancel_at_cycle_end: false, ...over })
+const PRICE = { plan_syn_pro_m: 49900, plan_syn_biz_m: 199900 }
+// CHANGED 2026-12-22 (renewal payment verification): the synthetic subscription is on its NEXT cycle
+// (it starts where the stored period ends, 30 days), a renewal the provider can evidence; the old cycle
+// (stored start, 60-day end) would now be held as unverifiable.
+const rzSub = (planId, over = {}) => ({ id: SID, entity: 'subscription', plan_id: planId, status: 'active', paid_count: 2, notes: { uid: UID }, current_start: sec(NOW + 20 * DAY), current_end: sec(NOW + 50 * DAY), cancel_at_cycle_end: false, ...over })
 async function freshStore(record) {
   const s = new MemoryStore(); setStore(s)
   if (record) await s.set(SUBSCRIPTIONS, UID, record)
@@ -85,7 +102,8 @@ test('cron: an earned Business record on a Pro id is NOT downgraded; counted, wa
   const s = await freshStore(businessRecord())
   const rz = razorpay(); rz.subs.set(SID, rzSub('plan_syn_pro_m'))
   const r1 = await runCron()
-  assert.deepEqual(r1.body, { ok: true, scanned: 1, healed: 1, planConflicts: { open: 1, detected: 1, resolved: 0, auditPending: 0 } })
+  // CHANGED 2026-12-22: the response also carries the aggregate period-verification counts (counts only)
+  assert.deepEqual(r1.body, { ok: true, scanned: 1, healed: 1, planConflicts: { open: 1, detected: 1, resolved: 0, auditPending: 0 }, periodVerification: { verified: 0, pending: 0, mismatch: 0, exhausted: 0 } })
   assert.ok(!r1.text.includes(UID) && !r1.text.includes(EMAIL), 'the response carries counts only')
   const d = await rec(s)
   assert.equal(d.plan, 'business'); assert.equal(d.currentEnd, NOW + 20 * DAY); assert.equal(d.planConflict.mode, 'reduce_only')

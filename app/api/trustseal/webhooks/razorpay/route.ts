@@ -12,13 +12,17 @@
 //   • unsupported events → ACK 200 with NO mutation
 //   • replayed (already-processed) events → ACK 200 no-op
 //
-// Writes happen ONLY via lib/billing/writer.ts. No Razorpay API calls here.
+// Writes happen ONLY via lib/billing/writer.ts. The only Razorpay API calls are the READ-ONLY
+// renewal / upgrade payment verification (verifyPeriodPaymentWithRazorpay: subscription, invoices,
+// payment) made when an event would extend an earned paid period; without verified evidence the
+// earned period is kept and the event is a review item.
 // ─────────────────────────────────────────────────────────────────
 import { NextResponse } from 'next/server'
 import { createHash } from 'node:crypto'
 import { getStore } from '@/lib/store/adapter'
 import { verifyRazorpaySignature, parseRazorpayEvent, auditActionFor } from '@/lib/billing/webhook'
 import { persistEventOnce, applyAndUpsert, markProcessed } from '@/lib/billing/writer'
+import { verifyPeriodPaymentWithRazorpay } from '@/lib/billing/razorpay'
 import { audit } from '@/lib/ai/audit'
 import { reportError } from '@/lib/observability/errors'
 
@@ -61,7 +65,7 @@ export async function POST(req: Request) {
     const { firstSeen } = await persistEventOnce(store, event, digest)
     if (!firstSeen) return NextResponse.json({ ok: true, duplicate: true }) // replay → no-op
 
-    const { applied, previousStatus, nextStatus, planConflict, conflictOnly } = await applyAndUpsert(store, event)
+    const { applied, previousStatus, nextStatus, planConflict, conflictOnly, periodVerification } = await applyAndUpsert(store, event, { verifyPeriodPayment: verifyPeriodPaymentWithRazorpay })
     // Business-tier protection: a newly recorded plan conflict is a review item for an authorized
     // operator (error_reports + server log; internal ids and tiers only). The public response is unchanged.
     const conflictReview = planConflict?.state === 'open'
@@ -71,11 +75,21 @@ export async function POST(req: Request) {
         meta: { reason: 'plan_conflict', eventId: event.eventId, subject: event.uid, mode: planConflict.mode, storedTier: planConflict.storedTier, seenTier: planConflict.seenTier, detectedAt: planConflict.detectedAt },
       })
     }
-    await markProcessed(store, event.eventId, (applied ? `applied:${nextStatus}` : 'noop') + (conflictReview ? ';review=plan_conflict' : ''))
+    // Renewal / upgrade payment verification: an unverified extension is a review item (internal ids,
+    // kind and reason only; never customer, payment amounts or secrets). The earned period was kept.
+    const periodReview = !!periodVerification && periodVerification.outcome !== 'verified'
+    if (periodReview) {
+      await reportError('webhook.razorpay.review', new Error('period unverified: paid period not extended without verified payment evidence (earned period kept; owner review)'), {
+        severity: 'warning',
+        meta: { reason: 'period_unverified', eventId: event.eventId, subject: event.uid, outcome: periodVerification.outcome, kind: periodVerification.kind ?? null, detail: periodVerification.reason ?? null },
+      })
+    }
+    await markProcessed(store, event.eventId, (applied ? `applied:${nextStatus}` : 'noop') + (conflictReview ? ';review=plan_conflict' : '') + (periodReview ? ';review=period_unverified' : ''))
 
     // A write that only recorded the plan conflict is not a status transition (its own audit entry is
     // billing.plan_conflict), so no billing.renew / activate entry is written for it.
-    if (applied && nextStatus !== 'none' && !conflictOnly) {
+    // An unverified extension (earned period kept, marker only) is not a renewal either.
+    if (applied && nextStatus !== 'none' && !conflictOnly && !(periodReview && previousStatus === nextStatus)) {
       const action = auditActionFor(previousStatus, nextStatus)
       if (action) {
         await audit({

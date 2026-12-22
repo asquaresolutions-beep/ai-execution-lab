@@ -1,0 +1,430 @@
+// ─────────────────────────────────────────────────────────────────
+// lib/billing/period-payment.ts  (TrustSeal billing — renewal + upgrade payment verification, 2026-12-22)
+// The SAME file ships on Release 1 and on the first-payment release (Phase 1).
+//
+// A paid period is only EXTENDED, and a tier only RAISED, on PROVIDER-VERIFIED payment evidence for
+// exactly that period. A webhook payload or a subscription snapshot is never proof of payment: its
+// plan id, status, amount and period only say what Razorpay claims. Before such a claim is applied to
+// an already-paid record, Razorpay is asked (read-only) for:
+//   1. the subscription itself — same id, this account (notes.uid), the claimed plan id;
+//   2. its invoices — the one for EXACTLY the claimed billing period, naming this subscription,
+//      paid, in INR, at exactly the catalog price of the claimed tier + interval (plans.ts);
+//   3. that invoice's payment — linked both ways, captured, INR, the same amount, refund state
+//      known and zero.
+// An upgrade (Pro → Business) additionally needs a recorded upgrade intent for this subscription and
+// account, the configured Business plan id, and a period that starts at (never before) the next
+// billing-cycle boundary: the paid Pro period is never shortened or replaced.
+//
+// Fail-closed and never punitive: when the evidence is not (yet) available or contradicts the claim,
+// the record KEEPS what it already earned (tier, plan id, paid period, scheduled cancel; a status is
+// never raised), gains no extension, and carries a durable operator-visible marker (periodPending).
+// An existing paid period is never shortened or revoked here.
+//
+// PURE except gatePeriodPayment (the one async step: the injected, read-only verifier).
+// ─────────────────────────────────────────────────────────────────
+import type { Subscription, SubscriptionStatus, BillingInterval, BillingPlan, PeriodEvidence, PeriodPending, UpgradeIntent } from './model.ts'
+import { PLAN_OPTIONS, planOption } from './plans.ts'
+
+/** Clock skew accepted between the event / snapshot, the invoice's billing period and the record. */
+export const PERIOD_TOLERANCE_MS = 5 * 60 * 1000
+/** Longest billing period accepted per interval (a claim outside this is not a valid service period). */
+export const MAX_PERIOD_MS: Record<BillingInterval, number> = { monthly: 32 * 24 * 60 * 60 * 1000, yearly: 367 * 24 * 60 * 60 * 1000 }
+/** Provider checks per claimed period before it is left for manual review (no further calls). */
+export const PERIOD_MAX_ATTEMPTS = 24
+
+export type PaidTier = Exclude<BillingPlan, 'free'>
+
+// ── Provider facts (lib/billing/razorpay.ts produces them; structural, release-independent) ──
+export interface PeriodInvoice {
+  id: string
+  status: string | null
+  subscriptionId: string | null
+  paymentId: string | null
+  amountPaid: number | null
+  currency: string | null
+  /** Razorpay invoice billing_start / billing_end (ms) — the service period the invoice charges. */
+  billingStart?: number | null
+  billingEnd?: number | null
+}
+export interface PeriodPaymentFacts {
+  id: string
+  entity: string | null
+  status: string | null
+  captured: boolean | null
+  invoiceId: string | null
+  amount: number | null
+  currency: string | null
+  amountRefunded: number | null
+}
+export type PeriodPaymentLookup = PeriodPaymentFacts | 'not_found' | 'error'
+export interface PeriodSnapshot { subscriptionId: string; uid: string | null; planId: string | null }
+
+export interface PeriodQuery {
+  kind: 'renewal' | 'upgrade'
+  subscriptionId: string
+  uid: string
+  /** The plan id the claimed period is charged on (renewal: the record's; upgrade: the intent's Business id). */
+  razorpayPlanId: string
+  tier: PaidTier
+  interval: BillingInterval
+  /** Catalog price (paise) of tier + interval: the period's invoice and payment must equal it. */
+  expectedAmountPaise: number
+  periodStart: number
+  periodEnd: number
+  /** Webhook references (never trusted alone: they must match the provider's listing). */
+  invoiceId?: string | null
+  paymentId?: string | null
+  /** Server-ms deadline for the provider calls (reconcile run budget). */
+  deadlineAt?: number
+}
+
+export type PeriodCheck =
+  | { status: 'verified'; evidence: PeriodEvidence }
+  | { status: 'mismatch'; reason: string }
+  | { status: 'unavailable'; reason: string }
+
+/** Port: verify a claimed period's payment with the provider (read-only). A throw = unavailable. */
+export type PeriodVerifier = (q: PeriodQuery) => Promise<PeriodCheck>
+
+const isPaidTier = (p: unknown): p is PaidTier => p === 'pro' || p === 'business'
+const near = (a: number | null | undefined, b: number) => typeof a === 'number' && Math.abs(a - b) <= PERIOD_TOLERANCE_MS
+const VOID_INVOICE = new Set(['cancelled', 'expired', 'deleted'])
+const DEAD_PAYMENT = new Set(['failed', 'refunded'])
+
+/** PURE: the tier + interval a plan id is CONFIGURED for (exact env match; null = unknown / contradictory). */
+export function configuredPlanIdentity(
+  planId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): { tier: PaidTier; interval: BillingInterval } | null {
+  if (!planId) return null
+  const hits = PLAN_OPTIONS.filter((p) => !!env[p.envVar] && env[p.envVar] === planId)
+  if (hits.length !== 1) return null // unknown, or configured for two options (never guess)
+  return { tier: hits[0].tier, interval: hits[0].interval }
+}
+
+/**
+ * PURE: has `current` EARNED a paid period on subscription `S` — a paid tier with a period on that
+ * subscription, past 'created', not held (PAY-1) and not awaiting first-payment verification? Only
+ * such a record has a period to extend; a first paid grant is the first-payment gate's / pause's job.
+ */
+export function earnedPeriodOn(current: Subscription | null | undefined, S: string | null | undefined): boolean {
+  return !!current && !!S && isPaidTier(current.plan) && current.razorpaySubscriptionId === S
+    && current.status !== 'created' && current.status !== 'none' && typeof current.currentEnd === 'number'
+    && current.paymentHold?.subscriptionId !== S && current.firstPaymentPending?.subscriptionId !== S
+}
+
+/** PURE: the recorded upgrade intent of `current` for subscription `S` and plan id `planId`, or null. */
+export function upgradeIntentFor(current: Subscription | null | undefined, S: string, planId: string | null | undefined): UpgradeIntent | null {
+  const i = current?.upgradeIntent
+  if (!current || !i || !planId) return null
+  if (i.subscriptionId !== S || current.razorpaySubscriptionId !== S) return null
+  if (i.accountId !== current.accountId || i.toTier !== 'business' || i.toPlanId !== planId) return null
+  return i
+}
+
+/**
+ * PURE: does a period starting at `periodStart` begin at (never before) the next billing-cycle
+ * boundary of `current` for its upgrade intent? The paid period stays as it is: the new tier starts
+ * only after both the stored period and the intent's effective boundary.
+ */
+export function atUpgradeBoundary(current: Subscription, intent: UpgradeIntent, periodStart: number | null | undefined): boolean {
+  if (typeof periodStart !== 'number' || typeof current.currentEnd !== 'number') return false
+  return periodStart >= Math.max(current.currentEnd, intent.effectiveAt) - PERIOD_TOLERANCE_MS
+}
+
+/** Port: the configured identity of a plan id (Phase 1 passes its plan resolver; default: the env ids). */
+export type PlanIdentify = (planId: string) => { tier: PaidTier; interval: BillingInterval } | null
+
+export interface PeriodClaim {
+  kind: 'renewal' | 'upgrade'
+  subscriptionId: string
+  /** null → the claim cannot be verified (no catalog price / plan identity / intent): fail closed. */
+  query: PeriodQuery | null
+  /** Why the claim cannot be verified (query null), or why it is invalid on its face. */
+  invalid?: string
+}
+
+/**
+ * PURE: does `next` (computed from `current` by the webhook / reconcile state machine) CLAIM a paid
+ * extension or a higher tier of the subscription `current` already earned? Returns null when it
+ * claims neither (a first grant, an adoption, a status-only or reducing change are other gates).
+ */
+export function periodClaim(
+  current: Subscription | null | undefined,
+  next: Subscription | null | undefined,
+  ctx: { env?: Record<string, string | undefined>; identify?: PlanIdentify; refs?: { invoiceId?: string | null; paymentId?: string | null } } = {},
+): PeriodClaim | null {
+  const ident = (planId: string | null | undefined): { tier: PaidTier; interval: BillingInterval } | null => {
+    if (!planId) return null
+    const id = ctx.identify ? ctx.identify(planId) : configuredPlanIdentity(planId, ctx.env)
+    return id && isPaidTier(id.tier) && (id.interval === 'monthly' || id.interval === 'yearly') ? id : null
+  }
+  if (!current || !next) return null
+  const S = current.razorpaySubscriptionId
+  if (!S || next.razorpaySubscriptionId !== S || !earnedPeriodOn(current, S)) return null
+  if (!isPaidTier(next.plan)) return null
+  const raise = current.plan === 'pro' && next.plan === 'business'
+  const extendsPeriod = typeof next.currentEnd === 'number' && next.currentEnd > (current.currentEnd as number)
+  if (!raise && !extendsPeriod) return null
+  const kind = raise ? 'upgrade' : 'renewal'
+  const fail = (invalid: string): PeriodClaim => ({ kind, subscriptionId: S, query: null, invalid })
+  if (next.plan !== current.plan && !raise) return fail('tier_change_without_evidence')
+  const start = next.currentStart, end = next.currentEnd
+  if (typeof start !== 'number' || typeof end !== 'number' || end <= start) return fail('period_invalid')
+  // a claimed period is a NEW cycle: it starts after the stored period started (never a replay or a
+  // backdate of a period already paid for). A renewal may restart the cycle before the stored end (a
+  // halt / past-due recovery); its invoice must still cover exactly that period. An upgrade must also
+  // start at the cycle boundary (below).
+  if (typeof current.currentStart === 'number' && start <= current.currentStart + PERIOD_TOLERANCE_MS) return fail('period_overlaps_paid_period')
+  const planId = next.razorpayPlanId
+  let tier: PaidTier, interval: BillingInterval
+  if (raise) {
+    const intent = upgradeIntentFor(current, S, planId)
+    if (!intent) return fail('upgrade_without_intent')
+    if (!atUpgradeBoundary(current, intent, start)) return fail('upgrade_before_cycle_boundary')
+    tier = 'business'; interval = intent.toInterval
+  } else {
+    tier = next.plan
+    const id = ident(planId)
+    if (!id) return fail('plan_not_configured')
+    if (id.tier !== tier) return fail('plan_tier_mismatch')
+    // a renewal keeps the earned interval: an interval change (another plan of the tier) is a plan
+    // change without recorded evidence, never inferred from a plan id (same on both releases)
+    if (current.interval != null && id.interval !== current.interval) return fail('interval_mismatch')
+    interval = id.interval
+  }
+  const id = ident(planId)
+  if (!planId || !id || id.tier !== tier || id.interval !== interval) return fail('plan_not_configured')
+  if (next.interval != null && next.interval !== interval) return fail('interval_mismatch')
+  if (end - start > MAX_PERIOD_MS[interval] + PERIOD_TOLERANCE_MS) return fail('period_too_long')
+  const opt = planOption(interval, tier)
+  if (!opt) return fail('no_catalog_price')
+  return {
+    kind, subscriptionId: S,
+    query: {
+      kind, subscriptionId: S, uid: current.accountId, razorpayPlanId: planId, tier, interval, expectedAmountPaise: opt.amountPaise,
+      periodStart: start, periodEnd: end, invoiceId: ctx.refs?.invoiceId ?? null, paymentId: ctx.refs?.paymentId ?? null,
+    },
+  }
+}
+
+/** PURE: the invoice of EXACTLY the claimed period (webhook references must be consistent with it). */
+function selectPeriodInvoice(q: PeriodQuery, invoices: PeriodInvoice[]): { invoice: PeriodInvoice } | PeriodCheck {
+  const own = invoices.filter((i) => i.subscriptionId === q.subscriptionId)
+  if (q.invoiceId && !own.some((i) => i.id === q.invoiceId)) return { status: 'unavailable', reason: 'invoice_not_found' }
+  if (q.paymentId && !own.some((i) => i.paymentId === q.paymentId)) return { status: 'unavailable', reason: 'payment_not_linked_to_subscription' }
+  const forPeriod = own.filter((i) => near(i.billingStart, q.periodStart) && near(i.billingEnd, q.periodEnd))
+  if (q.invoiceId) {
+    const ref = own.find((i) => i.id === q.invoiceId) as PeriodInvoice
+    if (ref.billingStart == null || ref.billingEnd == null) return { status: 'unavailable', reason: 'invoice_period_missing' }
+    if (!forPeriod.includes(ref)) return { status: 'mismatch', reason: 'invoice_period' }
+    return { invoice: ref }
+  }
+  if (forPeriod.length === 0) {
+    return own.some((i) => i.billingStart == null || i.billingEnd == null) ? { status: 'unavailable', reason: 'invoice_period_missing' } : { status: 'unavailable', reason: 'invoice_missing_for_period' }
+  }
+  const paid = forPeriod.filter((i) => i.status === 'paid')
+  if (paid.length > 1) return { status: 'unavailable', reason: 'invoice_period_ambiguous' }
+  if (paid.length === 1) return { invoice: paid[0] }
+  return { invoice: forPeriod[0] }
+}
+
+/** PURE: the payment id to fetch for a query (the period invoice's own payment), or null. */
+export function selectPeriodPaymentId(q: PeriodQuery, invoices: PeriodInvoice[] | null | 'incomplete'): string | null {
+  if (!Array.isArray(invoices)) return null
+  const sel = selectPeriodInvoice(q, invoices)
+  return 'invoice' in sel ? sel.invoice.paymentId : null
+}
+
+/** PURE: decide a claimed period's payment from provider facts. */
+export function evaluatePeriodPayment(
+  q: PeriodQuery,
+  snap: PeriodSnapshot | null,
+  invoices: PeriodInvoice[] | null | 'incomplete',
+  payment: PeriodPaymentLookup | null,
+  now: number,
+): PeriodCheck {
+  if (!snap) return { status: 'unavailable', reason: 'subscription_unreadable' }
+  if (snap.subscriptionId !== q.subscriptionId) return { status: 'mismatch', reason: 'subscription_id' }
+  if (snap.uid == null) return { status: 'unavailable', reason: 'account_unconfirmed' }
+  if (snap.uid !== q.uid) return { status: 'mismatch', reason: 'account' }
+  if (snap.planId !== q.razorpayPlanId) return { status: 'mismatch', reason: 'plan' }
+  if (invoices === null) return { status: 'unavailable', reason: 'invoice_lookup_failed' }
+  if (invoices === 'incomplete') return { status: 'unavailable', reason: 'invoice_list_incomplete' }
+  if (invoices.some((i) => i.subscriptionId != null && i.subscriptionId !== q.subscriptionId)) return { status: 'mismatch', reason: 'invoice_subscription' }
+  const sel = selectPeriodInvoice(q, invoices)
+  if ('status' in sel) return sel
+  const inv = sel.invoice
+  if (inv.subscriptionId !== q.subscriptionId) return { status: 'unavailable', reason: 'invoice_subscription_unconfirmed' }
+  if (inv.status !== 'paid') return inv.status && VOID_INVOICE.has(inv.status) ? { status: 'mismatch', reason: 'invoice_void' } : { status: 'unavailable', reason: 'invoice_not_paid' }
+  if (inv.currency == null) return { status: 'unavailable', reason: 'invoice_currency_missing' }
+  if (inv.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
+  if (typeof inv.amountPaid !== 'number') return { status: 'unavailable', reason: 'invoice_amount_missing' }
+  if (inv.amountPaid !== q.expectedAmountPaise) return { status: 'mismatch', reason: 'amount' }
+  if (!inv.paymentId) return { status: 'unavailable', reason: 'invoice_without_payment' }
+  if (payment === null || payment === 'not_found') return { status: 'unavailable', reason: 'payment_not_found' }
+  if (payment === 'error') return { status: 'unavailable', reason: 'payment_lookup_failed' }
+  if (payment.entity != null && payment.entity !== 'payment') return { status: 'mismatch', reason: 'payment_entity' }
+  if (payment.id !== inv.paymentId || payment.invoiceId !== inv.id) return { status: 'mismatch', reason: 'payment_invoice_link' }
+  if (payment.status && DEAD_PAYMENT.has(payment.status)) return { status: 'mismatch', reason: 'payment_failed_or_refunded' }
+  if (payment.status !== 'captured' || payment.captured === false) return { status: 'unavailable', reason: 'payment_not_captured' }
+  if (typeof payment.amountRefunded !== 'number' || !Number.isFinite(payment.amountRefunded) || payment.amountRefunded < 0) return { status: 'unavailable', reason: 'payment_refund_state_unknown' }
+  if (payment.amountRefunded > 0) return { status: 'mismatch', reason: 'payment_refunded' }
+  if (payment.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
+  if (payment.amount !== q.expectedAmountPaise) return { status: 'mismatch', reason: 'amount' }
+  return {
+    status: 'verified',
+    evidence: {
+      kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: inv.id, paymentId: payment.id, amount: payment.amount, currency: 'INR',
+      planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: now,
+    },
+  }
+}
+
+/**
+ * Access a status grants, period / tier / holds being equal (deriveEntitlement order). 'active' ranks
+ * above 'past_due': a recovery to active is itself a payment claim, so an unverified one keeps past_due
+ * (the operator-visible failed-payment state; access within the earned period is the same).
+ */
+function accessRank(status: SubscriptionStatus): number {
+  return status === 'active' ? 3 : status === 'past_due' ? 2 : status === 'cancelled' || status === 'halted' ? 1 : 0
+}
+
+/**
+ * PURE: `next` without the claimed extension / raise — what `current` already earned is kept (tier,
+ * interval, plan id, paid period; a scheduled cancel is never undone; a status is never raised). Other
+ * changes of `next` that do not extend access (a scheduled cancel, a move to a lower state) apply.
+ */
+export function keepEarnedPeriod(current: Subscription, next: Subscription): Subscription {
+  return {
+    ...next,
+    plan: current.plan, interval: current.interval, razorpayPlanId: current.razorpayPlanId,
+    currentStart: current.currentStart, currentEnd: current.currentEnd,
+    cancelAtCycleEnd: current.cancelAtCycleEnd || next.cancelAtCycleEnd,
+    status: accessRank(next.status) > accessRank(current.status) ? current.status : next.status,
+  }
+}
+
+export type PeriodOutcome = 'not_needed' | 'verified' | 'pending' | 'mismatch' | 'exhausted'
+export interface PeriodGateResult {
+  next: Subscription
+  outcome: PeriodOutcome
+  kind?: 'renewal' | 'upgrade'
+  reason?: string
+}
+
+/** PURE: is `p` the marker of exactly this claim (subscription, kind and claimed period end)? */
+function sameClaim(p: PeriodPending | null | undefined, c: PeriodClaim, end: number | null): boolean {
+  return !!p && p.subscriptionId === c.subscriptionId && p.kind === c.kind && p.periodEnd === end
+}
+
+/**
+ * PURE: apply a provider check to a claim.
+ *  - verified for exactly this claim → `next` + the evidence (an upgrade also clears its intent and
+ *    resolves an open plan conflict of the subscription); a marker of this claim is cleared;
+ *  - otherwise → keepEarnedPeriod(current, next) + a durable periodPending marker (state 'mismatch'
+ *    for a contradiction, else 'pending'; `attempted` = a provider check was made → counted).
+ */
+export function applyPeriodCheck(
+  current: Subscription,
+  next: Subscription,
+  claim: PeriodClaim,
+  check: PeriodCheck | null,
+  ctx: { now: number; eventId?: string | null; attempted: boolean; exhausted?: boolean; source?: 'webhook' | 'reconcile' },
+): PeriodGateResult {
+  const q = claim.query
+  if (check?.status === 'verified' && q) {
+    const e = check.evidence
+    if (e.subscriptionId === q.subscriptionId && e.planId === q.razorpayPlanId && e.amount === q.expectedAmountPaise && e.currency === 'INR'
+      && e.periodStart === q.periodStart && e.periodEnd === q.periodEnd && e.tier === q.tier && e.interval === q.interval && e.kind === q.kind) {
+      const out: Subscription = { ...next, lastPeriodVerified: e, periodPending: sameClaim(next.periodPending, claim, q.periodEnd) || next.periodPending?.subscriptionId === q.subscriptionId ? null : next.periodPending ?? null }
+      if (q.kind === 'upgrade') {
+        out.plan = 'business'; out.interval = q.interval; out.razorpayPlanId = q.razorpayPlanId; out.upgradeIntent = null
+        const c = out.planConflict
+        if (c && c.resolvedAt == null && c.subscriptionId === q.subscriptionId) out.planConflict = { ...c, resolvedAt: ctx.now, resolvedBy: ctx.source ?? 'webhook', resolvedPlanId: q.razorpayPlanId }
+      }
+      return { next: out, outcome: 'verified', kind: claim.kind }
+    }
+    check = { status: 'mismatch', reason: 'evidence_does_not_match_claim' }
+  }
+  const end = typeof next.currentEnd === 'number' ? next.currentEnd : null
+  const state = check?.status === 'mismatch' || (!q && !!claim.invalid) ? 'mismatch' : 'pending'
+  const reason = ctx.exhausted ? 'retry_budget_exhausted' : check && check.status !== 'verified' ? check.reason : check ? 'evidence_does_not_match_claim' : claim.invalid ?? 'no_verifier'
+  const prev = sameClaim(current.periodPending, claim, end) ? current.periodPending as PeriodPending : null
+  const marker: PeriodPending = {
+    kind: claim.kind, subscriptionId: claim.subscriptionId, state: ctx.exhausted && prev ? prev.state : state, reason: ctx.exhausted && prev ? prev.reason : reason,
+    tier: isPaidTier(next.plan) ? next.plan : null, interval: q?.interval ?? next.interval ?? null, planId: next.razorpayPlanId ?? null,
+    periodStart: typeof next.currentStart === 'number' ? next.currentStart : null, periodEnd: end,
+    eventId: ctx.eventId ?? prev?.eventId ?? null, invoiceId: q?.invoiceId ?? prev?.invoiceId ?? null, paymentId: q?.paymentId ?? prev?.paymentId ?? null,
+    attempts: (prev?.attempts ?? 0) + (ctx.attempted ? 1 : 0), firstAt: prev?.firstAt ?? ctx.now, lastAt: ctx.attempted ? ctx.now : prev?.lastAt ?? ctx.now,
+  }
+  return { next: { ...keepEarnedPeriod(current, next), periodPending: marker }, outcome: ctx.exhausted ? 'exhausted' : state, kind: claim.kind, reason: marker.reason }
+}
+
+/** PURE: memo key of one verification (subscription, kind, plan, price, claimed period, webhook references). */
+export function periodMemoKey(q: PeriodQuery): string {
+  return `${q.subscriptionId}|${q.kind}|${q.razorpayPlanId}|${q.tier}|${q.interval}|${q.expectedAmountPaise}|${q.periodStart}|${q.periodEnd}|${q.invoiceId ?? ''}|${q.paymentId ?? ''}`
+}
+
+export interface PeriodGateOpts {
+  now: number
+  eventId?: string | null
+  refs?: { invoiceId?: string | null; paymentId?: string | null }
+  env?: Record<string, string | undefined>
+  identify?: PlanIdentify
+  /** Provider checks already made (by query): the synchronous step reads only these. */
+  memo?: Map<string, PeriodCheck>
+  source?: 'webhook' | 'reconcile'
+}
+
+/**
+ * PURE (synchronous): settle a claim with the checks already in `memo` (no provider call). A claim
+ * with no check there is kept unverified (earned period kept + marker); used directly inside a
+ * synchronous conditional mutate after gatePeriodPayment pre-verified on an earlier read.
+ */
+export function settlePeriodPayment(current: Subscription | null, next: Subscription, opts: PeriodGateOpts & { verifierPresent?: boolean }): PeriodGateResult {
+  const claim = periodClaim(current, next, { env: opts.env, identify: opts.identify, refs: opts.refs })
+  if (!current || !claim) return { next, outcome: 'not_needed' }
+  const ctx = { now: opts.now, eventId: opts.eventId, source: opts.source }
+  if (!claim.query) return applyPeriodCheck(current, next, claim, null, { ...ctx, attempted: false })
+  const q = claim.query
+  const prev = sameClaim(current.periodPending, claim, q.periodEnd) ? current.periodPending as PeriodPending : null
+  if (prev?.state === 'mismatch') return applyPeriodCheck(current, next, claim, { status: 'mismatch', reason: prev.reason }, { ...ctx, attempted: false })
+  const check = opts.memo?.get(periodMemoKey(q))
+  if (check) return applyPeriodCheck(current, next, claim, check, { ...ctx, attempted: true })
+  if (prev && prev.attempts >= PERIOD_MAX_ATTEMPTS) return applyPeriodCheck(current, next, claim, null, { ...ctx, attempted: false, exhausted: true })
+  return applyPeriodCheck(current, next, claim, opts.verifierPresent ? { status: 'unavailable', reason: 'not_verified' } : null, { ...ctx, attempted: false })
+}
+
+/**
+ * ASYNC gate: verify the claim of `next` (if any) with the provider — at most once per query per
+ * memo, never for an invalid claim, a claim already found contradictory, or past the retry budget —
+ * then settle it (settlePeriodPayment). No verifier ⇒ fail-closed (earned period kept, marker).
+ * A throwing / malformed verifier result = unavailable.
+ */
+export async function gatePeriodPayment(
+  current: Subscription | null,
+  next: Subscription,
+  opts: PeriodGateOpts & { verify?: PeriodVerifier; deadlineAt?: number },
+): Promise<PeriodGateResult> {
+  const memo = opts.memo ?? new Map<string, PeriodCheck>()
+  const claim = periodClaim(current, next, { env: opts.env, identify: opts.identify, refs: opts.refs })
+  if (current && claim?.query && opts.verify) {
+    const q = claim.query
+    const prev = sameClaim(current.periodPending, claim, q.periodEnd) ? current.periodPending as PeriodPending : null
+    const key = periodMemoKey(q)
+    if (prev?.state !== 'mismatch' && !(prev && prev.attempts >= PERIOD_MAX_ATTEMPTS) && !memo.has(key)) {
+      let check: PeriodCheck
+      try { check = await opts.verify({ ...q, ...(opts.deadlineAt != null ? { deadlineAt: opts.deadlineAt } : {}) }) } catch { check = { status: 'unavailable', reason: 'lookup_failed' } }
+      if (!check || typeof check !== 'object' || !('status' in check)) check = { status: 'unavailable', reason: 'lookup_failed' }
+      memo.set(key, check)
+    }
+  }
+  return settlePeriodPayment(current, next, { ...opts, memo })
+}
+
+/** PURE: the operator-visible state of a record's period verification (no customer or payment data). */
+export function periodPendingState(sub: Subscription | null | undefined): 'pending' | 'mismatch' | null {
+  const p = sub?.periodPending
+  return p && p.subscriptionId === sub?.razorpaySubscriptionId ? p.state : null
+}

@@ -79,6 +79,69 @@ export interface Subscription {
    * configured id of the stored tier, reported for the same subscription).
    */
   planConflict?: PlanConflict | null
+  // ── Renewal + upgrade payment verification (lib/billing/period-payment.ts; same shapes on both releases) ──
+  /** A recorded Pro → Business upgrade for the next billing-cycle boundary (never granted before it is verified). */
+  upgradeIntent?: UpgradeIntent | null
+  /** A claimed extension / raise that is not (yet) provider-verified: the earned period is kept, nothing is extended. */
+  periodPending?: PeriodPending | null
+  /** Provider evidence of the latest verified paid period (renewal or upgrade). */
+  lastPeriodVerified?: PeriodEvidence | null
+}
+
+/**
+ * A recorded request to move subscription `subscriptionId` from Pro to Business at the next billing-cycle
+ * boundary (`effectiveAt` = the paid Pro period's end when it was recorded). It is NOT evidence of payment:
+ * the tier changes only once the Business period's payment is provider-verified (period-payment.ts).
+ */
+export interface UpgradeIntent {
+  subscriptionId: string
+  accountId: string
+  fromPlanId: string | null
+  toTier: 'business'
+  toInterval: BillingInterval
+  toPlanId: string
+  operationId: string
+  createdAt: number
+  effectiveAt: number
+}
+
+/** Provider evidence of one verified paid period (invoice + captured, unrefunded payment at the catalog price). */
+export interface PeriodEvidence {
+  kind: 'renewal' | 'upgrade'
+  subscriptionId: string
+  invoiceId: string
+  paymentId: string
+  amount: number
+  currency: 'INR'
+  planId: string
+  tier: 'pro' | 'business'
+  interval: BillingInterval
+  periodStart: number
+  periodEnd: number
+  verifiedAt: number
+}
+
+/**
+ * A claimed extension / raise of an already-paid subscription that is not provider-verified (state
+ * 'pending': evidence not available yet, retried; 'mismatch': evidence contradicts it, owner review).
+ * Grants nothing: the earned period is kept as it was. Internal ids, tiers and times only.
+ */
+export interface PeriodPending {
+  kind: 'renewal' | 'upgrade'
+  subscriptionId: string
+  state: 'pending' | 'mismatch'
+  reason: string
+  tier: 'pro' | 'business' | null
+  interval: BillingInterval | null
+  planId: string | null
+  periodStart: number | null
+  periodEnd: number | null
+  eventId: string | null
+  invoiceId: string | null
+  paymentId: string | null
+  attempts: number
+  firstAt: number
+  lastAt: number
 }
 
 export interface PlanConflict {

@@ -51,7 +51,10 @@ const MOCKS = {
     // read-only lookups of the first-payment release; results use the real FindByOperationResult /
     // FirstPaymentCheck shapes (no subscription found; verification unavailable = fail-closed)
     export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q.operationId]); return { status: 'not_found' } }
-    export async function verifyFirstPaymentWithRazorpay(q) { T().rzp.push(['verifyFirstPaymentWithRazorpay', q.subscriptionId]); return { status: 'unavailable', reason: 'lookup_failed' } }`,
+    export async function verifyFirstPaymentWithRazorpay(q) { T().rzp.push(['verifyFirstPaymentWithRazorpay', q.subscriptionId]); return { status: 'unavailable', reason: 'lookup_failed' } }
+    // CHANGED (renewal payment verification, 2026-12-22): the webhook / cron routes now import the
+    // read-only period verifier; the mock confirms exactly the claimed period (real PeriodCheck shape).
+    export async function verifyPeriodPaymentWithRazorpay(q) { T().rzp.push(['verifyPeriodPaymentWithRazorpay', q.subscriptionId]); return { status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_mock', paymentId: q.paymentId ?? 'pay_mock', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } } }`,
   '@/lib/store/adapter': `
     import { MemoryStore } from ${JSON.stringify(MEM_URL)}
     const T = () => globalThis.__T
@@ -182,7 +185,10 @@ ok('no network attempt so far', netCalls === 0)
   const rec = (await S.mem.get('ts_subscriptions', 'u1')).data
   ok('webhook: renewal still accepted while paused (200)', r.status === 200)
   ok('webhook: renewal still extends currentEnd', rec.currentEnd === Math.floor(end / 1000) * 1000 && rec.status === 'active' && rec.plan === 'pro')
-  ok('webhook: makes no Razorpay mutation', !S.rzp.some(([f]) => f !== 'fetchSubscriptionSnapshot'))
+  // CHANGED (renewal payment verification): the renewal is verified through the READ-ONLY period
+  // verifier (allowed alongside the snapshot read); still no Razorpay mutation.
+  ok('webhook: makes no Razorpay mutation', !S.rzp.some(([f]) => f !== 'fetchSubscriptionSnapshot' && f !== 'verifyPeriodPaymentWithRazorpay'))
+  ok('webhook: the renewal extension was verified (read-only) before it applied', S.rzp.some(([f, id]) => f === 'verifyPeriodPaymentWithRazorpay' && id === 'sub_live_existing'))
 }
 { // reconcile cron
   const { GET } = await route('cron/billing-reconcile')

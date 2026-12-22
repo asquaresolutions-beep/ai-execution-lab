@@ -67,6 +67,12 @@ const evt = (event, eventId, { sub = 'sub_syn_H', uid = 'user_syn', at = T + DAY
   entity: 'event', event, created_at: S(at),
   payload: { subscription: { entity: { id: sub, plan_id: 'plan_syn_pro_m', status: 'active', current_start: S(start), current_end: S(end), cancel_at_cycle_end: cae, notes: { uid } } } },
 }, eventId)
+// CHANGED (renewal payment verification, 2026-12-22): an extension of an earned paid period is now
+// committed only with verified provider evidence. VERIFIED is a stub provider that confirms exactly the
+// claimed period (same subscription, configured plan, exact INR catalog price, captured payment linked to
+// that period's invoice). Scenarios that expect a renewal to apply pass it; without it (or with no
+// configured plan ids) the earned period is kept and a periodPending marker is recorded instead.
+const VERIFIED = async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_stub', paymentId: q.paymentId ?? 'pay_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } })
 const snap = (over = {}) => ({ subscriptionId: 'sub_syn_H', status: 'active', uid: 'user_syn', planId: 'plan_syn_pro_m', currentStart: T + DAY, currentEnd: T + 31 * DAY, cancelAtCycleEnd: false, ...over })
 
 ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
@@ -120,7 +126,9 @@ ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
   s._set(SUBSCRIPTIONS, 'user_v', paidOld({ id: 'user_v', accountId: 'user_v', razorpaySubscriptionId: 'sub_syn_v', firstPaymentVerified: evidence('sub_syn_v') }))
   const before = { h: s._get(SUBSCRIPTIONS, 'user_h'), p: s._get(SUBSCRIPTIONS, 'user_p') }
   const fetcher = async (id) => snap({ subscriptionId: id, uid: id.replace('sub_syn_', 'user_'), currentStart: T + DAY, currentEnd: T + 31 * DAY })
-  const sweep = await reconcileDue(s, fetcher, { now: NOW })
+  // CHANGED (renewal payment verification): + the Pro monthly plan id and the stub provider, so the
+  // verified customer's extension is verified; the held / pending records are unaffected by both.
+  const sweep = await reconcileDue(s, fetcher, { now: NOW, env: { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_syn_pro_m' }, verifyPeriodPayment: VERIFIED })
   ok('reconcileDue: held and pending accounts are visited but NOT healed', sweep.outcomes.some((o) => o.uid === 'user_h' && !o.healed) && sweep.outcomes.some((o) => o.uid === 'user_p' && !o.healed))
   ok('reconcileDue: held and pending records are byte-for-byte unchanged and grant nothing', same(s._get(SUBSCRIPTIONS, 'user_h'), before.h) && same(s._get(SUBSCRIPTIONS, 'user_p'), before.p)
     && !isPaid(s._get(SUBSCRIPTIONS, 'user_h')) && !isPaid(s._get(SUBSCRIPTIONS, 'user_p')))
@@ -202,7 +210,9 @@ ok('pause: PAID_BILLING_PAUSED stays true', PAID_BILLING_PAUSED === true)
   ok('managed: plain legacy / pending records are not managed', !managedByFirstPaymentRelease(legacyPaid()) && !managedByFirstPaymentRelease(base()) && !managedByFirstPaymentRelease(null)
     && !managedByFirstPaymentRelease(legacyPaid({ paymentHold: null, firstPaymentVerified: null, supersededSubscriptions: [] })))
   const adopt = applyTransition(legacyPaid(), evt('subscription.activated', 'evt_syn_legacy_new', { sub: 'sub_syn_L2' }), UNPAUSED)
-  ok('legacy (unmanaged): an event of another subscription is adopted exactly as before Release 1', adopt.razorpaySubscriptionId === 'sub_syn_L2' && adopt.status === 'active')
+  // CHANGED (upgrade remediation, 2026-12-22): another subscription no longer replaces an earned one
+  // whose paid period still grants access, even unpaused (the record is returned unchanged).
+  ok('legacy (unmanaged): an event of another subscription does NOT replace a paid subscription still granting access', adopt.razorpaySubscriptionId === 'sub_syn_L' && adopt.currentEnd === T + 20 * DAY && isPaid(adopt))
   const lp = legacyPaid()
   const adoptP = applyTransition(lp, evt('subscription.activated', 'evt_syn_legacy_new', { sub: 'sub_syn_L2' }))
   ok('legacy (unmanaged, PAUSED): an event of another subscription is NOT adopted; the record is unchanged', adoptP === lp)

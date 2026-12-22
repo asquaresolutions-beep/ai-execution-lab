@@ -47,6 +47,12 @@ const sub = (over = {}) => ({
   currentStart: T - 5 * 86400000, currentEnd: T + 25 * 86400000, cancelAtCycleEnd: false,
   scheduledChange: null, lastEventId: 'e1', lastEventAt: T - 1000, updatedAt: T - 1000, ...over,
 })
+// CHANGED (renewal payment verification, 2026-12-22): an extension of an earned paid period is now
+// committed only with verified provider evidence. VERIFIED is a stub provider that confirms exactly the
+// claimed period (same subscription, configured plan, exact INR catalog price, captured payment linked to
+// that period's invoice). Scenarios that expect a renewal to apply pass it; without it (or with no
+// configured plan ids) the earned period is kept and a periodPending marker is recorded instead.
+const VERIFIED = async (q) => ({ status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_stub', paymentId: q.paymentId ?? 'pay_stub', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } })
 const snap = (over = {}) => ({
   subscriptionId: 'sub_ABC', status: 'active', uid: 'user_1', planId: 'plan_pro_monthly',
   currentStart: T - 5 * 86400000, currentEnd: T + 25 * 86400000, ...over,
@@ -120,11 +126,21 @@ ok('reconcile: leaves lastEventId/At untouched (webhook ordering preserved)', ((
   s._set(SUBSCRIPTIONS, 'u_drift', sub({ id: 'u_drift', accountId: 'u_drift', razorpaySubscriptionId: 'sub_d', status: 'past_due' }))
   s._set(SUBSCRIPTIONS, 'u_ok', sub({ id: 'u_ok', accountId: 'u_ok', razorpaySubscriptionId: 'sub_o', status: 'active' }))
   s._set(SUBSCRIPTIONS, 'u_done', sub({ id: 'u_done', accountId: 'u_done', razorpaySubscriptionId: 'sub_x', status: 'expired' })) // terminal, excluded
-  const fetcher = async (id) => id === 'sub_d' ? snap({ status: 'active', currentEnd: T + 90 * 86400000 }) : snap()
-  const res = await reconcileDue(s, fetcher, { now: T, limit: 50, paused: false })
+  // CHANGED (renewal payment verification): the drifted sub's snapshot is now a verifiable next cycle
+  // (starts at the stored end, 30 days, configured Pro id) and the sweep carries the stub provider; an
+  // unverifiable 90-day jump is covered by the paired check below (kept, not healed).
+  // (the snapshot now also carries the drifted account's own subscription id + uid: another subscription
+  // id never replaces a subscription whose paid period still grants access.)
+  const fetcher = async (id) => id === 'sub_d' ? snap({ subscriptionId: 'sub_d', uid: 'u_drift', status: 'active', currentStart: T + 25 * 86400000, currentEnd: T + 55 * 86400000 }) : snap()
+  const res = await reconcileDue(s, fetcher, { now: T, limit: 50, paused: false, env: { RAZORPAY_PLAN_PRO_MONTHLY: 'plan_pro_monthly' }, verifyPeriodPayment: VERIFIED })
   ok('sweep: scans non-terminal subs only (expired excluded)', res.scanned === 2)
   ok('sweep: heals exactly the drifted one', res.healed === 1 && res.outcomes.find((o) => o.uid === 'u_drift').to === 'active')
   ok('sweep: drifted sub persisted as active', (await s.get(SUBSCRIPTIONS, 'u_drift')).data.status === 'active')
+  // paired: the old fixture's unverifiable extension (same start, 90-day end, no verifier) is held
+  const s2 = fakeStore(); const pd = sub({ id: 'u_drift', accountId: 'u_drift', razorpaySubscriptionId: 'sub_d', status: 'past_due' }); s2._set(SUBSCRIPTIONS, 'u_drift', pd)
+  const r2 = await reconcileDue(s2, async () => snap({ subscriptionId: 'sub_d', uid: 'u_drift', status: 'active', currentEnd: T + 90 * 86400000 }), { now: T, limit: 50, paused: false })
+  const d2 = (await s2.get(SUBSCRIPTIONS, 'u_drift')).data
+  ok('sweep: an unverifiable extension is NOT healed; status and earned period kept, flagged', r2.healed === 0 && d2.status === 'past_due' && d2.currentEnd === pd.currentEnd && !!d2.periodPending)
 }
 
 // ── audit finding F3: metadata persisted on billing events ───────
