@@ -31,8 +31,37 @@ import { randomUUID } from 'node:crypto'
 import { SUBSCRIPTIONS, REFUNDS, PAYMENT_INDEX, REFUND_CHECKS, REFUND_PAYMENTS, AUDIT_LOG, GRACE_MS } from './model.ts'
 import type { Subscription, PeriodEvidence, RefundCorrection, RefundReview } from './model.ts'
 import { commitWithRetry, CommitContentionError } from './atomic.ts'
-import { PERIOD_TOLERANCE_MS } from './period-payment.ts'
+import { PERIOD_TOLERANCE_MS, refundReviewScope } from './period-payment.ts'
 import { commitSubscription, indexVerifiedPayment, paymentIndexRow } from './writer.ts'
+import { rotation, startSweepRun, saveSweepCursor } from './sweep-cursor.ts'
+
+// ── (PR #138 N4/R1) several open refund reviews per record: none is ever discarded ─────────────────
+/** Resolved entries kept in `refundReviews` (open ones are never dropped; they are bounded by the verified history). */
+const RESOLVED_REVIEWS_KEPT = 10
+type ReviewAt = { at: 'primary' } | { at: 'list'; i: number }
+
+/** PURE: where the OPEN review of `paymentId` is on the record (null when none is open). */
+export function locateOpenReview(sub: Subscription, paymentId: string): (ReviewAt & { r: RefundReview }) | null {
+  const p = sub.refundReview
+  if (p && p.resolvedAt == null && p.paymentId === paymentId) return { at: 'primary', r: p }
+  const list = Array.isArray(sub.refundReviews) ? sub.refundReviews : []
+  const i = list.findIndex((x) => x && x.resolvedAt == null && x.paymentId === paymentId)
+  return i >= 0 ? { at: 'list', i, r: list[i] } : null
+}
+
+/** PURE: `sub` with review `r` stored — in place of the open review of its payment, else in the free primary slot, else appended. */
+export function putReview(sub: Subscription, r: RefundReview, loc: ReviewAt | null = locateOpenReview(sub, r.paymentId)): Subscription {
+  const list = Array.isArray(sub.refundReviews) ? [...sub.refundReviews] : []
+  if (loc?.at === 'primary') return { ...sub, refundReview: r }
+  if (loc?.at === 'list') { list[loc.i] = r; return { ...sub, refundReviews: list } }
+  const p = sub.refundReview
+  if (!p || p.resolvedAt != null) return { ...sub, refundReview: r }
+  // the primary slot holds ANOTHER payment's open review: this one is kept beside it (never discarded)
+  const kept = list.filter((x) => x && !(x.paymentId === r.paymentId && x.resolvedAt != null))
+  const resolved = kept.filter((x) => x.resolvedAt != null)
+  const drop = new Set(resolved.slice(0, Math.max(0, resolved.length - RESOLVED_REVIEWS_KEPT)))
+  return { ...sub, refundReviews: [...kept.filter((x) => !drop.has(x)), r] }
+}
 
 export type RefundStatus = 'pending' | 'processed' | 'failed'
 export interface RefundFact { refundId: string; paymentId: string; amount: number; currency: string | null; status: RefundStatus }
@@ -167,19 +196,20 @@ export function applyRefundState(
   const full = t.processed >= amount
 
   const review = (reason: RefundReview['reason']): { next: Subscription | null; outcome: RefundOutcome; reason: RefundReview['reason'] } => {
-    const r = cur.refundReview
-    if (r && r.resolvedAt == null && r.paymentId === paymentId && r.reason === reason && r.refundedAmount === t.processed && JSON.stringify(r.refundIds) === JSON.stringify(t.refundIds)) return { next: null, outcome: 'already_applied', reason }
-    if (r && r.resolvedAt == null && r.paymentId !== paymentId) {
-      // another payment's review is already open: keep it (the first one); this one is reported and re-checked
-      return { next: null, outcome: 'review_other_open', reason }
-    }
-    const opened: RefundReview = {
+    // (PR #138 N4) the open review of THIS payment, wherever it is on the record; another payment's open
+    // review never makes this one be dropped — both are kept and each holds what its own scope holds
+    const loc = locateOpenReview(cur, paymentId)
+    const r = loc?.r ?? null
+    const periodStart = att.kind === 'period' ? att.e.periodStart : null, periodEnd = att.kind === 'period' ? att.e.periodEnd : null
+    const base: RefundReview = {
       subscriptionId, paymentId, invoiceId: invoiceId ?? null, reason, refundedAmount: t.processed, paymentAmount: amount, refundIds: t.refundIds,
-      periodStart: att.kind === 'period' ? att.e.periodStart : null, periodEnd: att.kind === 'period' ? att.e.periodEnd : null,
-      openedAt: r && r.resolvedAt == null && r.paymentId === paymentId ? r.openedAt : ctx.now, source: ctx.source, resolvedAt: null, resolvedBy: null, resolution: null,
+      periodStart, periodEnd, openedAt: r ? r.openedAt : ctx.now, source: ctx.source, resolvedAt: null, resolvedBy: null, resolution: null,
     }
-    const updated = !!r && r.resolvedAt == null && r.paymentId === paymentId
-    return { next: { ...cur, refundReview: opened, updatedAt: ctx.now }, outcome: updated ? 'review_updated' : 'review_opened', reason }
+    // (PR #138 R1) the scope never narrows on an update (a once subscription-wide review stays so)
+    const scope = r && r.scope === 'subscription' ? 'subscription' : refundReviewScope(base)
+    if (r && r.reason === reason && r.refundedAmount === t.processed && JSON.stringify(r.refundIds) === JSON.stringify(t.refundIds) && (r.scope ?? refundReviewScope(r)) === scope) return { next: null, outcome: 'already_applied', reason }
+    const opened: RefundReview = { ...base, scope }
+    return { next: { ...putReview(cur, opened, loc), updatedAt: ctx.now }, outcome: r ? 'review_updated' : 'review_opened', reason }
   }
 
   if (t.conflicting) return review('refund_status_conflict')
@@ -194,8 +224,8 @@ export function applyRefundState(
   })
   // close an open partial review of this payment that has now become full
   const closeReview = (s: Subscription): Subscription => {
-    const r = s.refundReview
-    return r && r.resolvedAt == null && r.paymentId === paymentId ? { ...s, refundReview: { ...r, resolvedAt: ctx.now, resolvedBy: 'system', resolution: 'became_full', refundedAmount: t.processed, refundIds: t.refundIds } } : s
+    const loc = locateOpenReview(s, paymentId)
+    return loc ? putReview(s, { ...loc.r, resolvedAt: ctx.now, resolvedBy: 'system', resolution: 'became_full', refundedAmount: t.processed, refundIds: t.refundIds }, loc) : s
   }
   // period ends are compared with the same tolerance as period verification (Razorpay reports seconds)
   if (end == null || end < e.periodEnd - PERIOD_TOLERANCE_MS) {
@@ -253,6 +283,24 @@ export interface RefundPaymentState {
   rows: Record<string, { amount: number; status: RefundStatus; conflictingStatus: RefundStatus | null }>
   updatedAt: number
   lastAppliedAt?: number | null
+  /**
+   * (PR #138 N1) Written by a renewal commit that granted a period on this payment (refund-guard.ts):
+   * the grant was conditional on this document. `guardOnly` = created by that commit with no refund rows
+   * (legacy ledger rows, if any, are still seeded into it as if it were absent).
+   */
+  renewalGuardAt?: number | null
+  guardOnly?: boolean
+}
+
+/** PURE: a state document that stands for the payment's refunds (a guard-only one does not, for seeding). */
+function realState(d: unknown): RefundPaymentState | null {
+  const s = (d as RefundPaymentState | null) ?? null
+  return s && !s.guardOnly ? s : null
+}
+/** PURE: `s` without the guard-only flag (once it holds ledger rows it is a real state document). */
+function asReal(s: RefundPaymentState): RefundPaymentState {
+  const { guardOnly: _g, ...rest } = s
+  return rest
 }
 const MAX_REFUNDS_PER_PAYMENT = 100
 
@@ -273,19 +321,20 @@ async function seedPaymentState(store: DocumentStore, paymentId: string, now: nu
 /** Upsert ledger rows (one conditional commit per refund, with its payment's state; never regresses a status). */
 async function recordRefunds(store: DocumentStore, facts: RefundFact[], ctx: { now: number; via: 'webhook' | 'reconcile'; eventId?: string | null }): Promise<void> {
   for (const f of facts) {
-    const seed = (await store.get<RefundPaymentState>(REFUND_PAYMENTS, f.paymentId)) ? null : await seedPaymentState(store, f.paymentId, ctx.now)
+    const seed = realState((await store.get<RefundPaymentState>(REFUND_PAYMENTS, f.paymentId))?.data) ? null : await seedPaymentState(store, f.paymentId, ctx.now)
     await commitWithRetry(store, [{ collection: REFUNDS, id: f.refundId }, { collection: REFUND_PAYMENTS, id: f.paymentId }], ([d, a]) => {
       const prev = (d as RefundLedgerRow | null) ?? null
       if (prev && prev.paymentId !== f.paymentId) return { writes: [], result: null } // a refund id never moves to another payment
       const next = mergeRefundRow(prev, f, ctx)
-      const state = (a as RefundPaymentState | null) ?? seed ?? { paymentId: f.paymentId, rows: {}, updatedAt: ctx.now }
+      const guard = (a as RefundPaymentState | null) ?? null
+      const state = realState(a) ?? (seed ? { ...(guard ?? {}), ...seed, rows: { ...(guard?.rows ?? {}), ...seed.rows } } : null) ?? guard ?? { paymentId: f.paymentId, rows: {}, updatedAt: ctx.now }
       const summary = { amount: next.amount, status: next.status, conflictingStatus: next.conflictingStatus ?? null }
       const known = state.rows[f.refundId]
-      const stateChanged = !a || !known || known.status !== summary.status || known.conflictingStatus !== summary.conflictingStatus || known.amount !== summary.amount
+      const stateChanged = !a || !realState(a) || !known || known.status !== summary.status || known.conflictingStatus !== summary.conflictingStatus || known.amount !== summary.amount
       if (!known && Object.keys(state.rows).length >= MAX_REFUNDS_PER_PAYMENT) throw new Error('billing refund ledger: too many refunds for one payment (owner review)')
       const writes: Array<{ collection: string; id: string; data: object }> = []
       if (JSON.stringify(next) !== JSON.stringify(prev)) writes.push({ collection: REFUNDS, id: f.refundId, data: next })
-      if (stateChanged) writes.push({ collection: REFUND_PAYMENTS, id: f.paymentId, data: { ...state, rows: { ...state.rows, [f.refundId]: summary }, updatedAt: ctx.now } })
+      if (stateChanged) writes.push({ collection: REFUND_PAYMENTS, id: f.paymentId, data: { ...asReal(state), rows: { ...state.rows, [f.refundId]: summary }, updatedAt: ctx.now } })
       return { writes, result: null }
     }, { label: 'refund.ledger' })
   }
@@ -321,10 +370,10 @@ export async function processPaymentRefunds(
     }
   }
   // legacy ledger rows without a state document: seed it once (create-only, conditional)
-  if (!(await store.get<RefundPaymentState>(REFUND_PAYMENTS, paymentId))) {
+  if (!realState((await store.get<RefundPaymentState>(REFUND_PAYMENTS, paymentId))?.data)) {
     const seed = await seedPaymentState(store, paymentId, now)
     if (Object.keys(seed.rows).length) {
-      await commitWithRetry(store, [{ collection: REFUND_PAYMENTS, id: paymentId }], ([a]) => (a ? { writes: [], result: null } : { writes: [{ collection: REFUND_PAYMENTS, id: paymentId, data: seed }], result: null }), { label: 'refund.state_seed' })
+      await commitWithRetry(store, [{ collection: REFUND_PAYMENTS, id: paymentId }], ([a]) => (realState(a) ? { writes: [], result: null } : { writes: [{ collection: REFUND_PAYMENTS, id: paymentId, data: { ...asReal({ ...((a as RefundPaymentState | null) ?? {}), ...seed }), rows: { ...((a as RefundPaymentState | null)?.rows ?? {}), ...seed.rows } } }], result: null }), { label: 'refund.state_seed' })
     }
   }
   const uid = await accountOfPayment(store, paymentId)
@@ -377,66 +426,104 @@ async function markChecked(store: DocumentStore, paymentId: string, now: number,
 export const REFUND_RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 const SWEEP_STATUSES = ['active', 'past_due', 'cancelled', 'halted'] as const
 
-export interface RefundSweep { examined: number; checked: number; revoked: number; reviews: number; laterKept: number; pendingOnly: number; unavailable: number; conflicts: number; skippedRecent: number; /** (PR #138 F3) due payments left for the next run (deadline or limit) */ deferred: number; /** (PR #138 F4) payment-index rows repaired from record evidence */ indexRepaired: number }
+export interface RefundSweep { examined: number; checked: number; revoked: number; reviews: number; laterKept: number; pendingOnly: number; unavailable: number; conflicts: number; skippedRecent: number; /** (PR #138 F3) due payments left for the next run (deadline or limit) */ deferred: number; /** (PR #138 F4) payment-index rows repaired from record evidence */ indexRepaired: number; /** (PR #138 N5) 1 when the rotation wrapped to the start in this run (a full pass completed) */ wrapped: number }
+
+/** (PR #138 N5) the durable cursor of the refund sweep (lib/billing/sweep-cursor.ts). */
+export const REFUND_SWEEP = 'refunds'
+
+type SweepEvidence = { paymentId: string; end: number | null; ix: PaymentIndexRow | null }
+/** PURE: the verified payments of one record whose period still supports access at `now`. */
+function sweepEvidence(s: Subscription, now: number): SweepEvidence[] {
+  const ev: SweepEvidence[] = []
+  for (const e of [...(Array.isArray(s.verifiedPeriods) ? s.verifiedPeriods : []), ...(s.lastPeriodVerified ? [s.lastPeriodVerified] : [])]) if (e?.paymentId) ev.push({ paymentId: e.paymentId, end: e.periodEnd, ix: paymentIndexRow(s, e) })
+  const f = s.firstPaymentVerified
+  if (f?.paymentId) ev.push({ paymentId: f.paymentId, end: typeof s.currentEnd === 'number' ? s.currentEnd : null,
+    ix: { paymentId: f.paymentId, uid: s.accountId ?? s.id, subscriptionId: f.subscriptionId, kind: 'first', invoiceId: f.invoiceId ?? null, periodStart: null, periodEnd: null, amount: f.amount, verifiedAt: f.verifiedAt } })
+  return ev.filter((x) => x.end != null && x.end + GRACE_MS >= now && ID_RE.test(x.paymentId))
+}
 
 /**
  * Reconcile sweep: re-check the refunds of every verified payment whose period still supports access
- * (period end + grace not passed), oldest-checked first, at most `limit` provider reads per run, each
- * payment at most once per REFUND_RECHECK_INTERVAL_MS. Aggregate counts only.
+ * (period end + grace not passed), each payment at most once per REFUND_RECHECK_INTERVAL_MS, at most
+ * `limit` provider reads per run, until the shared cron deadline. Aggregate counts only.
+ * (PR #138 N5) Durable, rotating progress over ALL subscriptions (sweep-cursor.ts): pages of
+ * `pageLimit` records in ascending id order, resuming right after the last record whose due payments
+ * were all handled — never a fixed first page, so a missed webhook of any record is eventually caught.
+ * A record left part-way (deadline or limit) is resumed first next run; its payments already re-checked
+ * are skipped as recent, so nothing is checked twice and nothing is skipped.
  */
-export async function reconcileRefunds(store: DocumentStore, fetchRefunds: RefundFetcher, opts: { now?: number; limit?: number; pageLimit?: number; deadlineAt?: number; clock?: () => number } = {}): Promise<RefundSweep> {
+export async function reconcileRefunds(store: DocumentStore, fetchRefunds: RefundFetcher, opts: { now?: number; limit?: number; pageLimit?: number; maxRecords?: number; deadlineAt?: number; clock?: () => number } = {}): Promise<RefundSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 50
+  const pageLimit = Math.max(1, opts.pageLimit ?? 500)
+  // bounded execution: at most this many records are scanned per run (the rest: next run, from the cursor)
+  const maxRecords = Math.max(1, opts.maxRecords ?? pageLimit * SWEEP_STATUSES.length)
+  let scanned = 0
   const clock = opts.clock ?? Date.now
-  const out: RefundSweep = { examined: 0, checked: 0, revoked: 0, reviews: 0, laterKept: 0, pendingOnly: 0, unavailable: 0, conflicts: 0, skippedRecent: 0, deferred: 0, indexRepaired: 0 }
-  // paymentId → the index row its record's own evidence implies (null when two records claim it: never guessed)
+  const out: RefundSweep = { examined: 0, checked: 0, revoked: 0, reviews: 0, laterKept: 0, pendingOnly: 0, unavailable: 0, conflicts: 0, skippedRecent: 0, deferred: 0, indexRepaired: 0, wrapped: 0 }
+  // paymentId → the index row its record's own evidence implies (null when two records claim it within
+  // this run's scan: never guessed); handled payments are not re-checked twice in one run
   const candidates = new Map<string, PaymentIndexRow | null>()
-  for (const status of SWEEP_STATUSES) {
-    const rows = await store.query<Subscription>(SUBSCRIPTIONS, { where: [{ field: 'status', op: '==', value: status }], limit: opts.pageLimit ?? 500 })
-    for (const row of rows) {
-      const s = { ...row.data, id: row.data?.id ?? row.id }
-      out.examined++
-      const ev: Array<{ paymentId: string; end: number | null; ix: PaymentIndexRow | null }> = []
-      for (const e of [...(Array.isArray(s.verifiedPeriods) ? s.verifiedPeriods : []), ...(s.lastPeriodVerified ? [s.lastPeriodVerified] : [])]) if (e?.paymentId) ev.push({ paymentId: e.paymentId, end: e.periodEnd, ix: paymentIndexRow(s, e) })
-      const f = s.firstPaymentVerified
-      if (f?.paymentId) ev.push({ paymentId: f.paymentId, end: typeof s.currentEnd === 'number' ? s.currentEnd : null,
-        ix: { paymentId: f.paymentId, uid: s.accountId ?? s.id, subscriptionId: f.subscriptionId, kind: 'first', invoiceId: f.invoiceId ?? null, periodStart: null, periodEnd: null, amount: f.amount, verifiedAt: f.verifiedAt } })
-      for (const x of ev) {
-        if (x.end == null || x.end + GRACE_MS < now || !ID_RE.test(x.paymentId)) continue
+  const handled = new Set<string>()
+  const run: string[] = []
+  const sweepRun = await startSweepRun(store, REFUND_SWEEP)
+  const rot = rotation<Subscription>(store, SUBSCRIPTIONS, sweepRun.start, pageLimit)
+  let cursor = sweepRun.start, stopped = false
+  const statuses = new Set<string>(SWEEP_STATUSES)
+
+  for (let page = await rot.next(); page.length && !stopped; page = stopped ? [] : await rot.next()) {
+    const rows = page.map((row) => ({ id: row.id, s: { ...row.data, id: row.data?.id ?? row.id } as Subscription }))
+    // the page's candidates first (a payment claimed by two records of the page is never indexed)
+    for (const { s } of rows) {
+      if (!statuses.has(s.status)) continue
+      for (const x of sweepEvidence(s, now)) {
         const prev = candidates.get(x.paymentId)
         candidates.set(x.paymentId, prev === undefined ? x.ix : prev && x.ix && prev.uid === x.ix.uid ? prev : null)
       }
     }
-  }
-  const due: Array<[string, number]> = []
-  for (const [pid, ix] of candidates) {
-    // (PR #138 F4) a payment-index row lost after its record committed is repaired from the record's own
-    // verified evidence (create-only; a payment two records claim is never indexed by guessing)
-    if (ix) {
-      const have = await store.get<PaymentIndexRow>(PAYMENT_INDEX, pid)
-      if (!have) { try { if (await store.create(PAYMENT_INDEX, pid, ix)) out.indexRepaired++ } catch { /* retried next run */ } }
+    for (const { id, s } of rows) {
+      if (stopped) break // nothing is read after the stop: the next run resumes at the cursor
+      if (!statuses.has(s.status)) { cursor = id; continue }
+      if (scanned >= maxRecords) { stopped = true; break }
+      scanned++
+      out.examined++
+      const due: Array<[string, number]> = []
+      for (const x of sweepEvidence(s, now)) {
+        if (handled.has(x.paymentId)) continue
+        handled.add(x.paymentId)
+        const ix = candidates.get(x.paymentId)
+        // (PR #138 F4) a payment-index row lost after its record committed is repaired from the record's
+        // own verified evidence (create-only; a payment two records claim is never indexed by guessing)
+        if (ix) {
+          const have = await store.get<PaymentIndexRow>(PAYMENT_INDEX, x.paymentId)
+          if (!have) { try { if (await store.create(PAYMENT_INDEX, x.paymentId, ix)) out.indexRepaired++ } catch { /* retried next run */ } }
+        }
+        const c = await store.get<RefundCheckRow>(REFUND_CHECKS, x.paymentId)
+        const last = c?.data?.lastCheckedAt ?? 0
+        // a payment last found unattributed is re-checked at once (its index may have been repaired above)
+        if (now - last < REFUND_RECHECK_INTERVAL_MS && c?.data?.outcome !== 'not_attributed') { out.skippedRecent++; continue }
+        due.push([x.paymentId, last])
+      }
+      due.sort((a, b) => a[1] - b[1])
+      let finished = true
+      for (const [pid] of due) {
+        // (PR #138 F3) the shared cron deadline / the per-run provider-read limit: this record and the
+        // rest are left for the next run, which resumes at this record (N5)
+        if ((opts.deadlineAt != null && clock() >= opts.deadlineAt) || run.length >= limit) { stopped = true; finished = false; out.deferred++; continue }
+        run.push(pid)
+        const r = await processPaymentRefunds(store, pid, { now, source: 'reconcile', fetchRefunds })
+        out.checked++
+        if (!r.authoritative) out.unavailable++
+        if (r.outcome === 'full_revoked') out.revoked++
+        else if (r.outcome === 'review_opened' || r.outcome === 'review_updated' || r.outcome === 'review_other_open') out.reviews++
+        else if (r.outcome === 'full_later_period_kept') out.laterKept++
+        else if (r.outcome === 'commit_conflict') out.conflicts++
+      }
+      if (finished) cursor = id
     }
-    const c = await store.get<RefundCheckRow>(REFUND_CHECKS, pid)
-    const last = c?.data?.lastCheckedAt ?? 0
-    // a payment last found unattributed is re-checked at once (its index may have been repaired above)
-    if (now - last < REFUND_RECHECK_INTERVAL_MS && c?.data?.outcome !== 'not_attributed') { out.skippedRecent++; continue }
-    due.push([pid, last])
   }
-  due.sort((a, b) => a[1] - b[1])
-  const run: string[] = []
-  for (const [pid] of due.slice(0, limit)) {
-    // (PR #138 F3) the shared cron deadline: leave the rest for the next run (oldest-checked first)
-    if (opts.deadlineAt != null && clock() >= opts.deadlineAt) break
-    run.push(pid)
-    const r = await processPaymentRefunds(store, pid, { now, source: 'reconcile', fetchRefunds })
-    out.checked++
-    if (!r.authoritative) out.unavailable++
-    if (r.outcome === 'full_revoked') out.revoked++
-    else if (r.outcome === 'review_opened' || r.outcome === 'review_updated' || r.outcome === 'review_other_open') out.reviews++
-    else if (r.outcome === 'full_later_period_kept') out.laterKept++
-    else if (r.outcome === 'commit_conflict') out.conflicts++
-  }
-  out.deferred = due.length - run.length
+  if (rot.wrapped) out.wrapped = 1
+  await saveSweepCursor(store, REFUND_SWEEP, { ...sweepRun, passes: sweepRun.passes + out.wrapped }, cursor, now)
   // pending-only payments (processed nothing yet) are counted from the ledger bookkeeping
   for (const pid of run) {
     const c = await store.get<RefundCheckRow>(REFUND_CHECKS, pid)
@@ -457,17 +544,25 @@ export async function resolveRefundReview(
   opts: { now?: number } = {},
 ): Promise<{ status: 'resolved' | 'refused'; refusal?: 'invalid_request' | 'no_open_review' | 'cannot_revoke' }> {
   const now = opts.now ?? Date.now()
+  // (PR #138 R1) the operator is the VERIFIED individual Firebase identity (operator-access.ts
+  // authenticateOperator: `fb-<uid>`), never a caller-supplied name
   if (!req || !/^[A-Za-z0-9_-]{1,128}$/.test(req.uid) || !ID_RE.test(req.paymentId) || (req.resolution !== 'keep_access' && req.resolution !== 'revoke_period')
-    || !/^[A-Za-z0-9 ._@-]{1,64}$/.test(req.operator ?? '') || typeof req.reason !== 'string' || req.reason.trim().length < 3 || req.reason.length > 500) return { status: 'refused', refusal: 'invalid_request' }
-  // (PR #138 F8) the resolution's audit entry is written in the same conditional commit as the record
+    || !/^fb-[A-Za-z0-9_-]{1,61}$/.test(req.operator ?? '') || typeof req.reason !== 'string' || req.reason.trim().length < 3 || req.reason.length > 500) return { status: 'refused', refusal: 'invalid_request' }
+  // (PR #138 F8) the resolution's audit entry is written in the same conditional commit as the record;
+  // (R1) a refused request is audited too (request, decision and outcome), in a commit of its own read
   const auditId = `billing-refund-review:${req.paymentId}:${now}:${randomUUID().slice(0, 8)}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
-  const audited = (next: Subscription, auditDoc: Record<string, unknown> | null) => (auditDoc ? [] : [{ collection: AUDIT_LOG, id: auditId, data: {
-    ts: now, action: 'billing.refund_review_resolved', actor: `operator:${req.operator}`, subject: req.uid, ok: true,
-    meta: { paymentId: req.paymentId, resolution: req.resolution, reason: req.reason.trim(), currentEnd: typeof next.currentEnd === 'number' ? next.currentEnd : null },
+  const auditOf = (outcome: 'resolved' | 'no_open_review' | 'cannot_revoke', next: Subscription | null, r: RefundReview | null, auditDoc: Record<string, unknown> | null) => (auditDoc ? [] : [{ collection: AUDIT_LOG, id: auditId, data: {
+    ts: now, action: outcome === 'resolved' ? 'billing.refund_review_resolved' : 'billing.refund_review_refused', actor: `operator:${req.operator}`, subject: req.uid, ok: outcome === 'resolved',
+    meta: { paymentId: req.paymentId, resolution: req.resolution, reason: req.reason.trim(), outcome,
+      review: r ? { reason: r.reason, scope: r.scope ?? refundReviewScope(r), openedAt: r.openedAt, periodStart: r.periodStart ?? null, periodEnd: r.periodEnd ?? null, refundedAmount: r.refundedAmount } : null,
+      currentEnd: next && typeof next.currentEnd === 'number' ? next.currentEnd : null },
   } }])
+  const audited = (next: Subscription, auditDoc: Record<string, unknown> | null, r: RefundReview) => auditOf('resolved', next, r, auditDoc)
   const c = await commitSubscription<'resolved' | 'no_open_review' | 'cannot_revoke'>(store, req.uid, (cur, [auditDoc]) => {
-    const r = cur?.refundReview
-    if (!cur || !r || r.resolvedAt != null || r.paymentId !== req.paymentId) return { next: null, result: 'no_open_review' }
+    // (PR #138 N4) the open review of THIS payment, wherever it is (the primary slot or the further reviews)
+    const loc = cur ? locateOpenReview(cur, req.paymentId) : null
+    if (!cur || !loc) return { next: null, result: 'no_open_review', extra: cur ? auditOf('no_open_review', null, null, auditDoc) : [] }
+    const r = loc.r
     const closed: RefundReview = { ...r, resolvedAt: now, resolvedBy: `operator:${req.operator}`, resolution: req.resolution }
     if (req.resolution === 'keep_access') {
       // recorded as a correction so later refund passes keep the decision (until the refunds change)
@@ -479,16 +574,19 @@ export async function resolveRefundReview(
         restoredEnd: null, previousCurrentEnd: typeof cur.currentEnd === 'number' ? cur.currentEnd : null, appliedAt: now, source: 'operator',
       }
       const list = Array.isArray(cur.refundCorrections) ? cur.refundCorrections : []
-      const kn = { ...cur, refundReview: closed, refundCorrections: [...list, kept].slice(-50), updatedAt: now }
-      return { next: kn, result: 'resolved', extra: audited(kn, auditDoc) }
+      const kn = { ...putReview(cur, closed, loc), refundCorrections: [...list, kept].slice(-50), updatedAt: now }
+      return { next: kn, result: 'resolved', extra: audited(kn, auditDoc, r) }
     }
     // revoke only where the automatic rule itself would (a full refund of the latest renewal period
-    // with a recorded restore point); everything else needs a deliberate manual correction
+    // with a recorded restore point); everything else needs a deliberate manual correction (never a
+    // guessed restore date). Other payments' reviews are untouched.
     const t: RefundTotals = { processed: r.refundedAmount, pending: 0, failed: 0, refundIds: r.refundIds, conflicting: false }
-    const forced = applyRefundState({ ...cur, refundReview: null, refundCorrections: (Array.isArray(cur.refundCorrections) ? cur.refundCorrections : []).filter((x) => !(x && x.paymentId === req.paymentId && x.kind === 'review_kept')) }, req.paymentId, t, { now, source: 'reconcile' })
-    if (forced.outcome !== 'full_revoked' || !forced.next) return { next: null, result: 'cannot_revoke' }
-    const rn = { ...forced.next, refundReview: closed }
-    return { next: rn, result: 'resolved', extra: audited(rn, auditDoc) }
+    const others = Array.isArray(cur.refundReviews) ? cur.refundReviews : []
+    const stripped: Subscription = loc.at === 'primary' ? { ...cur, refundReview: null } : { ...cur, refundReviews: others.filter((_, j) => j !== loc.i) }
+    const forced = applyRefundState({ ...stripped, refundCorrections: (Array.isArray(cur.refundCorrections) ? cur.refundCorrections : []).filter((x) => !(x && x.paymentId === req.paymentId && x.kind === 'review_kept')) }, req.paymentId, t, { now, source: 'reconcile' })
+    if (forced.outcome !== 'full_revoked' || !forced.next) return { next: null, result: 'cannot_revoke', extra: auditOf('cannot_revoke', null, r, auditDoc) }
+    const rn = loc.at === 'primary' ? { ...forced.next, refundReview: closed } : { ...forced.next, refundReviews: others.map((x, j) => (j === loc.i ? closed : x)) }
+    return { next: rn, result: 'resolved', extra: audited(rn, auditDoc, r) }
   }, { label: 'refund.review_resolve', extraRefs: [{ collection: AUDIT_LOG, id: auditId }] })
   if (c.result !== 'resolved') return { status: 'refused', refusal: c.result ?? 'no_open_review' }
   return { status: 'resolved' }

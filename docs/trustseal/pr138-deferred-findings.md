@@ -68,3 +68,63 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_PROJECT_ID=demo-trustseal FIREBA
 ```
 
 Never point it at a real project: the adapter refuses any project id that does not start with `demo-`.
+
+## Second corrective pass (2026-12-23): fixed P2 findings and the P3 findings still deferred
+
+Owner approval: the second pass fixes the seven P2 findings of the latest review of head `61c8e42`:
+N1, N2, N3, N4, N5, N10 and R1. The full text of every finding is in `PR138_FINDINGS_TRIAGE_61c8e42.md`
+(kept outside this repository). This file lists the deferred ones by id only and does not restate them.
+
+Fixed in this pass (code, with deterministic tests in `scripts/test-trustseal-billing-final-safety.mjs`):
+
+| Id | Where |
+|----|-------|
+| N1 | `lib/billing/refund-guard.ts` (new); `writer.ts` `applyAndUpsert`; `reconcile.ts` `reconcileAccount` and `recheckPeriodPayment`; `refunds.ts` guard-only state |
+| N2 | `lib/billing/sweep-cursor.ts` (new); `reconcile.ts` `reconcileDue` |
+| N3 | `lib/billing/plan-facts.ts` `resolvePlanFacts` |
+| N4 | `model.ts` `refundReviews`; `refunds.ts` `locateOpenReview` / `putReview` / `applyRefundState` / `resolveRefundReview`; `period-payment.ts` `refundReviewsOf` |
+| N5 | `lib/billing/sweep-cursor.ts`; `refunds.ts` `reconcileRefunds` |
+| N10 | `lib/billing/period-payment.ts` `evaluatePeriodPayment` |
+| R1 | `model.ts` `RefundReview.scope`; `period-payment.ts` `refundReviewScope` / `refundReviewBlocks`; `refunds.ts` `resolveRefundReview` (verified identity, refusal audit) |
+
+**Still deferred (P3, NOT fixed, unchanged in this pass).** None of these was changed or marked fixed:
+
+| Id | Status |
+|----|--------|
+| N6 | Deferred, not fixed. |
+| N7 | Deferred, not fixed. |
+| N8 | Deferred, not fixed. |
+| N9 | Deferred, not fixed. |
+| N11 | Deferred, not fixed. |
+| N12 | Deferred, not fixed. |
+| N13 | Deferred, not fixed. |
+| N14 | Deferred, not fixed. |
+| N15 | Deferred, not fixed. **UNVERIFIED provider-behaviour question**: needs Razorpay confirmation before any change. |
+| N16 | Deferred, not fixed. **UNVERIFIED provider-behaviour question**: needs Razorpay confirmation before any change. |
+| R2 | Deferred, not fixed. |
+
+The earlier deferred list (F12–F24, above) is also unchanged.
+
+### Storage-level checks added in this pass (emulator only)
+
+`eval/billing-firestore-emulator.test.mjs` now has three more emulator tests (twelve emulator tests plus the
+guard). They passed on the local emulator (`demo-trustseal`) on 2026-12-23. All requests went to
+`http://127.0.0.1:8080`.
+
+- the keyset page query of the sweeps (`id > cursor`, ordered by `id`): it is served without a composite index,
+  and it rotates over every document, including after a removed cursor document and a new document;
+- the conditional cursor save: a concurrent run never moves another run's progress;
+- N1: a refund recorded inside the renewal commit window. The emulator rejects the grant, and the re-read holds
+  the renewal (`payment_refund_detected`).
+
+### Non-production Firestore gate: still open
+
+The repository has no `.firebaserc` and names no dedicated non-production Firebase project. The adapter refuses
+any emulator project id that does not start with `demo-`. Validation against a real non-production project
+therefore still needs the owner to provide all of the following:
+
+- an authorized, dedicated non-production project (no customer data);
+- its credentials, supplied through the deployment environment;
+- approval to run the suite there.
+
+This gate has **not** passed. The emulator results above are not a substitute for it.

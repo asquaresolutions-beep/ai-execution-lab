@@ -28,6 +28,8 @@ import type { Decision } from './atomic.ts'
 import type { PeriodVerifier, PeriodReviewDetail } from './period-payment.ts'
 import { storePlanFacts } from './plan-facts.ts'
 import type { PeriodVerificationReport } from './writer.ts'
+import { preloadLegacyRefunds, refundGuardRefs, guardMemo, refundGuardWrites, markHeldPayment } from './refund-guard.ts'
+import { rotation, startSweepRun, saveSweepCursor } from './sweep-cursor.ts'
 
 // Port: fetch the current Razorpay snapshot for a subscription id (null if absent).
 export type SubscriptionFetcher = (subscriptionId: string) => Promise<RazorpaySnapshot | null>
@@ -85,7 +87,10 @@ export async function reconcileAccount(
   const gateOpts = { now, env: opts.env, source: 'reconcile' as const, verifyCtx: { planFacts: storePlanFacts(store) }, memo }
   await gatePeriodPayment(local, r.next, { ...gateOpts, verify: opts.verifyPeriodPayment, ...(opts.deadlineAt != null ? { deadlineAt: opts.deadlineAt } : {}) })
   type Step = { kind: 'gone' } | { kind: 'noop'; r: ReturnType<typeof reconcileSubscription> } | { kind: 'write'; r: ReturnType<typeof reconcileSubscription>; g: ReturnType<typeof settlePeriodPayment> }
+  // (PR #138 N1) legacy refund rows checked here; the payment's refund state is read INSIDE the commit
+  await preloadLegacyRefunds(store, memo)
   const ixRefs = verifiedIndexRefs(memo) // (PR #138 F4) the index row commits with the verified record
+  const refs = [...ixRefs, ...refundGuardRefs(memo, uid)]
   let c
   try {
     c = await commitSubscription<Step>(store, uid, (cur, extra) => {
@@ -95,9 +100,12 @@ export async function reconcileAccount(
       // a cancel recorded while the snapshot / provider reads were in flight is newer than the snapshot (P8)
       const healed = keepConcurrentCancel(local, cur, r2.next, (base) => { const x = reconcileSubscription(base, snap, now, opts); return x.changed ? x.next : null })
       if (!healed) return { next: null, result: { kind: 'noop', r: { ...r2, changed: false, next: null, to: cur.status } } }
-      const g = settlePeriodPayment(cur, healed, { ...gateOpts, verifierPresent: !!opts.verifyPeriodPayment })
-      return { next: g.next, result: { kind: 'write', r: r2, g }, extra: g.outcome === 'verified' ? indexWritesFor(g.next, ixRefs, extra) : [] }
-    }, { label: 'reconcile.account', extraRefs: ixRefs })
+      const guard = guardMemo(memo, refs, extra)
+      const g0 = settlePeriodPayment(cur, healed, { ...gateOpts, memo: guard.memo, verifierPresent: !!opts.verifyPeriodPayment })
+      const granted = g0.outcome === 'verified'
+      const g = granted ? g0 : { ...g0, next: markHeldPayment(g0.next, guard.held) }
+      return { next: g.next, result: { kind: 'write', r: r2, g }, extra: [...(granted ? indexWritesFor(g.next, refs, extra) : []), ...refundGuardWrites(g.next, granted, granted ? [] : guard.held, uid, refs, extra, now)] }
+    }, { label: 'reconcile.account', extraRefs: refs })
   } catch (e) {
     if (e instanceof CommitContentionError) return { uid, changed: false, healed: false, from, to: from, skipped: 'commit_conflict', ...pc }
     throw e
@@ -139,42 +147,52 @@ export interface ReconcileSweep {
   scanned: number
   healed: number
   outcomes: ReconcileOutcome[]
-  /** (PR #138 F3) accounts left for the next run because the sweep's deadline was reached. */
+  /** (PR #138 F3) accounts left for the next run because the sweep's deadline (or per-run cap) was reached. */
   deferred: number
+  /** (PR #138 N2) the rotation wrapped to the start during this run (a full pass completed). */
+  wrapped?: boolean
+  /** (PR #138 N2) the id after which the next run resumes (null: from the beginning). */
+  cursor?: string | null
 }
 
 // Subscriptions in these states can drift and are worth re-checking. 'expired' is
 // terminal (no further changes) so it is intentionally excluded from the sweep.
 const SWEEP_STATUSES: SubscriptionStatus[] = ['created', 'active', 'past_due', 'halted', 'cancelled']
+/** (PR #138 N2) the durable cursor of the account sweep (lib/billing/sweep-cursor.ts). */
+export const RECONCILE_SWEEP = 'reconcile'
+const CURSOR_SAVE_EVERY = 20
 
 /**
- * Sweep reconcilable subscriptions and heal drift. Iterates per status (using the
- * ts_subscriptions (status, currentEnd) index) so each query is index-served, then
- * dedupes ids across statuses.
+ * Sweep reconcilable subscriptions and heal drift. (PR #138 N2) Rotating, durable progress: the
+ * accounts are visited in ascending id order starting right after the last account the previous run
+ * handled (sweep-cursor.ts), `limit` documents per page and at most `maxAccounts` per run, until the
+ * shared cron deadline. An account deferred by the deadline or the cap is the first one of the next run,
+ * so later accounts are never starved; each id is visited at most once per run.
  */
 export async function reconcileDue(
   store: DocumentStore,
   fetcher: SubscriptionFetcher,
-  opts: { now?: number; limit?: number; paused?: boolean; env?: Record<string, string | undefined>; verifyPeriodPayment?: PeriodVerifier; deadlineAt?: number; clock?: () => number } = {},
+  opts: { now?: number; limit?: number; maxAccounts?: number; paused?: boolean; env?: Record<string, string | undefined>; verifyPeriodPayment?: PeriodVerifier; deadlineAt?: number; clock?: () => number } = {},
 ): Promise<ReconcileSweep> {
   const now = opts.now ?? Date.now()
-  const limit = opts.limit ?? 100
+  const limit = Math.max(1, opts.limit ?? 100)
+  const maxAccounts = Math.max(1, opts.maxAccounts ?? limit * SWEEP_STATUSES.length)
   const clock = opts.clock ?? Date.now
   const seen = new Set<string>()
   const outcomes: ReconcileOutcome[] = []
   let deferred = 0
+  const run = await startSweepRun(store, RECONCILE_SWEEP)
+  const rot = rotation<Subscription>(store, SUBSCRIPTIONS, run.start, limit)
+  let cursor = run.start, sinceSave = 0, stopped = false
+  const save = () => saveSweepCursor(store, RECONCILE_SWEEP, { ...run, passes: run.passes + (rot.wrapped ? 1 : 0) }, cursor, now)
 
-  for (const status of SWEEP_STATUSES) {
-    const rows = await store.query<Subscription>(SUBSCRIPTIONS, {
-      where: [{ field: 'status', op: '==', value: status }],
-      orderBy: { field: 'currentEnd', dir: 'asc' },
-      limit,
-    })
-    for (const row of rows) {
-      if (seen.has(row.id)) continue
+  for (let page = await rot.next(); page.length; page = stopped ? [] : await rot.next()) {
+    for (const row of page) {
+      if (stopped) { if (SWEEP_STATUSES.includes(row.data?.status as SubscriptionStatus) && !seen.has(row.id)) deferred++; continue }
+      if (!SWEEP_STATUSES.includes(row.data?.status as SubscriptionStatus) || seen.has(row.id)) { cursor = row.id; continue }
       // (PR #138 F3) the shared cron deadline: stop starting accounts once it is reached (the refund
-      // sweep and operator recovery keep their reserved time); the rest are picked up next run
-      if (opts.deadlineAt != null && clock() >= opts.deadlineAt) { deferred++; continue }
+      // sweep and operator recovery keep their reserved time); (N2) the next run resumes HERE
+      if ((opts.deadlineAt != null && clock() >= opts.deadlineAt) || seen.size >= maxAccounts) { stopped = true; deferred++; continue }
       seen.add(row.id)
       const fwd: ReconcileOpts = {}
       if (opts.verifyPeriodPayment) fwd.verifyPeriodPayment = opts.verifyPeriodPayment
@@ -182,10 +200,13 @@ export async function reconcileDue(
       if (opts.env !== undefined) fwd.env = opts.env
       if (opts.deadlineAt != null) fwd.deadlineAt = opts.deadlineAt
       outcomes.push(await reconcileAccount(store, fetcher, row.id, now, fwd))
+      cursor = row.id
+      if (++sinceSave >= CURSOR_SAVE_EVERY) { sinceSave = 0; await save() }
     }
   }
+  await save()
 
-  return { scanned: seen.size, healed: outcomes.filter((o) => o.healed).length, outcomes, deferred }
+  return { scanned: seen.size, healed: outcomes.filter((o) => o.healed).length, outcomes, deferred, wrapped: rot.wrapped, cursor }
 }
 
 // ── Release 1 (2026-12-22): audited, bound, idempotent operator re-verification of a pending claim ──
@@ -416,12 +437,14 @@ export async function recheckPeriodPayment(
   const memo = new Map()
   const g = await gatePeriodPayment(local, r.next, { verify: opts.verifyPeriodPayment, now, env: opts.env, source: 'reconcile', force: true, memo, verifyCtx: { planFacts: storePlanFacts(store) } })
   if (g.outcome === 'not_needed') return finish({ status: 'refused', refusal: 'no_claim', review: periodReviewDetail(local) })
+  await preloadLegacyRefunds(store, memo) // (PR #138 N1) legacy refund rows; the refund state is read in the commit
 
   // 5) ONE conditional commit: the record (recomputed from its FRESH state) + the operation's completion
   type Out = { kind: 'lost' } | { kind: 'done'; res: PeriodRecheckResult; op: OperatorOp; next: Subscription | null }
   let out: Out
   try {
-    const opRefs = [{ collection: SUBSCRIPTIONS, id: req.uid }, { collection: OPERATOR_OPS, id }, ...verifiedIndexRefs(memo)] // F4: index row in the same commit
+    const opRefs = [{ collection: SUBSCRIPTIONS, id: req.uid }, { collection: OPERATOR_OPS, id }, ...verifiedIndexRefs(memo), ...refundGuardRefs(memo, req.uid)] // F4: index row in the same commit; N1: refund state
+    let held: string[] = []
     const c = await commitWithRetry<Out>(store, opRefs, (docs) => {
       const [sd, od] = docs
       const cur = sd as Subscription | null
@@ -430,8 +453,10 @@ export async function recheckPeriodPayment(
       const close = (res: PeriodRecheckResult, next: Subscription | null): Decision<Out> => {
         const done: OperatorOp = { ...o, state: res.status === 'rechecked' ? 'completed' : 'refused', outcome: res.outcome ?? null, refusal: res.refusal ?? null,
           attemptsAfter: res.review?.attempts ?? null, pendingReason: res.review?.pendingReason ?? null, nextRecheckAt: res.review?.nextRecheckAt ?? null, updatedAt: now, completedAt: now }
-        const ix = next && res.outcome === 'verified' ? indexWritesFor(next, opRefs, docs) : []
-        return { writes: [...(next ? [{ collection: SUBSCRIPTIONS, id: req.uid, data: next }] : []), { collection: OPERATOR_OPS, id, data: done }, ...ix], result: { kind: 'done', res, op: done, next } }
+        const granted = !!next && res.outcome === 'verified'
+        const ix = granted ? indexWritesFor(next, opRefs, docs) : []
+        const gw = next ? refundGuardWrites(next, granted, granted ? [] : held, req.uid, opRefs, docs, now) : []
+        return { writes: [...(next ? [{ collection: SUBSCRIPTIONS, id: req.uid, data: next }] : []), { collection: OPERATOR_OPS, id, data: done }, ...ix, ...gw], result: { kind: 'done', res, op: done, next } }
       }
       if (!cur || cur.razorpaySubscriptionId !== p.subscriptionId) return close({ status: 'refused', refusal: 'claim_changed', review: periodReviewDetail(cur) }, null)
       const lv = cur.lastPeriodVerified
@@ -443,9 +468,11 @@ export async function recheckPeriodPayment(
         return close({ status: 'refused', refusal: p2?.state === 'mismatch' ? 'mismatch_final' : 'claim_changed', review: periodReviewDetail(cur) }, null)
       }
       const healed = keepConcurrentCancel(local, cur, r2.next, (base) => { const x = reconcileSubscription(base, snap, now, opts); return x.changed ? x.next : null }) ?? r2.next
-      const g2 = settlePeriodPayment(cur, { ...healed, cancelAtCycleEnd: healed.cancelAtCycleEnd || (cur.cancelAtCycleEnd === true && local.cancelAtCycleEnd !== true) }, { now, env: opts.env, source: 'reconcile', force: true, memo, verifierPresent: true })
+      const guard = guardMemo(memo, opRefs, docs)
+      held = guard.held
+      const g2 = settlePeriodPayment(cur, { ...healed, cancelAtCycleEnd: healed.cancelAtCycleEnd || (cur.cancelAtCycleEnd === true && local.cancelAtCycleEnd !== true) }, { now, env: opts.env, source: 'reconcile', force: true, memo: guard.memo, verifierPresent: true })
       if (g2.outcome === 'not_needed') return close({ status: 'refused', refusal: 'no_claim', review: periodReviewDetail(cur) }, null)
-      let next = g2.next
+      let next = g2.outcome === 'verified' ? g2.next : markHeldPayment(g2.next, held)
       if (next.periodPending) next = { ...next, periodPending: { ...next.periodPending, lastOperatorRecheckAt: now } }
       const outcome = g2.outcome as 'verified' | 'pending' | 'mismatch' | 'exhausted'
       return close({ status: 'rechecked', outcome, review: outcome === 'verified' ? null : periodReviewDetail(next) }, next)

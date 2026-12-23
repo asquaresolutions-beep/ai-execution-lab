@@ -224,16 +224,23 @@ export async function resolvePlanFacts(
   const provenance: PlanFactsProvenance = { endpoint: 'GET /v1/plans/:id', via: 'period_verification', subscriptionId: ctx.subscriptionId, kind: ctx.kind }
   if (live && typeof live === 'object') {
     if (live.id !== planId) return { plan: live, source: 'live', conflict: await reviewHolds(port, planId) } // the verifier reports plan_entity (mismatch)
-    const write = await port.record(live, { retrievedAt: ctx.now, provenance })
-    return { plan: live, source: 'live', conflict: write === 'conflict', write }
+    // (PR #138 N3) fail closed on EVERY path: a store error while recording / checking the review marker
+    // never reads as "no conflict" (a detected conflict is never cleared by a failed read or write, and
+    // payment evidence alone never bypasses an unresolved — or unreadable — plan-facts review)
+    let write: PlanFactsWrite
+    try { write = await port.record(live, { retrievedAt: ctx.now, provenance }) } catch { write = 'error' }
+    const conflict = write === 'conflict' || write === 'error' || (write === 'invalid' && await reviewHolds(port, planId))
+    return { plan: live, source: 'live', conflict, write }
   }
   // (PR #138 F7) a definite 'not found' still never substitutes a record, but an open review marker of
   // this plan id (or an unreadable one: fail closed) keeps the claim held instead of letting it verify
   // on a recorded amount
   if (live === 'not_found') return { plan: live, source: 'live', conflict: await reviewHolds(port, planId) }
-  const r = await port.read(planId)
+  let r: PlanFactsRead
+  try { r = await port.read(planId) } catch { r = { status: 'error' } }
   if (r.status === 'present') return { plan: recordAsPlanFacts(r.record), source: 'record', conflict: false, read: r.status }
-  return { plan: live, source: 'live', conflict: r.status === 'conflict', read: r.status }
+  // (PR #138 N3) an unreadable marker during a transient plan-read failure holds too (fail closed)
+  return { plan: live, source: 'live', conflict: r.status === 'conflict' || r.status === 'error', read: r.status }
 }
 
 // ── Pre-release inventory / backfill (operator procedure: docs/trustseal/plan-facts-backfill.md) ──

@@ -418,6 +418,9 @@ export function evaluatePeriodPayment(
   if (snap.subscriptionId !== q.subscriptionId) return { status: 'mismatch', reason: 'subscription_id' }
   if (snap.uid == null) return { status: 'unavailable', reason: 'account_unconfirmed' }
   if (snap.uid !== q.uid) return { status: 'mismatch', reason: 'account' }
+  // (PR #138 N10) a field the provider did not return is incomplete evidence — retried (pending), never
+  // a permanent mismatch and never a grant; only a value that is PRESENT and wrong is a contradiction
+  if (snap.planId == null || snap.planId === '') return { status: 'unavailable', reason: 'subscription_plan_missing' }
   if (snap.planId !== q.razorpayPlanId) return { status: 'mismatch', reason: 'plan' }
   // Stage 1: conflicting stored facts for this plan id are an owner review condition — nothing is
   // verified on this plan until it is resolved (pending, retried; never a mismatch, never a grant)
@@ -441,12 +444,16 @@ export function evaluatePeriodPayment(
   if (payment === null || payment === 'not_found') return { status: 'unavailable', reason: 'payment_not_found' }
   if (payment === 'error') return { status: 'unavailable', reason: 'payment_lookup_failed' }
   if (payment.entity != null && payment.entity !== 'payment') return { status: 'mismatch', reason: 'payment_entity' }
+  if (payment.id == null || payment.id === '') return { status: 'unavailable', reason: 'payment_id_missing' }
+  if (payment.invoiceId == null || payment.invoiceId === '') return { status: 'unavailable', reason: 'payment_invoice_missing' }
   if (payment.id !== inv.paymentId || payment.invoiceId !== inv.id) return { status: 'mismatch', reason: 'payment_invoice_link' }
   if (payment.status && DEAD_PAYMENT.has(payment.status)) return { status: 'mismatch', reason: 'payment_failed_or_refunded' }
   if (payment.status !== 'captured' || payment.captured === false) return { status: 'unavailable', reason: 'payment_not_captured' }
   if (typeof payment.amountRefunded !== 'number' || !Number.isFinite(payment.amountRefunded) || payment.amountRefunded < 0) return { status: 'unavailable', reason: 'payment_refund_state_unknown' }
   if (payment.amountRefunded > 0) return { status: 'mismatch', reason: 'payment_refunded' }
+  if (payment.currency == null || payment.currency === '') return { status: 'unavailable', reason: 'payment_currency_missing' }
   if (payment.currency !== 'INR') return { status: 'mismatch', reason: 'currency' }
+  if (typeof payment.amount !== 'number' || !Number.isFinite(payment.amount)) return { status: 'unavailable', reason: 'payment_amount_missing' }
   if (payment.amount !== expected) return amountDiffers(price.source)
   return {
     status: 'verified',
@@ -575,36 +582,63 @@ export function appendVerifiedPeriod(current: Subscription, e: PeriodEvidence): 
   return [...hist, entry].slice(-VERIFIED_PERIOD_HISTORY)
 }
 
-/**
- * PURE (PR #138 F1): does the record's open refund review hold THIS claimed period?
- *   - a PARTIAL refund of an identified earlier period holds only a claim overlapping that period; a
- *     later, distinct period (starting at or after the refunded period's end) is verified on its own
- *     evidence — its own invoice, captured and unrefunded payment, subscription, plan and amount;
- *   - every other review (full refund without a proven restore point, unclear attribution, a first
- *     payment, another subscription, contradictory refund statuses) — and any review whose period is
- *     unknown — holds every new paid period of the subscription until an operator resolves it.
- * The review itself is never closed here, and the refunded period is never extended.
- */
-export function refundReviewBlocks(sub: Subscription | null | undefined, q: { subscriptionId: string; periodStart: number; periodEnd: number }): boolean {
-  if (!openRefundReview(sub, q.subscriptionId)) return false
-  const r = (sub as Subscription).refundReview as NonNullable<Subscription['refundReview']>
-  if (r.reason !== 'partial_refund') return true
-  if (typeof r.periodEnd !== 'number' || typeof r.periodStart !== 'number') return true
-  const distinctLater = typeof q.periodStart === 'number' && typeof q.periodEnd === 'number'
-    && q.periodStart >= r.periodEnd - PERIOD_TOLERANCE_MS && q.periodEnd > r.periodEnd + PERIOD_TOLERANCE_MS
-  return !distinctLater
+type Review = NonNullable<Subscription['refundReview']>
+
+/** PURE (PR #138 N4): every refund review on the record — the primary one and the further ones. */
+export function refundReviewsOf(sub: Subscription | null | undefined): Review[] {
+  if (!sub) return []
+  const more = Array.isArray(sub.refundReviews) ? sub.refundReviews : []
+  return [...(sub.refundReview ? [sub.refundReview] : []), ...more].filter((r): r is Review => !!r && typeof r === 'object')
 }
 
-/** PURE (PR #138 F1): verified evidence that is the payment under refund review never verifies a period. */
+/** Reasons that are an integrity conflict of the whole subscription (every new paid period held). */
+const SUBSCRIPTION_WIDE_REVIEW = new Set<string>(['attribution_unclear', 'refund_status_conflict', 'first_payment_period_unknown'])
+
+/**
+ * PURE (PR #138 R1): what an open review holds.
+ *   'payment' — a refund attributed to ONE identified, verified period (a partial refund; a full refund
+ *     whose restore point is unproven; a refund of another subscription's payment): only claims
+ *     overlapping that period are held, and the refunded payment itself never verifies anything;
+ *   'subscription' — unclear attribution, contradictory refund statuses, a refunded first payment whose
+ *     period is unknown, or ANY review without a known period: every new paid period is held.
+ * A scope stored on the review can only widen the derived one, never narrow it.
+ */
+export function refundReviewScope(r: Review): 'payment' | 'subscription' {
+  if (r.scope === 'subscription' || SUBSCRIPTION_WIDE_REVIEW.has(r.reason)) return 'subscription'
+  if (typeof r.periodEnd !== 'number' || typeof r.periodStart !== 'number') return 'subscription'
+  return 'payment'
+}
+
+/**
+ * PURE (PR #138 F1, widened by R1 and N4): does any OPEN refund review of the subscription hold THIS
+ * claimed period? Every open review is checked (none is ever discarded):
+ *   - a payment-scope review holds only a claim overlapping its refunded period; a later, distinct
+ *     period (starting at or after the refunded period's end) is verified on its own evidence — its own
+ *     invoice, captured and unrefunded payment, subscription, plan, amount, currency and period;
+ *   - a subscription-scope review holds every new paid period of the subscription until an operator
+ *     resolves it (an integrity conflict invalidates even independent-looking evidence).
+ * The reviews are never closed here, and a refunded period is never extended.
+ */
+export function refundReviewBlocks(sub: Subscription | null | undefined, q: { subscriptionId: string; periodStart: number; periodEnd: number }): boolean {
+  for (const r of refundReviewsOf(sub)) {
+    if (r.resolvedAt != null || !q.subscriptionId || r.subscriptionId !== q.subscriptionId) continue
+    if (refundReviewScope(r) === 'subscription') return true
+    const distinctLater = typeof q.periodStart === 'number' && typeof q.periodEnd === 'number'
+      && q.periodStart >= (r.periodEnd as number) - PERIOD_TOLERANCE_MS && q.periodEnd > (r.periodEnd as number) + PERIOD_TOLERANCE_MS
+    if (!distinctLater) return true
+  }
+  return false
+}
+
+/** PURE (PR #138 F1/N4): verified evidence that is a payment under (any open) refund review never verifies a period. */
 function refundedEvidence(sub: Subscription | null | undefined, check: PeriodCheck | undefined): boolean {
-  const r = sub?.refundReview
-  return !!r && r.resolvedAt == null && check?.status === 'verified' && check.evidence.paymentId === r.paymentId
+  if (check?.status !== 'verified') return false
+  return refundReviewsOf(sub).some((r) => r.resolvedAt == null && check.evidence.paymentId === r.paymentId)
 }
 
 /** PURE (2026-12-22): an OPEN refund review of subscription `S` on the record (see refundReviewBlocks for which claims it holds). */
 export function openRefundReview(sub: Subscription | null | undefined, S: string | null | undefined): boolean {
-  const r = sub?.refundReview
-  return !!r && !!S && r.resolvedAt == null && r.subscriptionId === S
+  return !!S && refundReviewsOf(sub).some((r) => r.resolvedAt == null && r.subscriptionId === S)
 }
 
 /** PURE: memo key of one verification (subscription, kind, plan, price, claimed period, webhook references). */

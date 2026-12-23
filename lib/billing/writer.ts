@@ -27,6 +27,7 @@ import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, B
 import { gatePeriodPayment, settlePeriodPayment, periodReviewDetail } from './period-payment.ts'
 import type { PeriodVerifier, PeriodOutcome, PeriodReviewDetail, PeriodCheck } from './period-payment.ts'
 import { storePlanFacts } from './plan-facts.ts'
+import { preloadLegacyRefunds, refundGuardRefs, guardMemo, refundGuardWrites, markHeldPayment } from './refund-guard.ts'
 import { commitWithRetry } from './atomic.ts'
 import type { DocRef } from './atomic.ts'
 import { deriveEntitlement } from './model.ts'
@@ -225,17 +226,24 @@ export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubE
   // 2) conditional commit: recompute the transition from the FRESH record each attempt and settle the
   //    claim with the memoised check only (an older pending decision never overwrites a newer state).
   let periodVerification: PeriodVerificationReport | undefined
+  // (PR #138 N1) a refund of the verified payment that landed after the provider read holds the grant:
+  // legacy ledger rows are checked here, the payment's refund state document INSIDE the commit
+  await preloadLegacyRefunds(store, memo)
   const ixRefs = verifiedIndexRefs(memo)
+  const refs = [...ixRefs, ...refundGuardRefs(memo, uid)]
   const c = await commitSubscription(store, uid, (cur, extra) => {
     periodVerification = undefined
     const raw = applyTransition(cur, event, opts)
     if (!raw || raw === cur) return { next: null }
     const candidate = cur ? keepConcurrentCancel(pre, cur, raw, (base) => { const x = applyTransition(base, event, opts); return x === base ? null : x }) : raw
     if (!candidate) return { next: null }
-    const g = settlePeriodPayment(cur, candidate, { ...gateOpts, verifierPresent: !!opts.verifyPeriodPayment })
+    const guard = guardMemo(memo, refs, extra)
+    const g0 = settlePeriodPayment(cur, candidate, { ...gateOpts, memo: guard.memo, verifierPresent: !!opts.verifyPeriodPayment })
+    const granted = g0.outcome === 'verified'
+    const g = granted ? g0 : { ...g0, next: markHeldPayment(g0.next, guard.held) }
     periodVerification = periodVerificationReport(g)
-    return { next: g.next, extra: g.outcome === 'verified' ? indexWritesFor(g.next, ixRefs, extra) : [] }
-  }, { label: 'webhook.apply', extraRefs: ixRefs })
+    return { next: g.next, extra: [...(granted ? indexWritesFor(g.next, refs, extra) : []), ...refundGuardWrites(g.next, granted, granted ? [] : guard.held, uid, refs, extra, now)] }
+  }, { label: 'webhook.apply', extraRefs: refs })
   const current = c.current
   const next = c.written
 

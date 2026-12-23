@@ -112,6 +112,13 @@ export interface Subscription {
   refundCorrections?: RefundCorrection[] | null
   /** (2026-12-22) An open (or the last resolved) refund review of this subscription. */
   refundReview?: RefundReview | null
+  /**
+   * (PR #138 N4/R1) Further refund reviews of OTHER payments, opened while `refundReview` was already
+   * open for an earlier payment. A second (possibly stronger) conflict is never discarded: every open
+   * review here holds what its own scope holds (period-payment.ts refundReviewBlocks), and each one is
+   * resolved separately (refunds.ts resolveRefundReview). Bounded (resolved entries are dropped first).
+   */
+  refundReviews?: RefundReview[] | null
 }
 
 /**
@@ -210,6 +217,14 @@ export interface RefundReview {
    */
   periodStart?: number | null
   periodEnd?: number | null
+  /**
+   * (PR #138 R1) What the review holds while open. 'payment': only claims overlapping the refunded
+   * payment's own verified period (a later, distinct period is verified on its own evidence).
+   * 'subscription': every new paid period of the subscription (an integrity conflict: unclear
+   * attribution, contradictory refund statuses, or an unknown period). Absent on reviews recorded before
+   * this field: derived from reason and period (refundReviewScope); never narrower than stored.
+   */
+  scope?: 'payment' | 'subscription'
   openedAt: number
   source: 'webhook' | 'reconcile'
   resolvedAt: number | null

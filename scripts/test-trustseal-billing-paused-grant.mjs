@@ -33,8 +33,13 @@ function fakeStore() {
     async delete(c, id) { m.delete(k(c, id)) },
     async query(c, opts = {}) {
       let rows = [...m.entries()].filter(([key]) => key.startsWith(c + '/')).map(([key, data]) => ({ id: key.slice(c.length + 1), data: clone(data) }))
-      for (const f of opts.where || []) rows = rows.filter((r) => r.data[f.field] === f.value)
-      if (opts.orderBy) rows.sort((a, b) => ((a.data[opts.orderBy.field] ?? 0) - (b.data[opts.orderBy.field] ?? 0)) * (opts.orderBy.dir === 'desc' ? -1 : 1))
+      // ADDED 2026-12-23 (PR #138 N2/N5): the fake query honours the comparison operator and orderBy (the sweeps'
+      // keyset cursor: id > cursor, ordered by id) like Firestore; equality filters behave exactly as before
+      const __v = (r, f) => r.data[f]
+      const __ok = (a, op, b) => op === '>' ? a != null && a > b : op === '>=' ? a != null && a >= b : op === '<' ? a != null && a < b : op === '<=' ? a != null && a <= b : op === '!=' ? a !== b : a === b
+      for (const f of opts.where || []) rows = rows.filter((r) => __ok(__v(r, f.field), f.op, f.value))
+      if (opts.orderBy && opts.orderBy.field === 'id') rows = rows.filter((r) => r.data.id != null).sort((a, b) => (a.data.id < b.data.id ? -1 : a.data.id > b.data.id ? 1 : 0) * (opts.orderBy.dir === 'desc' ? -1 : 1))
+      else if (opts.orderBy) rows.sort((a, b) => ((a.data[opts.orderBy.field] ?? 0) - (b.data[opts.orderBy.field] ?? 0)) * (opts.orderBy.dir === 'desc' ? -1 : 1))
       return opts.limit ? rows.slice(0, opts.limit) : rows
     },
     async increment() { return 0 },

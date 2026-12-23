@@ -194,7 +194,7 @@ test('emulator: a cancellation scheduled while a renewal is being verified is ke
   const res2 = await WR.applyAndUpsert(s2, renewal(W, uid2, `evt_syn_emu_c2_${run}`), { env: ENV, verifyPeriodPayment: verifier(PP, 'paid').verify, now: NOW })
   const r2 = (await s2.get(M.SUBSCRIPTIONS, uid2)).data
   assert.equal(s2.rejected, 1, 'the storage rejected exactly the commit prepared before the cancel')
-  assert.equal(res2.periodVerification?.outcome, 'verified')
+  assert.equal(res2.periodVerification?.outcome, 'verified', JSON.stringify((await s2.get(M.SUBSCRIPTIONS, uid2)).data.periodPending))
   assert.equal(r2.currentEnd, T + 50 * DAY)
   assert.equal(r2.cancelAtCycleEnd, true, 'the concurrent cancel survives the recomputed renewal')
 })
@@ -239,4 +239,80 @@ test('emulator: no stale pending decision or pending checkout replaces a verifie
   assert.equal(after.version, before, 'nothing written')
   assert.equal(after.data.razorpaySubscriptionId, SUB)
   assert.equal(after.data.status, 'active')
+})
+
+// ── PR #138 second corrective pass (2026-12-23): ADDED storage-level checks of N1 and N2/N5 ──────────
+test('emulator (N2/N5): the keyset page query (id > cursor, ordered by id) is served without a composite index and rotates over every document', { skip }, async () => {
+  const SC = await imp('lib/billing/sweep-cursor.ts')
+  const s = new FA.FirestoreStore()
+  const CK = `ts_emulator_sweep_${run}`
+  const ids = ['k_00', 'k_01', 'k_02', 'k_03', 'k_04', 'k_05', 'k_06']
+  for (const id of [...ids].reverse()) await s.set(CK, id, { status: 'active' }) // written out of order
+  assert.deepEqual((await SC.pageAfter(s, CK, null, 3)).map((r) => r.id), ['k_00', 'k_01', 'k_02'])
+  assert.deepEqual((await SC.pageAfter(s, CK, 'k_02', 3)).map((r) => r.id), ['k_03', 'k_04', 'k_05'])
+  assert.deepEqual((await SC.pageAfter(s, CK, 'k_06', 3)).map((r) => r.id), [])
+  // a rotation from a cursor in the middle visits each id exactly once, wrapping to the start
+  const rot = SC.rotation(s, CK, 'k_03', 2)
+  const seen = []
+  for (let p = await rot.next(); p.length; p = await rot.next()) seen.push(...p.map((r) => r.id))
+  assert.deepEqual(seen, ['k_04', 'k_05', 'k_06', 'k_00', 'k_01', 'k_02', 'k_03'])
+  assert.equal(rot.wrapped, true)
+  // a removed cursor document and a new document between runs
+  await s.delete(CK, 'k_04')
+  await s.set(CK, 'k_00a', { status: 'active' })
+  const rot2 = SC.rotation(s, CK, 'k_04', 10)
+  const seen2 = []
+  for (let p = await rot2.next(); p.length; p = await rot2.next()) seen2.push(...p.map((r) => r.id))
+  assert.deepEqual(seen2, ['k_05', 'k_06', 'k_00', 'k_00a', 'k_01', 'k_02', 'k_03'])
+})
+
+test('emulator (N2/N5): the cursor save is a conditional commit — a concurrent run never moves another run\'s progress', { skip }, async () => {
+  const SC = await imp('lib/billing/sweep-cursor.ts')
+  const s = new FA.FirestoreStore()
+  const name = `emu_${run}`
+  const a = await SC.startSweepRun(s, name), b = await SC.startSweepRun(s, name)
+  assert.equal(await SC.saveSweepCursor(s, name, a, 'k_02', NOW), true)
+  assert.equal(await SC.saveSweepCursor(s, name, b, 'k_06', NOW), false)
+  assert.equal((await SC.readSweepCursor(s, name)).cursor, 'k_02')
+  assert.equal(await SC.saveSweepCursor(s, name, a, 'k_03', NOW), true, 'the same run keeps advancing')
+  const c = await SC.startSweepRun(s, name)
+  assert.equal(c.start, 'k_03')
+})
+
+test('emulator (N1): a refund recorded inside the renewal commit window is seen — the storage rejects the grant, the re-read holds it', { skip }, async () => {
+  const { M, W, WR, PP } = await billing()
+  const uid = `user_syn_emu_n1_${run}`
+  const pid = payIdFor(T + 50 * DAY)
+  const s = counted(new FA.FirestoreStore())
+  await s.set(M.SUBSCRIPTIONS, uid, paying(uid))
+  // after the commit read the payment's (absent) refund state, another writer records a processed refund
+  s.afterRead(M.REFUND_PAYMENTS, pid, () => new FA.FirestoreStore().set(M.REFUND_PAYMENTS, pid, { paymentId: pid, rows: { rf_emu: { amount: 49900, status: 'processed', conflictingStatus: null } }, updatedAt: NOW }))
+  const res = await WR.applyAndUpsert(s, renewal(W, uid, `evt_syn_emu_n1_${run}`), { env: ENV, verifyPeriodPayment: verifier(PP, 'paid').verify, now: NOW })
+  const r = (await s.get(M.SUBSCRIPTIONS, uid)).data
+  assert.equal(s.rejected, 1, 'the storage rejected the grant prepared before the refund')
+  assert.notEqual(res.periodVerification?.outcome, 'verified')
+  assert.equal(r.currentEnd, T + 20 * DAY, 'the new paid period is not granted')
+  assert.equal(r.periodPending?.reason, 'payment_refund_detected')
+  assert.equal(r.periodPending?.paymentId, pid)
+  // (earlier tests of this file index the same synthetic payment id for OTHER accounts)
+  assert.notEqual((await s.get(M.PAYMENT_INDEX, pid))?.data?.uid, uid, 'the held payment is not indexed to this account')
+  // control: without a refund the same renewal is granted, and the grant wrote the payment's guard state
+  const uid2 = `user_syn_emu_n1b_${run}`
+  const SUB2 = `sub_syn_emu_n1b_${run}`
+  const s2 = new FA.FirestoreStore()
+  await s2.set(M.SUBSCRIPTIONS, uid2, { ...paying(uid2), razorpaySubscriptionId: SUB2 })
+  const ev2 = W.parseRazorpayEvent({ entity: 'event', event: 'subscription.charged', created_at: S(T + 20 * DAY + HOUR), payload: {
+    subscription: { entity: { id: SUB2, plan_id: 'plan_syn_pro_m', status: 'active', paid_count: 2, current_start: S(T + 20 * DAY), current_end: S(T + 50 * DAY), cancel_at_cycle_end: false, notes: { uid: uid2 } } },
+    payment: { entity: { id: `${pid}_b`, amount: 49900, currency: 'INR', status: 'captured' } }, invoice: { entity: { id: `inv_syn_emu_n1b_${run}` } } } }, `evt_syn_emu_n1b_${run}`)
+  const vb = { verify: async (q) => { // its own synthetic invoice + payment (a distinct payment id)
+    const plan = { id: q.razorpayPlanId, amount: 49900, currency: 'INR', period: 'monthly', intervalCount: 1 }
+    const iid = `inv_syn_emu_n1b_${run}`, p2 = `${pid}_b`
+    const inv = { id: iid, status: 'paid', subscriptionId: q.subscriptionId, paymentId: p2, amountPaid: 49900, currency: 'INR', billingStart: q.periodStart, billingEnd: q.periodEnd }
+    const pay = { id: p2, entity: 'payment', status: 'captured', captured: true, invoiceId: iid, amount: 49900, currency: 'INR', amountRefunded: 0 }
+    return PP.evaluatePeriodPayment(q, { subscriptionId: q.subscriptionId, uid: q.uid, planId: q.razorpayPlanId }, [inv], pay, T, plan)
+  } }
+  const res2 = await WR.applyAndUpsert(s2, ev2, { env: ENV, verifyPeriodPayment: vb.verify, now: NOW })
+  assert.equal(res2.periodVerification?.outcome, 'verified', JSON.stringify((await s2.get(M.SUBSCRIPTIONS, uid2)).data.periodPending))
+  assert.equal((await s2.get(M.SUBSCRIPTIONS, uid2)).data.currentEnd, T + 50 * DAY)
+  assert.equal((await s2.get(M.REFUND_PAYMENTS, `${pid}_b`))?.data?.guardOnly, true)
 })

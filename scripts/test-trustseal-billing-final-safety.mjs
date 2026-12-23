@@ -61,7 +61,13 @@ function store(rec, { native = false } = {}) {
     async query(c, o = {}) {
       s._fault('query', c)
       let rows = s._all(c)
-      for (const f of o.where || []) rows = rows.filter((r) => getPath(r.data, f.field) === f.value)
+      // ADDED 2026-12-23 (PR #138 N2/N5): the fake query honours the comparison operator and orderBy (the sweeps'
+      // keyset cursor: id > cursor, ordered by id) like Firestore; equality filters behave exactly as before
+      const opts = o
+      const __v = (r, f) => getPath(r.data, f)
+      const __ok = (a, op, b) => op === '>' ? a != null && a > b : op === '>=' ? a != null && a >= b : op === '<' ? a != null && a < b : op === '<=' ? a != null && a <= b : op === '!=' ? a !== b : a === b
+      for (const f of opts.where || []) rows = rows.filter((r) => __ok(__v(r, f.field), f.op, f.value))
+      if (o.orderBy) { const fld = o.orderBy.field, d = o.orderBy.dir === 'desc' ? -1 : 1; rows = rows.filter((r) => __v(r, fld) != null).sort((a, b) => (__v(a, fld) < __v(b, fld) ? -d : __v(a, fld) > __v(b, fld) ? d : 0)) }
       return o.limit ? rows.slice(0, o.limit) : rows
     },
     async increment(c, id, f, by) { const cur = m.get(k(c, id)) || {}; const n = (cur[f] ?? 0) + by; put(c, id, { ...cur, [f]: n }); return n },
@@ -728,7 +734,15 @@ for (const native of [false, true]) {
   const r2 = recOf(s2)
   s2._set(M.SUBSCRIPTIONS, UID, { ...r2, verifiedPeriods: r2.verifiedPeriods.map((x) => { const y = { ...x }; delete y.previousEnd; return y }) })
   const f2 = await refund(s2, refundEvt('refund.processed', { id: 'rf_f1_f', paymentId: P1, amount: 49900 }))
-  ok('F1: a FULL refund held for review (no proven restore point) still holds the later period', f2.outcome === 'review_opened' && recOf(s2).refundReview.reason === 'restore_point_unproven' && heldBy(s2, await later(s2)))
+  // CHANGED 2026-12-23 (PR #138 R1, supersedes F1's partial-only rule): a full refund whose restore point is
+  // unproven is a PAYMENT-scope review — its own period is never shortened by guessing and the review stays
+  // open, but a later, distinct period with its own verified payment is no longer held by it
+  const rv2 = clone(recOf(s2).refundReview)
+  const v2 = await later(s2)
+  ok('F1/R1: a FULL refund held for review (no proven restore point) → the review stays open and the refunded period is not touched; the later distinct paid period verifies on its own evidence',
+    f2.outcome === 'review_opened' && rv2.reason === 'restore_point_unproven' && rv2.scope === 'payment' && v2.calls.length === 1 &&
+    JSON.stringify(recOf(s2).refundReview) === JSON.stringify(rv2) && recOf(s2).currentEnd === T + 80 * DAY && recOf(s2).lastPeriodVerified?.paymentId === P2pay &&
+    recOf(s2).verifiedPeriods.find((x) => x.paymentId === P1)?.periodEnd === T + 50 * DAY && !(recOf(s2).refundCorrections ?? []).length)
   const s3 = await renewed(1)
   s3._set(M.SUBSCRIPTIONS, UID, { ...recOf(s3), refundReview: { subscriptionId: SUB, paymentId: P1, invoiceId: null, reason: 'attribution_unclear', refundedAmount: 49900, paymentAmount: 49900, refundIds: ['rf_u'], periodStart: T + 20 * DAY, periodEnd: T + 50 * DAY, openedAt: NOW, source: 'webhook', resolvedAt: null } })
   ok('F1: an attribution-unclear review still holds the later period', heldBy(s3, await later(s3)))
@@ -985,6 +999,423 @@ for (const native of [false, true]) {
   s._set(M.SUBSCRIPTIONS, UID, { ...r0, lastPeriodVerified: up(r0.lastPeriodVerified), verifiedPeriods: r0.verifiedPeriods.map(up) })
   const f = await refund(s, refundEvt('refund.processed', { id: 'rfnd_syn_x46', paymentId: P1, amount: PRICE.plan_syn_bus_m }))
   ok('X46: a full refund of an upgrade period → review (attribution_unclear); no automatic Business → Pro, period not shortened', f.outcome === 'review_opened' && recOf(s).refundReview?.reason === 'attribution_unclear' && recOf(s).currentEnd === T + 50 * DAY && recOf(s).plan === 'business')
+}
+
+// ══ PR #138 SECOND CORRECTIVE PASS (2026-12-23): N1, N2, N3, N4, N5, N10, R1 — ALL ADDED ══════════
+const SP_P3 = snapOf({ currentStart: T + 80 * DAY, currentEnd: T + 110 * DAY }) // a third paid period (after P2)
+const P3pay = payIdFor(T + 110 * DAY)
+const audits = (s, action) => s._all(M.AUDIT_LOG).filter((a) => a.data.action === action)
+
+// ── N10. missing Razorpay fields: retryable unavailable, never a permanent mismatch, never a grant ──
+{
+  const q = { uid: UID, subscriptionId: SUB, kind: 'renewal', razorpayPlanId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', pricing: 'plan', catalogAmountPaise: 49900, recordedAmountPaise: null, expectedAmountPaise: null, periodStart: T + 20 * DAY, periodEnd: T + 50 * DAY, invoiceId: null, paymentId: null }
+  const plan = { id: 'plan_syn_pro_m', amount: 49900, currency: 'INR', period: 'monthly', intervalCount: 1 }
+  const snap = { subscriptionId: SUB, uid: UID, planId: 'plan_syn_pro_m' }
+  const inv = { id: 'inv_n10', status: 'paid', subscriptionId: SUB, paymentId: 'pay_n10', amountPaid: 49900, currency: 'INR', billingStart: q.periodStart, billingEnd: q.periodEnd }
+  const pay = { id: 'pay_n10', entity: 'payment', status: 'captured', captured: true, invoiceId: 'inv_n10', amount: 49900, currency: 'INR', amountRefunded: 0 }
+  const ev = (o = {}) => PP.evaluatePeriodPayment(q, { ...snap, ...(o.snap ?? {}) }, [{ ...inv, ...(o.inv ?? {}) }], { ...pay, ...(o.pay ?? {}) }, T, plan)
+  ok('N10: control — complete evidence verifies', ev().status === 'verified')
+  const missing = [
+    ['subscription plan id', { snap: { planId: null } }, 'subscription_plan_missing'],
+    ['subscription plan id (empty)', { snap: { planId: '' } }, 'subscription_plan_missing'],
+    ['payment invoice id', { pay: { invoiceId: null } }, 'payment_invoice_missing'],
+    ['payment id', { pay: { id: null } }, 'payment_id_missing'],
+    ['payment currency', { pay: { currency: null } }, 'payment_currency_missing'],
+    ['payment amount', { pay: { amount: null } }, 'payment_amount_missing'],
+    ['payment amount (undefined)', { pay: { amount: undefined } }, 'payment_amount_missing'],
+    ['invoice currency', { inv: { currency: null } }, 'invoice_currency_missing'],
+    ['invoice amount', { inv: { amountPaid: null } }, 'invoice_amount_missing'],
+  ]
+  for (const [what, o, reason] of missing) {
+    const c = ev(o)
+    ok(`N10: missing ${what} → unavailable (${reason}), not a mismatch`, c.status === 'unavailable' && c.reason === reason)
+  }
+  const contradictions = [
+    ['a different plan id', { snap: { planId: 'plan_syn_pro_y' } }, 'plan'],
+    ['another invoice on the payment', { pay: { invoiceId: 'inv_other' } }, 'payment_invoice_link'],
+    ['a wrong currency', { pay: { currency: 'USD' } }, 'currency'],
+    ['a wrong amount', { pay: { amount: 100 } }, null],
+    ['a refunded payment', { pay: { amountRefunded: 100 } }, 'payment_refunded'],
+    ['a refunded status', { pay: { status: 'refunded' } }, 'payment_failed_or_refunded'],
+  ]
+  for (const [what, o, reason] of contradictions) {
+    const c = ev(o)
+    ok(`N10: a real contradiction (${what}) is still a mismatch`, c.status === 'mismatch' && (reason == null || c.reason === reason))
+  }
+  // an incomplete provider response, then a complete one on retry
+  for (const [what, o] of missing.slice(0, 6)) {
+    const s = store(pro())
+    let complete = false
+    const v = { verify: async (qq) => {
+      const base = verifier('paid')
+      const c = await base.verify(qq)
+      if (complete || c.status !== 'verified') return c
+      const pid = payIdFor(qq.periodEnd), iid = 'inv_syn_' + S(qq.periodEnd)
+      const i = { id: iid, status: 'paid', subscriptionId: qq.subscriptionId, paymentId: pid, amountPaid: 49900, currency: 'INR', billingStart: qq.periodStart, billingEnd: qq.periodEnd }
+      const p = { id: pid, entity: 'payment', status: 'captured', captured: true, invoiceId: iid, amount: 49900, currency: 'INR', amountRefunded: 0 }
+      return PP.evaluatePeriodPayment(qq, { subscriptionId: qq.subscriptionId, uid: qq.uid, planId: qq.razorpayPlanId, ...(o.snap ?? {}) }, [{ ...i, ...(o.inv ?? {}) }], { ...p, ...(o.pay ?? {}) }, T, plan)
+    } }
+    await reconcile(s, v, NOW)
+    const r1 = recOf(s)
+    ok(`N10: incomplete response (${what}) → pending (retried), not a mismatch; nothing granted or extended`, r1.periodPending?.state === 'pending' && r1.currentEnd === T + 20 * DAY && !r1.lastPeriodVerified)
+    complete = true
+    await reconcile(s, v, NOW + DAY)
+    ok(`N10: a complete response on retry (${what}) → verified and extended`, extendedTo(s, T + 50 * DAY))
+  }
+}
+
+// ── N3. unreadable plan-review state fails closed on every path ──────────────────────────────────
+{
+  const PFID = (id) => PF.planFactsDocId('test', id)
+  const port = (s) => PF.storePlanFacts(s, 'test')
+  const live = facts('plan_syn_pro_m')
+  const ctx = { now: T, subscriptionId: SUB, kind: 'renewal' }
+  const run = async (lv, faults, seed) => { const s = store(); if (seed) seed(s); s.faults.push(...faults); return PF.resolvePlanFacts(lv, 'plan_syn_pro_m', port(s), ctx) }
+  ok('N3: control — live success, clean store → no conflict (recorded)', (await run(live, [])).conflict === false)
+  ok('N3: live success + review-marker read failure → conflict (fail closed)', (await run(live, [{ op: 'get', c: M.PLAN_FACTS_REVIEW }])).conflict === true)
+  ok('N3: live success + record write failure → conflict (fail closed)', (await run(live, [{ op: 'create', c: M.PLAN_FACTS }])).conflict === true)
+  ok('N3: live success + conflicting record + review write failure → still a conflict (F6)', (await run(facts('plan_syn_pro_m', { amount: 1 }), [{ op: 'create', c: M.PLAN_FACTS_REVIEW }], (s) => s._set(M.PLAN_FACTS, PFID('plan_syn_pro_m'), { planId: 'plan_syn_pro_m', mode: 'test', amount: 49900, currency: 'INR', period: 'monthly', intervalCount: 1, retrievedAt: T, source: 'razorpay_plan_api', provenance: prov }))).conflict === true)
+  ok('N3: live success + an existing review marker → conflict', (await run(live, [], (s) => s._set(M.PLAN_FACTS_REVIEW, PFID('plan_syn_pro_m'), { planId: 'plan_syn_pro_m', reason: 'facts_differ' }))).conflict === true)
+  ok('N3: live incomplete facts (invalid) + a review marker → conflict; + an unreadable marker → conflict; clean → no conflict',
+    (await run(facts('plan_syn_pro_m', { amount: null }), [], (s) => s._set(M.PLAN_FACTS_REVIEW, PFID('plan_syn_pro_m'), { planId: 'plan_syn_pro_m', reason: 'facts_differ' }))).conflict === true &&
+    (await run(facts('plan_syn_pro_m', { amount: null }), [{ op: 'get', c: M.PLAN_FACTS_REVIEW }])).conflict === true &&
+    (await run(facts('plan_syn_pro_m', { amount: null }), [])).conflict === false)
+  ok('N3: transient live failure + marker read failure → conflict (fail closed)', (await run('error', [{ op: 'get', c: M.PLAN_FACTS_REVIEW }])).conflict === true && (await run(null, [{ op: 'get', c: M.PLAN_FACTS_REVIEW }])).conflict === true)
+  ok('N3: transient live failure + record read failure → conflict', (await run('error', [{ op: 'get', c: M.PLAN_FACTS }])).conflict === true)
+  ok('N3: not_found + marker read failure → conflict', (await run('not_found', [{ op: 'get', c: M.PLAN_FACTS_REVIEW }])).conflict === true)
+  ok('N3: plan id mismatch + marker read failure → conflict', (await run(facts('plan_syn_other'), [{ op: 'get', c: M.PLAN_FACTS_REVIEW }])).conflict === true)
+  const throwing = { mode: 'test', async read() { throw new Error('boom') }, async record() { throw new Error('boom') } }
+  ok('N3: a port that throws (read or write) → conflict on every path',
+    (await PF.resolvePlanFacts(live, 'plan_syn_pro_m', throwing, ctx)).conflict === true && (await PF.resolvePlanFacts('error', 'plan_syn_pro_m', throwing, ctx)).conflict === true &&
+    (await PF.resolvePlanFacts('not_found', 'plan_syn_pro_m', throwing, ctx)).conflict === true)
+  // end to end: payment evidence alone never bypasses an unreadable plan-facts review
+  const s = store(pro())
+  const base = verifier('paid')
+  const v = { verify: async (qq, vctx) => {
+    const f = await PF.resolvePlanFacts(facts(qq.razorpayPlanId), qq.razorpayPlanId, vctx?.planFacts, { now: T, subscriptionId: qq.subscriptionId, kind: qq.kind })
+    const c = await base.verify(qq)
+    return f.conflict ? { status: 'unavailable', reason: 'plan_facts_conflict' } : c
+  } }
+  s.faults.push({ op: 'get', c: M.PLAN_FACTS_REVIEW })
+  await reconcile(s, v, NOW)
+  ok('N3: end to end — a store failure on the review marker keeps the renewal pending (plan_facts_conflict), not extended', recOf(s).periodPending?.reason === 'plan_facts_conflict' && recOf(s).currentEnd === T + 20 * DAY)
+  await reconcile(s, v, NOW + DAY)
+  ok('N3: end to end — once the store reads again the same claim verifies (the failure never became a clear result or a mismatch)', extendedTo(s, T + 50 * DAY))
+}
+
+// ── R1. every refund-review reason followed by a legitimate paid renewal ──────────────────────────
+{
+  const review = (o) => ({ subscriptionId: SUB, paymentId: P1, invoiceId: null, refundedAmount: 20000, paymentAmount: 49900, refundIds: ['rf_r1'], periodStart: T + 20 * DAY, periodEnd: T + 50 * DAY, openedAt: NOW, source: 'webhook', resolvedAt: null, resolvedBy: null, resolution: null, ...o })
+  const later = async (s) => { const v = verifier('paid'); await reconcile(s, v, T + 51 * DAY, laterSnap); return v }
+  const cases = [
+    ['partial_refund', {}, 'payment'],
+    ['restore_point_unproven', { refundedAmount: 49900 }, 'payment'],
+    ['previous_period_refunded', { refundedAmount: 49900 }, 'payment'],
+    ['subscription_changed', { subscriptionId: 'sub_syn_old', refundedAmount: 49900 }, 'payment'],
+    ['attribution_unclear', { refundedAmount: 49900 }, 'subscription'],
+    ['refund_status_conflict', {}, 'subscription'],
+    ['first_payment_period_unknown', { paymentId: 'pay_syn_first', periodStart: null, periodEnd: null, refundedAmount: 49900 }, 'subscription'],
+    ['first_payment_period_unknown (a period recorded anyway)', { reason: 'first_payment_period_unknown', paymentId: 'pay_syn_first', refundedAmount: 49900 }, 'subscription'],
+    ['partial_refund (period unknown)', { reason: 'partial_refund', periodStart: null, periodEnd: null }, 'subscription'],
+    ['partial_refund (stored scope subscription)', { reason: 'partial_refund', scope: 'subscription' }, 'subscription'],
+  ]
+  for (const [label, o, scope] of cases) {
+    const reason = o.reason ?? label
+    const s = await renewed(1)
+    const rv = review({ reason, ...o })
+    s._set(M.SUBSCRIPTIONS, UID, { ...recOf(s), refundReview: rv })
+    ok(`R1 ${label}: derived scope is ${scope}`, PP.refundReviewScope(rv) === scope)
+    const v = await later(s)
+    const r = recOf(s)
+    if (scope === 'payment') {
+      ok(`R1 ${label}: a later, distinct, independently verified paid period is granted on its own evidence (one provider check)`, v.calls.length === 1 && r.currentEnd === T + 80 * DAY && r.lastPeriodVerified?.paymentId === P2pay)
+    } else {
+      ok(`R1 ${label}: an integrity conflict holds the later period (no provider call, pending refund_review_open, not extended)`, v.calls.length === 0 && r.currentEnd === T + 50 * DAY && r.periodPending?.reason === 'refund_review_open')
+    }
+    ok(`R1 ${label}: the review stays open and unchanged; the refunded period is never extended or shortened by guessing`, JSON.stringify(r.refundReview) === JSON.stringify(rv) && r.verifiedPeriods.find((x) => x.paymentId === P1)?.periodEnd === T + 50 * DAY && !(r.refundCorrections ?? []).length)
+    if (scope === 'subscription' && rv.subscriptionId === SUB) {
+      // the audited owner-resolution workflow (the route stays disabled; the library takes only a verified identity)
+      const forged = await RF.resolveRefundReview(s, { uid: UID, paymentId: rv.paymentId, resolution: 'keep_access', operator: 'Owner Name', reason: 'goodwill confirmed by owner' }, { now: T + 52 * DAY })
+      ok(`R1 ${label}: a caller-supplied operator name is refused (only the verified fb-<uid> identity is accepted)`, forged.status === 'refused' && forged.refusal === 'invalid_request' && recOf(s).refundReview.resolvedAt === null)
+      const k = await RF.resolveRefundReview(s, { uid: UID, paymentId: rv.paymentId, resolution: 'keep_access', operator: 'fb-opsAA', reason: 'goodwill confirmed by owner' }, { now: T + 52 * DAY })
+      const au = audits(s, 'billing.refund_review_resolved').find((a) => a.data.meta.paymentId === rv.paymentId)
+      ok(`R1 ${label}: owner resolution is audited with the request, decision and outcome`, k.status === 'resolved' && recOf(s).refundReview.resolvedBy === 'operator:fb-opsAA' && au?.data.actor === 'operator:fb-opsAA' && au.data.meta.outcome === 'resolved' && au.data.meta.review?.reason === reason && au.data.meta.review?.scope === 'subscription')
+      const v2 = await later(s)
+      ok(`R1 ${label}: after the owner resolved it, the legitimate paid renewal is verified on its own evidence`, v2.calls.length === 1 && recOf(s).currentEnd === T + 80 * DAY)
+    }
+  }
+  // the refunded payment itself never verifies anything, whatever the scope
+  {
+    const s = await renewed(1)
+    s._set(M.SUBSCRIPTIONS, UID, { ...recOf(s), refundReview: review({ reason: 'restore_point_unproven', refundedAmount: 49900 }) })
+    const base = verifier('paid')
+    const sneaky = { verify: async (qq) => { const c = await base.verify(qq); return c.status === 'verified' ? { ...c, evidence: { ...c.evidence, paymentId: P1 } } : c } }
+    await reconcile(s, sneaky, T + 51 * DAY, laterSnap)
+    ok('R1: evidence naming the refunded payment under a payment-scope review never verifies a period', recOf(s).currentEnd === T + 50 * DAY)
+    const s2 = await renewed(1)
+    s2._set(M.SUBSCRIPTIONS, UID, { ...recOf(s2), refundReview: review({ reason: 'restore_point_unproven', refundedAmount: 49900 }) })
+    await reconcile(s2, verifier('refunded'), T + 51 * DAY, laterSnap)
+    ok('R1: a later period whose own payment is refunded is not granted under a payment-scope review', recOf(s2).currentEnd === T + 50 * DAY)
+    const s3 = await renewed(1)
+    s3._set(M.SUBSCRIPTIONS, UID, { ...recOf(s3), refundReview: review({ reason: 'restore_point_unproven', refundedAmount: 49900 }) })
+    const v3 = verifier('paid')
+    await reconcile(s3, v3, T + 41 * DAY, snapOf({ currentStart: T + 40 * DAY, currentEnd: T + 80 * DAY }))
+    ok('R1: a claim overlapping the refunded period stays held under a payment-scope review (no provider call)', v3.calls.length === 0 && recOf(s3).currentEnd === T + 50 * DAY)
+  }
+  // a real full refund without a proven restore point: revoke_period is refused (no guessed restore date), audited
+  {
+    const s = await renewed(1)
+    const r0 = recOf(s)
+    s._set(M.SUBSCRIPTIONS, UID, { ...r0, verifiedPeriods: r0.verifiedPeriods.map((x) => { const y = { ...x }; delete y.previousEnd; return y }) })
+    await refund(s, refundEvt('refund.processed', { id: 'rf_r1_rv', paymentId: P1, amount: 49900 }))
+    const rv = await RF.resolveRefundReview(s, { uid: UID, paymentId: P1, resolution: 'revoke_period', operator: 'fb-opsAA', reason: 'owner asked to revoke' }, { now: NOW + 2 * DAY })
+    ok('R1: revoke_period without a proven restore point is refused (never a guessed restore date); the review stays open; refusal audited',
+      rv.status === 'refused' && rv.refusal === 'cannot_revoke' && recOf(s).refundReview?.resolvedAt === null && recOf(s).currentEnd === T + 50 * DAY &&
+      audits(s, 'billing.refund_review_refused').some((a) => a.data.meta.outcome === 'cannot_revoke' && a.data.actor === 'operator:fb-opsAA'))
+    const none = await RF.resolveRefundReview(s, { uid: UID, paymentId: 'pay_syn_none', resolution: 'keep_access', operator: 'fb-opsAA', reason: 'no such review' }, { now: NOW + 2 * DAY })
+    ok('R1: a resolution of a review that does not exist is refused and audited', none.refusal === 'no_open_review' && audits(s, 'billing.refund_review_refused').some((a) => a.data.meta.outcome === 'no_open_review'))
+  }
+  {
+    const fs = await import('node:fs')
+    const oa = fs.readFileSync(path.join(ROOT, 'lib/billing/operator-access.ts'), 'utf8')
+    const route = fs.readFileSync(path.join(ROOT, 'app/api/admin/billing/refund-review/route.ts'), 'utf8')
+    ok('R1: the operator resolution route stays disabled by default and passes only the verified operator identity', /export const OPERATOR_BILLING_ROUTES_ENABLED(: boolean)? = false\b/.test(oa) && /if \(!OPERATOR_BILLING_ROUTES_ENABLED\)/.test(route) && /operator: op\.operator/.test(route) && !/body\.operator/.test(route))
+  }
+}
+
+// ── N4. several refund reviews: a stronger conflict on another payment is never discarded ─────────
+for (const native of [false, true]) {
+  const tag = native ? '[native CAS]' : '[local CAS]'
+  const s = await renewed(2, pro(), { native })
+  ok(`N4 ${tag}: setup — two verified renewals (P1, P2)`, recOf(s).currentEnd === T + 80 * DAY && recOf(s).verifiedPeriods.length === 2)
+  const a = await refund(s, refundEvt('refund.processed', { id: 'rf_n4_p1', paymentId: P1, amount: 20000 }))
+  const primary = clone(recOf(s).refundReview)
+  ok(`N4 ${tag}: P1 partial refund → a payment-scope review (primary)`, a.outcome === 'review_opened' && primary.paymentId === P1 && primary.reason === 'partial_refund' && primary.scope === 'payment')
+  await refund(s, refundEvt('refund.processed', { id: 'rf_n4_p2', paymentId: P2, amount: 100 }))
+  const b = await refund(s, refundEvt('refund.failed', { id: 'rf_n4_p2', paymentId: P2, amount: 100 }))
+  const r = recOf(s)
+  const second = (r.refundReviews ?? []).find((x) => x.paymentId === P2)
+  ok(`N4 ${tag}: P2 contradictory refund statuses → a SECOND review is kept (never discarded), subscription-wide`, (b.outcome === 'review_opened' || b.outcome === 'review_updated') && second?.reason === 'refund_status_conflict' && second.scope === 'subscription' && second.resolvedAt === null)
+  ok(`N4 ${tag}: the first review is unchanged`, JSON.stringify(r.refundReview) === JSON.stringify(primary))
+  const v = verifier('paid')
+  await reconcile(s, v, T + 81 * DAY, SP_P3)
+  ok(`N4 ${tag}: P3 stays pending — the P2 conflict affects subscription integrity (no provider call, not extended)`, v.calls.length === 0 && recOf(s).currentEnd === T + 80 * DAY && recOf(s).periodPending?.reason === 'refund_review_open')
+  const again = await refund(s, refundEvt('refund.failed', { id: 'rf_n4_p2', paymentId: P2, amount: 100 }, 'evt_rf_n4_dup'))
+  ok(`N4 ${tag}: the same conflict again is idempotent (one review per payment)`, again.outcome === 'already_applied' && (recOf(s).refundReviews ?? []).filter((x) => x.paymentId === P2).length === 1)
+  const k = await RF.resolveRefundReview(s, { uid: UID, paymentId: P2, resolution: 'keep_access', operator: 'fb-opsAA', reason: 'owner confirmed the P2 refund failed' }, { now: T + 82 * DAY })
+  ok(`N4 ${tag}: the second review is resolved on its own (in place); the P1 review stays open`, k.status === 'resolved' && recOf(s).refundReviews.find((x) => x.paymentId === P2).resolvedAt === T + 82 * DAY && recOf(s).refundReview.resolvedAt === null)
+  const v2 = verifier('paid')
+  await reconcile(s, v2, T + 83 * DAY, SP_P3)
+  ok(`N4 ${tag}: then P3 (distinct, later than the partially refunded P1 period) verifies on its own evidence`, v2.calls.length === 1 && recOf(s).currentEnd === T + 110 * DAY && recOf(s).lastPeriodVerified?.paymentId === P3pay)
+}
+{
+  // a weaker second review (payment scope) is kept too, and holds only its own period
+  const s = await renewed(2)
+  await refund(s, refundEvt('refund.processed', { id: 'rf_n4w_1', paymentId: P1, amount: 20000 }))
+  await refund(s, refundEvt('refund.processed', { id: 'rf_n4w_2', paymentId: P2, amount: 20000 }))
+  const two = recOf(s).refundReviews?.find((x) => x.paymentId === P2)
+  ok('N4: a second partial review is stored beside the first (payment scope)', two?.reason === 'partial_refund' && two.scope === 'payment' && recOf(s).refundReview.paymentId === P1)
+  ok('N4: each payment-scope review holds its own period; a claim after both verifies',
+    PP.refundReviewBlocks(recOf(s), { subscriptionId: SUB, periodStart: T + 50 * DAY, periodEnd: T + 80 * DAY }) === true &&
+    PP.refundReviewBlocks(recOf(s), { subscriptionId: SUB, periodStart: T + 80 * DAY, periodEnd: T + 110 * DAY }) === false)
+  const full = await refund(s, refundEvt('refund.processed', { id: 'rf_n4w_3', paymentId: P2, amount: 29900 }))
+  ok('N4: the second review becoming full closes IT (became_full) — the first stays open', full.outcome === 'full_revoked' && recOf(s).refundReviews.find((x) => x.paymentId === P2).resolution === 'became_full' && recOf(s).refundReview.resolvedAt === null && recOf(s).currentEnd === T + 50 * DAY)
+  const legacy = { ...recOf(s), refundReview: { ...recOf(s).refundReview } }
+  delete legacy.refundReview.scope
+  ok('N4/R1: a legacy review without a stored scope derives it (partial with a known period → payment)', PP.refundReviewScope(legacy.refundReview) === 'payment')
+}
+
+// ── N1. a refund that lands between the payment read and the renewal commit ───────────────────────
+const stateWith = (pid, status, amount = 49900) => ({ paymentId: pid, rows: { rf_n1_x: { amount, status, conflictingStatus: null } }, updatedAt: NOW })
+for (const native of [false, true]) {
+  const tag = native ? '[native CAS]' : '[local CAS]'
+  for (const [label, type] of [['processed', 'refund.processed'], ['pending', 'refund.created']]) {
+    // payment read (held verifier) → refund recorded → renewal commit
+    const s = await renewed(1, pro(), { native })
+    const v = verifier('paid'), h = v.hold()
+    const pr = reconcile(s, v, T + 51 * DAY, laterSnap)
+    await h.reached
+    const w = await refund(s, refundEvt(type, { id: 'rf_n1_' + label, paymentId: P2pay, amount: 49900 }), { now: T + 51 * DAY })
+    h.release()
+    await pr
+    const r = recOf(s)
+    ok(`N1 ${tag}: payment read → ${label} refund → renewal commit: the new period is NOT granted (pending payment_refund_detected)`, w.outcome === 'not_attributed' && r.currentEnd === T + 50 * DAY && r.lastPeriodVerified?.paymentId === P1 && r.periodPending?.state === 'pending' && r.periodPending.reason === 'payment_refund_detected')
+    ok(`N1 ${tag}: the hold is attributable — the marker names the payment, a create-only audit links account and payment, the ledger keeps the refund`,
+      r.periodPending.paymentId === P2pay && audits(s, 'billing.renewal_refund_held').length === 1 && audits(s, 'billing.renewal_refund_held')[0].data.meta.paymentId === P2pay && s._get(M.REFUNDS, 'rf_n1_' + label)?.paymentId === P2pay && !s._get(M.PAYMENT_INDEX, P2pay))
+    await reconcile(s, verifier('paid'), T + 52 * DAY, laterSnap)
+    ok(`N1 ${tag}: a later retry with the refund still recorded stays held (idempotent: one audit, no grant)`, recOf(s).currentEnd === T + 50 * DAY && audits(s, 'billing.renewal_refund_held').length === 1)
+  }
+  if (native) {
+    // the refund lands INSIDE the commit window (after the commit read its documents, before it commits)
+    const s = await renewed(1, pro(), { native })
+    let once = true
+    s.interfere = async (ws) => { if (once && ws.some((x) => x.collection === M.SUBSCRIPTIONS)) { once = false; s._set(M.REFUND_PAYMENTS, P2pay, stateWith(P2pay, 'processed')) } }
+    const c0 = s.commits
+    await reconcile(s, verifier('paid'), T + 51 * DAY, laterSnap)
+    s.interfere = null
+    ok(`N1 ${tag}: a refund racing the commit fails its precondition → re-read → the renewal stays pending (not granted)`, !once && s.commits - c0 >= 2 && recOf(s).currentEnd === T + 50 * DAY && recOf(s).periodPending?.reason === 'payment_refund_detected' && !s._get(M.PAYMENT_INDEX, P2pay))
+  }
+  {
+    // a contradictory status (failed first, then processed for the same refund) blocks the grant
+    const s = await renewed(1, pro(), { native })
+    s._set(M.REFUND_PAYMENTS, P2pay, { paymentId: P2pay, rows: { rf_n1_c: { amount: 49900, status: 'failed', conflictingStatus: 'processed' } }, updatedAt: NOW })
+    await reconcile(s, verifier('paid'), T + 51 * DAY, laterSnap)
+    ok(`N1 ${tag}: contradictory refund statuses of the payment (failed vs processed) → not granted`, recOf(s).currentEnd === T + 50 * DAY && recOf(s).periodPending?.reason === 'payment_refund_detected')
+  }
+  {
+    // control: a FAILED refund only does not block; the granting commit makes itself conditional on the state
+    const s = await renewed(1, pro(), { native })
+    s._set(M.REFUND_PAYMENTS, P2pay, stateWith(P2pay, 'failed'))
+    await reconcile(s, verifier('paid'), T + 51 * DAY, laterSnap)
+    ok(`N1 ${tag}: a failed-only refund never blocks a paid renewal (verified, extended)`, recOf(s).currentEnd === T + 80 * DAY && s._get(M.REFUND_PAYMENTS, P2pay)?.renewalGuardAt === T + 51 * DAY)
+  }
+  {
+    // the grant writes the guard; a refund arriving AFTER the grant is processed normally (revoked to the restore point)
+    const s = await renewed(1, pro(), { native })
+    await reconcile(s, verifier('paid'), T + 51 * DAY, laterSnap)
+    const g = s._get(M.REFUND_PAYMENTS, P2pay)
+    ok(`N1 ${tag}: the granting commit created a guard-only refund state for the payment (and the index row)`, recOf(s).currentEnd === T + 80 * DAY && g?.guardOnly === true && Object.keys(g.rows).length === 0 && s._get(M.PAYMENT_INDEX, P2pay)?.uid === UID)
+    const f = await refund(s, refundEvt('refund.processed', { id: 'rf_n1_after', paymentId: P2pay, amount: 49900 }), { now: T + 52 * DAY })
+    ok(`N1 ${tag}: a refund after the grant is attributed and the period restored (the guard became a real state document)`, f.outcome === 'full_revoked' && recOf(s).currentEnd === T + 50 * DAY && s._get(M.REFUND_PAYMENTS, P2pay)?.guardOnly === undefined && s._get(M.REFUND_PAYMENTS, P2pay)?.rows?.rf_n1_after?.status === 'processed')
+  }
+}
+{
+  // webhook path and operator recheck path carry the same guard
+  const s = await renewed(1)
+  s._set(M.REFUND_PAYMENTS, P2pay, stateWith(P2pay, 'processed'))
+  await webhook(s, evt('evt_syn_n1w', { start: T + 50 * DAY, end: T + 80 * DAY, at: T + 50 * DAY + HOUR }), verifier('paid'), T + 51 * DAY)
+  ok('N1: webhook renewal with a processed refund of its payment → not granted', recOf(s).currentEnd === T + 50 * DAY && recOf(s).periodPending?.reason === 'payment_refund_detected')
+  const s2 = store(pro())
+  const last = await exhaust(s2, verifier('down'))
+  s2._set(M.REFUND_PAYMENTS, P1, stateWith(P1, 'pending'))
+  const res = await recheck(s2, verifier('paid'), last + DAY, { operationId: 'op_syn_n1op' })
+  ok('N1: operator recheck with a pending refund of the payment → not verified, not extended', res.outcome !== 'verified' && recOf(s2).currentEnd === T + 20 * DAY && recOf(s2).periodPending?.reason === 'payment_refund_detected')
+  // legacy ledger rows (no state document) are checked before the commit
+  const s3 = await renewed(1)
+  s3._set(M.REFUNDS, 'rf_n1_legacy', { refundId: 'rf_n1_legacy', paymentId: P2pay, amount: 49900, status: 'processed', via: 'webhook', updatedAt: NOW, eventIds: [] })
+  await reconcile(s3, verifier('paid'), T + 51 * DAY, laterSnap)
+  ok('N1: a legacy ledger row without a state document also holds the renewal', recOf(s3).currentEnd === T + 50 * DAY && recOf(s3).periodPending?.reason === 'payment_refund_detected')
+  // a guard-only state document never hides legacy ledger rows of its payment from the refund pass
+  const s5 = await renewed(1)
+  await reconcile(s5, verifier('paid'), T + 51 * DAY, laterSnap)
+  s5._set(M.REFUNDS, 'rf_n1_legacy2', { refundId: 'rf_n1_legacy2', paymentId: P2pay, amount: 49900, status: 'processed', via: 'webhook', updatedAt: NOW, eventIds: [] })
+  const lg = await RF.processPaymentRefunds(s5, P2pay, { now: T + 52 * DAY, source: 'reconcile' })
+  ok('N1: legacy ledger rows behind a guard-only state are seeded and applied (period restored)', s5._get(M.REFUND_PAYMENTS, P2pay)?.guardOnly === undefined && lg.outcome === 'full_revoked' && recOf(s5).currentEnd === T + 50 * DAY)
+  const s4 = await renewed(1)
+  s4.faults.push({ op: 'get', c: M.REFUND_PAYMENTS })
+  await reconcile(s4, verifier('paid'), T + 51 * DAY, laterSnap)
+  ok('N1: an unreadable refund state before the commit fails closed (pending, not granted)', recOf(s4).currentEnd === T + 50 * DAY && recOf(s4).periodPending?.state === 'pending')
+}
+
+// ── N2. the account sweep: durable rotating progress under the shared deadline ─────────────────────
+{
+  const ids = ['u_n2_a', 'u_n2_b', 'u_n2_c', 'u_n2_d', 'u_n2_e', 'u_n2_f', 'u_n2_g']
+  const s = store()
+  for (const id of ids) s._set(M.SUBSCRIPTIONS, id, pro({ id, accountId: id, razorpaySubscriptionId: 'sub_' + id }))
+  const visited = []
+  const fetcher = async (sid) => { visited.push(sid.replace(/^sub_/, '')); return null }
+  const runOnce = async (budget, o = {}) => { let t = 0; return RC.reconcileDue(s, fetcher, { now: NOW, env: ENV, deadlineAt: budget, clock: () => t++, ...o }) }
+  const r1 = await runOnce(3)
+  ok('N2: run 1 (fake clock: 3 accounts before the deadline) → a, b, c; the rest deferred', r1.scanned === 3 && visited.join() === 'u_n2_a,u_n2_b,u_n2_c' && r1.deferred >= 1 && r1.cursor === 'u_n2_c')
+  ok('N2: the cursor is durable (sweep state document)', s._get('ts_billing_sweep_state', 'reconcile')?.cursor === 'u_n2_c')
+  visited.length = 0
+  const r2 = await runOnce(3)
+  ok('N2: run 2 resumes beyond the accounts already handled → d, e, f (later accounts are not starved)', visited.join() === 'u_n2_d,u_n2_e,u_n2_f' && r2.cursor === 'u_n2_f')
+  // new, removed and changed accounts between runs
+  s._set(M.SUBSCRIPTIONS, 'u_n2_0new', pro({ id: 'u_n2_0new', accountId: 'u_n2_0new', razorpaySubscriptionId: 'sub_u_n2_0new' }))
+  await s.delete(M.SUBSCRIPTIONS, 'u_n2_f') // the cursor's own account is removed
+  s._set(M.SUBSCRIPTIONS, 'u_n2_b', { ...s._get(M.SUBSCRIPTIONS, 'u_n2_b'), status: 'expired' }) // no longer swept
+  visited.length = 0
+  const r3 = await runOnce(3)
+  ok('N2: run 3 continues after the removed cursor account, wraps, and reaches the NEW account (lower id) — g, 0new, a', visited.join() === 'u_n2_g,u_n2_0new,u_n2_a' && r3.wrapped === true)
+  visited.length = 0
+  await runOnce(10)
+  ok('N2: run 4 (ample budget) → one full pass from the cursor: c, d, e, g, then wrapped 0new, a — the expired account is skipped, no swept account is skipped or visited twice', visited.join() === 'u_n2_c,u_n2_d,u_n2_e,u_n2_g,u_n2_0new,u_n2_a')
+  // coverage over consecutive runs: every swept account is visited, no account twice within a run
+  visited.length = 0
+  for (let i = 0; i < 4; i++) await runOnce(2)
+  const swept = ['u_n2_0new', 'u_n2_a', 'u_n2_c', 'u_n2_d', 'u_n2_e', 'u_n2_g']
+  ok('N2: 4 runs × 2 accounts cover every swept account (deterministic order, nothing lost)', swept.every((id) => visited.includes(id)))
+  // per-run cap without a deadline
+  visited.length = 0
+  const capped = await RC.reconcileDue(s, fetcher, { now: NOW, env: ENV, maxAccounts: 2 })
+  ok('N2: the per-run cap bounds a run without a deadline (the rest next run)', capped.scanned === 2 && capped.deferred >= 1)
+  // an unreadable cursor restarts from the beginning (repeats, never skips)
+  s.faults.push({ op: 'get', c: 'ts_billing_sweep_state' })
+  visited.length = 0
+  await runOnce(1)
+  ok('N2: an unreadable cursor restarts from the first account (never skips)', visited.join() === 'u_n2_0new')
+  // a concurrent run's newer progress is never moved forward past what this run handled
+  const SC = await imp('lib/billing/sweep-cursor.ts')
+  const runA = await SC.startSweepRun(s, 'x_test'), runB = await SC.startSweepRun(s, 'x_test')
+  await SC.saveSweepCursor(s, 'x_test', runA, 'u_n2_c', NOW)
+  const lost = await SC.saveSweepCursor(s, 'x_test', runB, 'u_n2_g', NOW)
+  ok('N2: a second concurrent run cannot overwrite the first run\'s saved progress (a lost save repeats work, never skips it)', lost === false && s._get('ts_billing_sweep_state', 'x_test').cursor === 'u_n2_c')
+  ok('N2: the cron still passes one shared deadline; the refund reserve is unchanged', RC.CRON_ACCOUNTS_BUDGET_MS === 30_000 && RC.CRON_REFUNDS_BUDGET_MS === 45_000)
+}
+
+// ── N5. the refund sweep: 501+ subscriptions processed across runs ────────────────────────────────
+{
+  const n = 505, pad = (i) => String(i).padStart(4, '0')
+  const s = store()
+  const ev = (i) => ({ kind: 'renewal', subscriptionId: 'sub_n5_' + pad(i), invoiceId: 'inv_n5_' + pad(i), paymentId: 'pay_n5_' + pad(i), amount: 49900, currency: 'INR', planId: 'plan_syn_pro_m', tier: 'pro', interval: 'monthly', periodStart: T + 20 * DAY, periodEnd: T + 50 * DAY, verifiedAt: T, priceSource: 'plan' })
+  for (let i = 0; i < n; i++) {
+    const id = 'u_n5_' + pad(i), e = ev(i)
+    s._set(M.SUBSCRIPTIONS, id, pro({ id, accountId: id, razorpaySubscriptionId: e.subscriptionId, currentStart: T + 20 * DAY, currentEnd: T + 50 * DAY, lastPeriodVerified: e,
+      verifiedPeriods: [{ ...e, previousEnd: T + 20 * DAY, previousStart: T - 10 * DAY, previousPlan: 'pro', previousInterval: 'monthly', previousPlanId: 'plan_syn_pro_m' }] }))
+  }
+  const LATE = 'pay_n5_' + pad(503) // beyond the old fixed first page of 500
+  const calls = []
+  const fetch = async (pid) => { calls.push(pid); return pid === LATE ? [{ refundId: 'rf_n5_late', paymentId: LATE, amount: 49900, currency: 'INR', status: 'processed' }] : [] }
+  const now = T + 30 * DAY
+  const runs = []
+  for (let k = 0; k < 3; k++) runs.push(await RF.reconcileRefunds(s, fetch, { now: now + k * MIN, limit: 200, pageLimit: 100 }))
+  ok('N5: three bounded runs (200 provider reads each) check 200, 200, 105 — the sweep never stops at 500 subscriptions', runs.map((r) => r.checked).join() === '200,200,105')
+  ok('N5: every payment is checked exactly once across the runs (no duplicate, none skipped)', calls.length === n && new Set(calls).size === n)
+  ok('N5: the missed webhook beyond the 500th subscription is recovered (refund found, period revoked)', calls.includes(LATE) && s._get(M.SUBSCRIPTIONS, 'u_n5_' + pad(503)).currentEnd === T + 20 * DAY && runs.reduce((a, r) => a + r.revoked, 0) === 1)
+  ok('N5: the sweep cursor is durable', typeof s._get('ts_billing_sweep_state', 'refunds')?.cursor === 'string')
+  const r4 = await RF.reconcileRefunds(s, fetch, { now: now + 10 * MIN, limit: 200, pageLimit: 100 })
+  ok('N5: a fourth run inside the recheck interval makes no provider read (all recent)', r4.checked === 0 && calls.length === n)
+  // a run stopped part-way by the deadline resumes at the record it left (nothing skipped)
+  const s2 = await renewed(2)
+  s2._set(M.SUBSCRIPTIONS, 'u_n5_z', { ...pro({ id: 'u_n5_z', accountId: 'u_n5_z', razorpaySubscriptionId: 'sub_n5_z' }), lastPeriodVerified: { ...ev(9999), subscriptionId: 'sub_n5_z', paymentId: 'pay_n5_z' }, currentEnd: T + 50 * DAY })
+  const c2 = []
+  let t = 0
+  const a = await RF.reconcileRefunds(s2, async (pid) => { c2.push(pid); return [] }, { now: T + 52 * DAY, deadlineAt: 1, clock: () => t++ })
+  const b = await RF.reconcileRefunds(s2, async (pid) => { c2.push(pid); return [] }, { now: T + 52 * DAY })
+  ok('N5: a deadline-stopped run resumes at the record it left — every due payment is checked once overall', a.checked === 1 && a.deferred >= 1 && b.checked === 2 && new Set(c2).size === 3 && c2.length === 3)
+  // a record left part-way is the FIRST one handled next run (its remaining payment before any later record)
+  {
+    const s5 = await renewed(2) // UID: P1 + P2 (ids sort: u_n5p_a < user_syn_fs < z…)
+    const one = (id, pid) => s5._set(M.SUBSCRIPTIONS, id, { ...pro({ id, accountId: id, razorpaySubscriptionId: 'sub_' + id }), lastPeriodVerified: { ...ev(1), subscriptionId: 'sub_' + id, paymentId: pid }, currentEnd: T + 50 * DAY })
+    one('u_n5p_a', 'pay_n5p_a'); one('zz_n5p_c', 'pay_n5p_c')
+    const seen = []
+    let t5 = 0
+    const f5 = async (pid) => { seen.push(pid); return [] }
+    await RF.reconcileRefunds(s5, f5, { now: T + 52 * DAY, deadlineAt: 2, clock: () => t5++ })
+    const firstRun = [...seen]
+    await RF.reconcileRefunds(s5, f5, { now: T + 52 * DAY, limit: 1 })
+    ok('N5: the record stopped part-way is resumed first — its remaining payment before the next record', firstRun.length === 2 && firstRun[0] === 'pay_n5p_a' && seen.length === 3 && [P1, P2].includes(seen[2]) && !seen.includes('pay_n5p_c'))
+  }
+  // bounded execution: at most maxRecords records are scanned per run, the rest next run
+  {
+    const s6 = store()
+    for (let i = 0; i < 6; i++) { const id = 'u_n5m_' + i; s6._set(M.SUBSCRIPTIONS, id, pro({ id, accountId: id, razorpaySubscriptionId: 'sub_' + id })) }
+    const m1 = await RF.reconcileRefunds(s6, async () => [], { now, maxRecords: 4 })
+    const m2 = await RF.reconcileRefunds(s6, async () => [], { now, maxRecords: 4 })
+    ok('N5: a run scans at most maxRecords records; the next run continues from the cursor', m1.examined === 4 && m2.examined === 4 && s6._get('ts_billing_sweep_state', 'refunds')?.cursor === 'u_n5m_1')
+  }
+  // collection changes between runs: a removed subscription and a new one
+  const s3 = store()
+  for (let i = 0; i < 6; i++) { const id = 'u_n5c_' + i, e = { ...ev(i), subscriptionId: 'sub_n5c_' + i, paymentId: 'pay_n5c_' + i }; s3._set(M.SUBSCRIPTIONS, id, pro({ id, accountId: id, razorpaySubscriptionId: e.subscriptionId, currentEnd: T + 50 * DAY, lastPeriodVerified: e })) }
+  const c3 = []
+  const f3 = async (pid) => { c3.push(pid); return [] }
+  await RF.reconcileRefunds(s3, f3, { now, limit: 3 })
+  await s3.delete(M.SUBSCRIPTIONS, 'u_n5c_3')
+  s3._set(M.SUBSCRIPTIONS, 'u_n5c_00', pro({ id: 'u_n5c_00', accountId: 'u_n5c_00', razorpaySubscriptionId: 'sub_n5c_00', currentEnd: T + 50 * DAY, lastPeriodVerified: { ...ev(0), subscriptionId: 'sub_n5c_00', paymentId: 'pay_n5c_00' } }))
+  await RF.reconcileRefunds(s3, f3, { now, limit: 3 })
+  await RF.reconcileRefunds(s3, f3, { now, limit: 3 })
+  ok('N5: concurrent collection changes — a removed record is simply gone, a new one is reached; no payment checked twice', ['pay_n5c_0', 'pay_n5c_1', 'pay_n5c_2', 'pay_n5c_4', 'pay_n5c_5', 'pay_n5c_00'].every((p) => c3.includes(p)) && new Set(c3).size === c3.length)
 }
 
 console.log(`TrustSeal billing Release 1 final-safety tests: ${pass} passed, ${fail} failed`)

@@ -517,7 +517,9 @@ const RZV = { verify: RZ.verifyPeriodPaymentWithRazorpay }
   await withRazorpay({ plan: 'timeout' }, async () => {
     const s = store(pro()); seed(s); s.failGet = (c) => c === M.PLAN_FACTS || c === M.PLAN_FACTS_REVIEW
     await reconcile(s, RZV, NOW)
-    ok('C11: plan entity down AND the record store failing → contained: pending (contract_price_unavailable), not extended', recOf(s).periodPending?.reason === 'contract_price_unavailable' && !extended(recOf(s)))
+    // CHANGED 2026-12-23 (PR #138 N3): the plan-facts review marker is unreadable here too, so the claim is now
+    // held fail-closed as plan_facts_conflict (was contract_price_unavailable); still pending, never extended
+    ok('C11: plan entity down AND the record store failing → contained: pending (plan_facts_conflict: review state unreadable, fail closed), not extended', recOf(s).periodPending?.state === 'pending' && recOf(s).periodPending?.reason === 'plan_facts_conflict' && !extended(recOf(s)))
   })
   await withRazorpay({ plan: 'timeout', paid: 49900 }, async () => {
     const s = store(pro()); seed(s, { amount: 39900 })
