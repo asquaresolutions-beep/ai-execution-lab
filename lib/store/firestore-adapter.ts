@@ -28,7 +28,20 @@ const PROJECT = process.env.FIREBASE_PROJECT_ID || ''
 const API_KEY = process.env.FIREBASE_API_KEY || ''
 const ACCESS_TOKEN = process.env.FIREBASE_ACCESS_TOKEN || ''
 const DB = process.env.FIREBASE_DATABASE_ID || '(default)'
-const ROOT = `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/${DB}/documents`
+// (PR #138 F2) Storage-level validation against the LOCAL Firestore emulator only: honoured outside
+// production, for a localhost host:port, and only with an emulator-only `demo-` project id. Production
+// (NODE_ENV=production) always uses firestore.googleapis.com; the variable is ignored there.
+export function firestoreEmulatorHost(env: Record<string, string | undefined> = process.env): string | null {
+  const h = env.FIRESTORE_EMULATOR_HOST
+  if (env.NODE_ENV === 'production' || !h) return null
+  if (!/^(localhost|127\.0\.0\.1|\[::1\]):\d{2,5}$/.test(h)) return null
+  if (!/^demo-[a-z0-9-]{1,40}$/.test(env.FIREBASE_PROJECT_ID ?? '')) return null
+  return h
+}
+const EMULATOR = firestoreEmulatorHost()
+const ROOT = EMULATOR
+  ? `http://${EMULATOR}/v1/projects/${PROJECT}/databases/${DB}/documents`
+  : `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/${DB}/documents`
 
 export class FirestoreStore implements DocumentStore {
   readonly name = 'firestore'
@@ -39,6 +52,7 @@ export class FirestoreStore implements DocumentStore {
   // (admin-level, BYPASSES security rules → credits persist with locked rules)
   // → API key (rules-governed fallback). Tokens are cached by getAccessToken().
   private async bearer(): Promise<string> {
+    if (EMULATOR) return 'owner' // the emulator's documented admin token (no real credential)
     if (ACCESS_TOKEN) return ACCESS_TOKEN
     if (hasVertexAuth()) { try { return await getAccessToken() } catch { return '' } }
     return ''

@@ -294,7 +294,8 @@ ok('pause: PAID_BILLING_PAUSED is true in this build', PAID_BILLING_PAUSED === t
   ok('static: both paths record conflicts (markPlanConflict ×2 call sites)', (wh.match(/= markPlanConflict\(/g) || []).length === 2)
   const cron = read('app/api/cron/billing-reconcile/route.ts')
   ok('static: cron is gated by isAuthorizedCron before any work', cron.indexOf('if (!isAuthorizedCron(req))') > -1 && cron.indexOf('if (!isAuthorizedCron(req))') < cron.indexOf('reconcileDue('))
-  ok('static: cron response carries counts only (no account list)', /NextResponse\.json\(\{ ok: true, scanned, healed, planConflicts, periodVerification \}\)/.test(cron)) // CHANGED: + periodVerification counts (aggregate only)
+  // CHANGED (PR #138 F11): ok reflects incomplete work, plus aggregate labels of unfinished steps only
+  ok('static: cron response carries counts only (no account list)', /NextResponse\.json\(\{ ok: incomplete\.length === 0, scanned, healed, planConflicts, periodVerification, \.\.\.\(incomplete\.length \? \{ incomplete \} : \{\}\) \}, \{ status: failed \? 500 : 200 \}\)/.test(cron)) // CHANGED: + periodVerification counts (aggregate only)
   const wr = read('app/api/trustseal/webhooks/razorpay/route.ts')
   ok('static: webhook public response unchanged (no conflict detail)', /return NextResponse\.json\(\{ ok: true, applied, status: nextStatus \}\)/.test(wr))
 }

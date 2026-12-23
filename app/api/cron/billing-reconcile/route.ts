@@ -8,7 +8,7 @@
 import { NextResponse } from 'next/server'
 import { isAuthorizedCron } from '@/lib/cron-auth'
 import { getStore } from '@/lib/store/adapter'
-import { reconcileDue, recoverOperatorOps } from '@/lib/billing/reconcile'
+import { reconcileDue, recoverOperatorOps, CRON_ACCOUNTS_BUDGET_MS, CRON_REFUNDS_BUDGET_MS } from '@/lib/billing/reconcile'
 import { fetchSubscriptionSnapshot, verifyPeriodPaymentWithRazorpay, fetchPaymentRefunds } from '@/lib/billing/razorpay'
 import { reconcileRefunds } from '@/lib/billing/refunds'
 import { audit } from '@/lib/ai/audit'
@@ -16,12 +16,17 @@ import { reportError } from '@/lib/observability/errors'
 import type { PeriodReviewDetail } from '@/lib/billing/period-payment'
 
 export const dynamic = 'force-dynamic'
+// (PR #138 F3) one shared deadline inside the function's 60 s maxDuration (vercel.json), see
+// lib/billing/reconcile.ts CRON_ACCOUNTS_BUDGET_MS / CRON_REFUNDS_BUDGET_MS.
 
 export async function GET(req: Request) {
   if (!isAuthorizedCron(req)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
 
+  const startedAt = Date.now()
+  const incomplete: string[] = []
   try {
-    const { scanned, healed, outcomes } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay })
+    const { scanned, healed, outcomes, deferred } = await reconcileDue(getStore(), fetchSubscriptionSnapshot, { limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay, deadlineAt: startedAt + CRON_ACCOUNTS_BUDGET_MS })
+    if (deferred) incomplete.push('accounts_deferred')
     // Business-tier protection: plan conflicts are counted (response: aggregate counts only) and every
     // OPEN one is listed in one review warning for an authorized operator (error_reports + the server
     // log): internal account id, tiers, mode and time only, never customer, payment or secret data.
@@ -66,18 +71,28 @@ export async function GET(req: Request) {
     }
     // Late refunds (2026-12-22): a separate, bounded sweep of verified payments (a missed refund webhook
     // cannot leave a refunded payment supporting access), and recovery of crashed operator operations.
-    // Aggregate counts in the warning only; the response below is unchanged.
+    // (PR #138 F11) each runs on its own: a failure of one never skips the other, and is reported.
     try {
-      const refunds = await reconcileRefunds(getStore(), fetchPaymentRefunds, { limit: 50 })
-      if (refunds.revoked || refunds.reviews || refunds.conflicts || refunds.unavailable) {
-        await reportError('cron.billing_reconcile.refunds', new Error('refund sweep: refunded periods revoked / reviews open / checks unavailable (owner review)'), { severity: 'warning', meta: { ...refunds } })
+      const refunds = await reconcileRefunds(getStore(), fetchPaymentRefunds, { limit: 50, deadlineAt: startedAt + CRON_REFUNDS_BUDGET_MS })
+      if (refunds.deferred) incomplete.push('refunds_deferred')
+      if (refunds.revoked || refunds.reviews || refunds.conflicts || refunds.unavailable || refunds.deferred) {
+        await reportError('cron.billing_reconcile.refunds', new Error('refund sweep: refunded periods revoked / reviews open / checks unavailable or deferred (owner review)'), { severity: 'warning', meta: { ...refunds } })
       }
+    } catch (err) {
+      incomplete.push('refunds_failed')
+      await reportError('cron.billing_reconcile.refunds', err, { severity: 'error' })
+    }
+    try {
       const ops = await recoverOperatorOps(getStore())
       if (ops.abandoned) await reportError('cron.billing_reconcile.operator_ops', new Error('operator billing operations abandoned after a crash (audited; nothing was committed)'), { severity: 'warning', meta: ops })
     } catch (err) {
-      await reportError('cron.billing_reconcile.refunds', err, { severity: 'error' })
+      incomplete.push('operator_recovery_failed')
+      await reportError('cron.billing_reconcile.operator_ops', err, { severity: 'error' })
     }
-    return NextResponse.json({ ok: true, scanned, healed, planConflicts, periodVerification })
+    // (PR #138 F11) incomplete work is visible: ok is false and the unfinished parts are named (aggregate
+    // labels only); a failed step answers 500 so the run shows as failed in the cron logs.
+    const failed = incomplete.some((x) => x.endsWith('_failed'))
+    return NextResponse.json({ ok: incomplete.length === 0, scanned, healed, planConflicts, periodVerification, ...(incomplete.length ? { incomplete } : {}) }, { status: failed ? 500 : 200 })
   } catch (err) {
     await reportError('cron.billing_reconcile', err, { severity: 'error' })
     return NextResponse.json({ error: 'reconcile_failed' }, { status: 500 })

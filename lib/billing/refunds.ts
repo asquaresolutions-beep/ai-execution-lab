@@ -27,11 +27,12 @@
 // fresh record — and never extends a period. The 3-day grace is unchanged for all other dates.
 // ─────────────────────────────────────────────────────────────────
 import type { DocumentStore } from '@/lib/store/adapter'
-import { SUBSCRIPTIONS, REFUNDS, PAYMENT_INDEX, REFUND_CHECKS, AUDIT_LOG, GRACE_MS } from './model.ts'
+import { randomUUID } from 'node:crypto'
+import { SUBSCRIPTIONS, REFUNDS, PAYMENT_INDEX, REFUND_CHECKS, REFUND_PAYMENTS, AUDIT_LOG, GRACE_MS } from './model.ts'
 import type { Subscription, PeriodEvidence, RefundCorrection, RefundReview } from './model.ts'
 import { commitWithRetry, CommitContentionError } from './atomic.ts'
 import { PERIOD_TOLERANCE_MS } from './period-payment.ts'
-import { commitSubscription, indexVerifiedPayment } from './writer.ts'
+import { commitSubscription, indexVerifiedPayment, paymentIndexRow } from './writer.ts'
 
 export type RefundStatus = 'pending' | 'processed' | 'failed'
 export interface RefundFact { refundId: string; paymentId: string; amount: number; currency: string | null; status: RefundStatus }
@@ -174,6 +175,7 @@ export function applyRefundState(
     }
     const opened: RefundReview = {
       subscriptionId, paymentId, invoiceId: invoiceId ?? null, reason, refundedAmount: t.processed, paymentAmount: amount, refundIds: t.refundIds,
+      periodStart: att.kind === 'period' ? att.e.periodStart : null, periodEnd: att.kind === 'period' ? att.e.periodEnd : null,
       openedAt: r && r.resolvedAt == null && r.paymentId === paymentId ? r.openedAt : ctx.now, source: ctx.source, resolvedAt: null, resolvedBy: null, resolution: null,
     }
     const updated = !!r && r.resolvedAt == null && r.paymentId === paymentId
@@ -240,14 +242,51 @@ async function accountOfPayment(store: DocumentStore, paymentId: string): Promis
   return null
 }
 
-/** Upsert ledger rows (one conditional commit per refund; never regresses a status). */
+/**
+ * (PR #138 F5) The refund state of ONE payment as a single document, written in the same conditional
+ * commit as every ledger row of that payment. The record correction reads it INSIDE its own conditional
+ * commit and rewrites it there, so a concurrent ledger update (a new refund, a status change, a
+ * conflicting status) forces a re-read: totals are never stale and a conflict flag is never lost.
+ */
+export interface RefundPaymentState {
+  paymentId: string
+  rows: Record<string, { amount: number; status: RefundStatus; conflictingStatus: RefundStatus | null }>
+  updatedAt: number
+  lastAppliedAt?: number | null
+}
+const MAX_REFUNDS_PER_PAYMENT = 100
+
+/** PURE: the totals of a payment's refund state document (empty when absent). */
+export function refundTotalsOf(state: RefundPaymentState | null | undefined, paymentId: string): RefundTotals {
+  const rows = Object.entries(state?.rows ?? {}).map(([refundId, r]) => ({ refundId, paymentId, amount: r.amount, status: r.status, conflictingStatus: r.conflictingStatus } as RefundLedgerRow))
+  return refundTotals(rows, paymentId)
+}
+
+/** Seed a missing state document from ledger rows written before it existed (legacy rows; bounded). */
+async function seedPaymentState(store: DocumentStore, paymentId: string, now: number): Promise<RefundPaymentState> {
+  const rows = (await store.query<RefundLedgerRow>(REFUNDS, { where: [{ field: 'paymentId', op: '==', value: paymentId }], limit: MAX_REFUNDS_PER_PAYMENT })).map((r) => r.data)
+  const out: RefundPaymentState = { paymentId, rows: {}, updatedAt: now }
+  for (const r of rows) if (r && r.paymentId === paymentId) out.rows[r.refundId] = { amount: r.amount, status: r.status, conflictingStatus: r.conflictingStatus ?? null }
+  return out
+}
+
+/** Upsert ledger rows (one conditional commit per refund, with its payment's state; never regresses a status). */
 async function recordRefunds(store: DocumentStore, facts: RefundFact[], ctx: { now: number; via: 'webhook' | 'reconcile'; eventId?: string | null }): Promise<void> {
   for (const f of facts) {
-    await commitWithRetry(store, [{ collection: REFUNDS, id: f.refundId }], ([d]) => {
+    const seed = (await store.get<RefundPaymentState>(REFUND_PAYMENTS, f.paymentId)) ? null : await seedPaymentState(store, f.paymentId, ctx.now)
+    await commitWithRetry(store, [{ collection: REFUNDS, id: f.refundId }, { collection: REFUND_PAYMENTS, id: f.paymentId }], ([d, a]) => {
       const prev = (d as RefundLedgerRow | null) ?? null
       if (prev && prev.paymentId !== f.paymentId) return { writes: [], result: null } // a refund id never moves to another payment
       const next = mergeRefundRow(prev, f, ctx)
-      return JSON.stringify(next) === JSON.stringify(prev) ? { writes: [], result: null } : { writes: [{ collection: REFUNDS, id: f.refundId, data: next }], result: null }
+      const state = (a as RefundPaymentState | null) ?? seed ?? { paymentId: f.paymentId, rows: {}, updatedAt: ctx.now }
+      const summary = { amount: next.amount, status: next.status, conflictingStatus: next.conflictingStatus ?? null }
+      const known = state.rows[f.refundId]
+      const stateChanged = !a || !known || known.status !== summary.status || known.conflictingStatus !== summary.conflictingStatus || known.amount !== summary.amount
+      if (!known && Object.keys(state.rows).length >= MAX_REFUNDS_PER_PAYMENT) throw new Error('billing refund ledger: too many refunds for one payment (owner review)')
+      const writes: Array<{ collection: string; id: string; data: object }> = []
+      if (JSON.stringify(next) !== JSON.stringify(prev)) writes.push({ collection: REFUNDS, id: f.refundId, data: next })
+      if (stateChanged) writes.push({ collection: REFUND_PAYMENTS, id: f.paymentId, data: { ...state, rows: { ...state.rows, [f.refundId]: summary }, updatedAt: ctx.now } })
+      return { writes, result: null }
     }, { label: 'refund.ledger' })
   }
 }
@@ -281,30 +320,47 @@ export async function processPaymentRefunds(
       await recordRefunds(store, list.filter((f) => f.paymentId === paymentId), { now, via: 'reconcile' })
     }
   }
-  const rows = (await store.query<RefundLedgerRow>(REFUNDS, { where: [{ field: 'paymentId', op: '==', value: paymentId }], limit: 100 })).map((r) => r.data)
-  const t = refundTotals(rows, paymentId)
+  // legacy ledger rows without a state document: seed it once (create-only, conditional)
+  if (!(await store.get<RefundPaymentState>(REFUND_PAYMENTS, paymentId))) {
+    const seed = await seedPaymentState(store, paymentId, now)
+    if (Object.keys(seed.rows).length) {
+      await commitWithRetry(store, [{ collection: REFUND_PAYMENTS, id: paymentId }], ([a]) => (a ? { writes: [], result: null } : { writes: [{ collection: REFUND_PAYMENTS, id: paymentId, data: seed }], result: null }), { label: 'refund.state_seed' })
+    }
+  }
   const uid = await accountOfPayment(store, paymentId)
   if (!uid) {
-    await markChecked(store, paymentId, now, t, 'not_attributed')
+    const t0 = refundTotalsOf((await store.get<RefundPaymentState>(REFUND_PAYMENTS, paymentId))?.data, paymentId)
+    await markChecked(store, paymentId, now, t0, 'not_attributed')
     return { paymentId, outcome: 'not_attributed', authoritative, uid: null }
   }
   let outcome: RefundOutcome = 'no_processed_refund'
   let reason: RefundReview['reason'] | undefined
+  let t: RefundTotals = refundTotalsOf(null, paymentId)
+  // (PR #138 F8) the audit entry is written IN the correction's commit (create-only id unique per call):
+  // a correction is never stored without its audit, and an audit never claims an uncommitted correction
+  const auditId = `billing-refund:${paymentId}:${now}:${randomUUID().slice(0, 8)}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
   try {
-    const c = await commitSubscription<{ outcome: RefundOutcome; reason?: RefundReview['reason'] }>(store, uid, (cur) => {
-      if (!cur) return { next: null, result: { outcome: 'not_attributed' } }
-      const r = applyRefundState(cur, paymentId, t, { now, source: opts.source })
-      return { next: r.next, result: { outcome: r.outcome, reason: r.reason } }
-    }, { label: 'refund.apply' })
+    const c = await commitSubscription<{ outcome: RefundOutcome; reason?: RefundReview['reason']; t: RefundTotals }>(store, uid, (cur, [stateDoc, auditDoc]) => {
+      // (PR #138 F5) totals from the payment's state document read in THIS commit (re-read on conflict)
+      const state = (stateDoc as RefundPaymentState | null) ?? null
+      const tt = refundTotalsOf(state, paymentId)
+      if (!cur) return { next: null, result: { outcome: 'not_attributed', t: tt } }
+      const r = applyRefundState(cur, paymentId, tt, { now, source: opts.source })
+      if (!r.next) return { next: null, result: { outcome: r.outcome, reason: r.reason, t: tt } }
+      const extra: Array<{ collection: string; id: string; data: object }> = []
+      if (state) extra.push({ collection: REFUND_PAYMENTS, id: paymentId, data: { ...state, lastAppliedAt: now } })
+      if (!auditDoc) {
+        extra.push({ collection: AUDIT_LOG, id: auditId, data: {
+          ts: now, action: 'billing.refund_applied', actor: 'system', subject: uid, ok: true,
+          meta: { paymentId, outcome: r.outcome, reason: r.reason ?? null, refundedAmount: tt.processed, refundIds: tt.refundIds, source: opts.source, authoritative,
+            currentEnd: typeof r.next.currentEnd === 'number' ? r.next.currentEnd : null },
+        } })
+      }
+      return { next: r.next, result: { outcome: r.outcome, reason: r.reason, t: tt }, extra }
+    }, { label: 'refund.apply', extraRefs: [{ collection: REFUND_PAYMENTS, id: paymentId }, { collection: AUDIT_LOG, id: auditId }] })
     outcome = c.result?.outcome ?? 'no_processed_refund'
     reason = c.result?.reason
-    if (c.written) {
-      await store.create(AUDIT_LOG, `billing-refund:${paymentId}:${outcome}:${t.processed}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200), {
-        ts: now, action: 'billing.refund_applied', actor: 'system', subject: uid, ok: true,
-        meta: { paymentId, outcome, reason: reason ?? null, refundedAmount: t.processed, refundIds: t.refundIds, source: opts.source, authoritative,
-          currentEnd: typeof c.written.currentEnd === 'number' ? c.written.currentEnd : null },
-      })
-    }
+    if (c.result?.t) t = c.result.t
   } catch (e) {
     if (e instanceof CommitContentionError) return { paymentId, outcome: 'commit_conflict', authoritative, uid }
     throw e
@@ -321,38 +377,57 @@ async function markChecked(store: DocumentStore, paymentId: string, now: number,
 export const REFUND_RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
 const SWEEP_STATUSES = ['active', 'past_due', 'cancelled', 'halted'] as const
 
-export interface RefundSweep { examined: number; checked: number; revoked: number; reviews: number; laterKept: number; pendingOnly: number; unavailable: number; conflicts: number; skippedRecent: number }
+export interface RefundSweep { examined: number; checked: number; revoked: number; reviews: number; laterKept: number; pendingOnly: number; unavailable: number; conflicts: number; skippedRecent: number; /** (PR #138 F3) due payments left for the next run (deadline or limit) */ deferred: number; /** (PR #138 F4) payment-index rows repaired from record evidence */ indexRepaired: number }
 
 /**
  * Reconcile sweep: re-check the refunds of every verified payment whose period still supports access
  * (period end + grace not passed), oldest-checked first, at most `limit` provider reads per run, each
  * payment at most once per REFUND_RECHECK_INTERVAL_MS. Aggregate counts only.
  */
-export async function reconcileRefunds(store: DocumentStore, fetchRefunds: RefundFetcher, opts: { now?: number; limit?: number; pageLimit?: number } = {}): Promise<RefundSweep> {
+export async function reconcileRefunds(store: DocumentStore, fetchRefunds: RefundFetcher, opts: { now?: number; limit?: number; pageLimit?: number; deadlineAt?: number; clock?: () => number } = {}): Promise<RefundSweep> {
   const now = opts.now ?? Date.now()
   const limit = opts.limit ?? 50
-  const out: RefundSweep = { examined: 0, checked: 0, revoked: 0, reviews: 0, laterKept: 0, pendingOnly: 0, unavailable: 0, conflicts: 0, skippedRecent: 0 }
-  const candidates = new Map<string, number>() // paymentId → last checked (0 = never)
+  const clock = opts.clock ?? Date.now
+  const out: RefundSweep = { examined: 0, checked: 0, revoked: 0, reviews: 0, laterKept: 0, pendingOnly: 0, unavailable: 0, conflicts: 0, skippedRecent: 0, deferred: 0, indexRepaired: 0 }
+  // paymentId → the index row its record's own evidence implies (null when two records claim it: never guessed)
+  const candidates = new Map<string, PaymentIndexRow | null>()
   for (const status of SWEEP_STATUSES) {
     const rows = await store.query<Subscription>(SUBSCRIPTIONS, { where: [{ field: 'status', op: '==', value: status }], limit: opts.pageLimit ?? 500 })
     for (const row of rows) {
-      const s = row.data
+      const s = { ...row.data, id: row.data?.id ?? row.id }
       out.examined++
-      const ev: Array<{ paymentId: string; end: number | null }> = []
-      for (const e of [...(Array.isArray(s.verifiedPeriods) ? s.verifiedPeriods : []), ...(s.lastPeriodVerified ? [s.lastPeriodVerified] : [])]) if (e?.paymentId) ev.push({ paymentId: e.paymentId, end: e.periodEnd })
-      if (s.firstPaymentVerified?.paymentId) ev.push({ paymentId: s.firstPaymentVerified.paymentId, end: typeof s.currentEnd === 'number' ? s.currentEnd : null })
-      for (const x of ev) if (x.end != null && x.end + GRACE_MS >= now && ID_RE.test(x.paymentId)) candidates.set(x.paymentId, 0)
+      const ev: Array<{ paymentId: string; end: number | null; ix: PaymentIndexRow | null }> = []
+      for (const e of [...(Array.isArray(s.verifiedPeriods) ? s.verifiedPeriods : []), ...(s.lastPeriodVerified ? [s.lastPeriodVerified] : [])]) if (e?.paymentId) ev.push({ paymentId: e.paymentId, end: e.periodEnd, ix: paymentIndexRow(s, e) })
+      const f = s.firstPaymentVerified
+      if (f?.paymentId) ev.push({ paymentId: f.paymentId, end: typeof s.currentEnd === 'number' ? s.currentEnd : null,
+        ix: { paymentId: f.paymentId, uid: s.accountId ?? s.id, subscriptionId: f.subscriptionId, kind: 'first', invoiceId: f.invoiceId ?? null, periodStart: null, periodEnd: null, amount: f.amount, verifiedAt: f.verifiedAt } })
+      for (const x of ev) {
+        if (x.end == null || x.end + GRACE_MS < now || !ID_RE.test(x.paymentId)) continue
+        const prev = candidates.get(x.paymentId)
+        candidates.set(x.paymentId, prev === undefined ? x.ix : prev && x.ix && prev.uid === x.ix.uid ? prev : null)
+      }
     }
   }
   const due: Array<[string, number]> = []
-  for (const pid of candidates.keys()) {
+  for (const [pid, ix] of candidates) {
+    // (PR #138 F4) a payment-index row lost after its record committed is repaired from the record's own
+    // verified evidence (create-only; a payment two records claim is never indexed by guessing)
+    if (ix) {
+      const have = await store.get<PaymentIndexRow>(PAYMENT_INDEX, pid)
+      if (!have) { try { if (await store.create(PAYMENT_INDEX, pid, ix)) out.indexRepaired++ } catch { /* retried next run */ } }
+    }
     const c = await store.get<RefundCheckRow>(REFUND_CHECKS, pid)
     const last = c?.data?.lastCheckedAt ?? 0
-    if (now - last < REFUND_RECHECK_INTERVAL_MS) { out.skippedRecent++; continue }
+    // a payment last found unattributed is re-checked at once (its index may have been repaired above)
+    if (now - last < REFUND_RECHECK_INTERVAL_MS && c?.data?.outcome !== 'not_attributed') { out.skippedRecent++; continue }
     due.push([pid, last])
   }
   due.sort((a, b) => a[1] - b[1])
+  const run: string[] = []
   for (const [pid] of due.slice(0, limit)) {
+    // (PR #138 F3) the shared cron deadline: leave the rest for the next run (oldest-checked first)
+    if (opts.deadlineAt != null && clock() >= opts.deadlineAt) break
+    run.push(pid)
     const r = await processPaymentRefunds(store, pid, { now, source: 'reconcile', fetchRefunds })
     out.checked++
     if (!r.authoritative) out.unavailable++
@@ -361,8 +436,9 @@ export async function reconcileRefunds(store: DocumentStore, fetchRefunds: Refun
     else if (r.outcome === 'full_later_period_kept') out.laterKept++
     else if (r.outcome === 'commit_conflict') out.conflicts++
   }
+  out.deferred = due.length - run.length
   // pending-only payments (processed nothing yet) are counted from the ledger bookkeeping
-  for (const [pid] of due.slice(0, limit)) {
+  for (const pid of run) {
     const c = await store.get<RefundCheckRow>(REFUND_CHECKS, pid)
     if (c?.data && c.data.pending > 0 && c.data.processed === 0) out.pendingOnly++
   }
@@ -383,7 +459,13 @@ export async function resolveRefundReview(
   const now = opts.now ?? Date.now()
   if (!req || !/^[A-Za-z0-9_-]{1,128}$/.test(req.uid) || !ID_RE.test(req.paymentId) || (req.resolution !== 'keep_access' && req.resolution !== 'revoke_period')
     || !/^[A-Za-z0-9 ._@-]{1,64}$/.test(req.operator ?? '') || typeof req.reason !== 'string' || req.reason.trim().length < 3 || req.reason.length > 500) return { status: 'refused', refusal: 'invalid_request' }
-  const c = await commitSubscription<'resolved' | 'no_open_review' | 'cannot_revoke'>(store, req.uid, (cur) => {
+  // (PR #138 F8) the resolution's audit entry is written in the same conditional commit as the record
+  const auditId = `billing-refund-review:${req.paymentId}:${now}:${randomUUID().slice(0, 8)}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200)
+  const audited = (next: Subscription, auditDoc: Record<string, unknown> | null) => (auditDoc ? [] : [{ collection: AUDIT_LOG, id: auditId, data: {
+    ts: now, action: 'billing.refund_review_resolved', actor: `operator:${req.operator}`, subject: req.uid, ok: true,
+    meta: { paymentId: req.paymentId, resolution: req.resolution, reason: req.reason.trim(), currentEnd: typeof next.currentEnd === 'number' ? next.currentEnd : null },
+  } }])
+  const c = await commitSubscription<'resolved' | 'no_open_review' | 'cannot_revoke'>(store, req.uid, (cur, [auditDoc]) => {
     const r = cur?.refundReview
     if (!cur || !r || r.resolvedAt != null || r.paymentId !== req.paymentId) return { next: null, result: 'no_open_review' }
     const closed: RefundReview = { ...r, resolvedAt: now, resolvedBy: `operator:${req.operator}`, resolution: req.resolution }
@@ -397,19 +479,17 @@ export async function resolveRefundReview(
         restoredEnd: null, previousCurrentEnd: typeof cur.currentEnd === 'number' ? cur.currentEnd : null, appliedAt: now, source: 'operator',
       }
       const list = Array.isArray(cur.refundCorrections) ? cur.refundCorrections : []
-      return { next: { ...cur, refundReview: closed, refundCorrections: [...list, kept].slice(-50), updatedAt: now }, result: 'resolved' }
+      const kn = { ...cur, refundReview: closed, refundCorrections: [...list, kept].slice(-50), updatedAt: now }
+      return { next: kn, result: 'resolved', extra: audited(kn, auditDoc) }
     }
     // revoke only where the automatic rule itself would (a full refund of the latest renewal period
     // with a recorded restore point); everything else needs a deliberate manual correction
     const t: RefundTotals = { processed: r.refundedAmount, pending: 0, failed: 0, refundIds: r.refundIds, conflicting: false }
     const forced = applyRefundState({ ...cur, refundReview: null, refundCorrections: (Array.isArray(cur.refundCorrections) ? cur.refundCorrections : []).filter((x) => !(x && x.paymentId === req.paymentId && x.kind === 'review_kept')) }, req.paymentId, t, { now, source: 'reconcile' })
     if (forced.outcome !== 'full_revoked' || !forced.next) return { next: null, result: 'cannot_revoke' }
-    return { next: { ...forced.next, refundReview: closed }, result: 'resolved' }
-  }, { label: 'refund.review_resolve' })
+    const rn = { ...forced.next, refundReview: closed }
+    return { next: rn, result: 'resolved', extra: audited(rn, auditDoc) }
+  }, { label: 'refund.review_resolve', extraRefs: [{ collection: AUDIT_LOG, id: auditId }] })
   if (c.result !== 'resolved') return { status: 'refused', refusal: c.result ?? 'no_open_review' }
-  await store.create(AUDIT_LOG, `billing-refund-review:${req.paymentId}:${now}`.replace(/[^A-Za-z0-9_:.-]/g, '_').slice(0, 200), {
-    ts: now, action: 'billing.refund_review_resolved', actor: `operator:${req.operator}`, subject: req.uid, ok: true,
-    meta: { paymentId: req.paymentId, resolution: req.resolution, reason: req.reason.trim() },
-  })
   return { status: 'resolved' }
 }

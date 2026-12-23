@@ -275,7 +275,8 @@ ok('reason constant is paused_unverified', PAUSED_UNVERIFIED === 'paused_unverif
   // CHANGED (renewal payment verification): the production callers now pass the read-only period
   // verifier and still no pause override.
   ok('webhook route calls applyAndUpsert(store, event, { verifyPeriodPayment }) with no pause override', /applyAndUpsert\(store, event, \{ verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(wh) && !/paused/.test(wh))
-  ok('cron route calls reconcileDue without a pause override', /reconcileDue\(getStore\(\), fetchSubscriptionSnapshot, \{ limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(cron) && !/paused/.test(cron))
+  // CHANGED (PR #138 F3): the call gains the shared cron deadline; still no pause override
+  ok('cron route calls reconcileDue without a pause override', /reconcileDue\(getStore\(\), fetchSubscriptionSnapshot, \{ limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay, deadlineAt: startedAt \+ CRON_ACCOUNTS_BUDGET_MS \}\)/.test(cron) && !/paused/.test(cron))
   const webhook = read('lib/billing/webhook.ts')
   ok('the state machine defaults to the pause constant on both paths', (webhook.match(/opts\.paused \?\? PAID_BILLING_PAUSED/g) || []).length === 2)
   const pause = read('lib/billing/pause.ts')

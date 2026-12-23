@@ -52,5 +52,10 @@ if (production) {
   store = fixtureStore()
   serverMode = 'test'
 }
-const report = await PF.planFactsDryRun(store, { serverMode })
+// (PR #138 F10) renewable records without a plan id keep coverage incomplete unless the owner recorded
+// an approved disposition for them: --approved-without-plan-id=<count> --approved-by=<name> --approval-reason=<text>
+const arg = (name) => { const a = process.argv.find((x) => x.startsWith(`--${name}=`)); return a ? a.slice(name.length + 3) : null }
+const approvedCount = arg('approved-without-plan-id')
+const withoutPlanIdDisposition = approvedCount != null ? { approvedCount: Number(approvedCount), approvedBy: arg('approved-by') ?? '', reason: arg('approval-reason') ?? '' } : null
+const report = await PF.planFactsDryRun(store, { serverMode, withoutPlanIdDisposition })
 console.log(JSON.stringify({ target: production ? 'configured-store' : 'synthetic-fixture', ...report }, null, 2))

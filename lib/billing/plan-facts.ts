@@ -188,7 +188,9 @@ export function storePlanFacts(store: DocumentStore, mode: RazorpayMode = razorp
         if (!doc) return 'error'
         const existing = parsePlanFactsRecord(planId, doc.data, m)
         if (existing && samePlanFacts(existing, f)) return 'unchanged'
-        await openReview(planId, existing, f, ctx, existing ? 'facts_differ' : 'record_malformed')
+        // (PR #138 F6) the conflict is DETECTED here: it holds this verification even when storing the
+        // review marker (or its audit) fails — the marker is retried on the next read of this plan id
+        try { await openReview(planId, existing, f, ctx, existing ? 'facts_differ' : 'record_malformed') } catch { /* still a conflict */ }
         return 'conflict'
       } catch {
         return 'error'
@@ -204,6 +206,14 @@ export function storePlanFacts(store: DocumentStore, mode: RazorpayMode = razorp
  *  - Razorpay says the plan does not exist ('not_found'), no port, no record or a store error → the
  *    live result as before (no record is ever substituted for a definite answer).
  */
+/** (PR #138 F7) Does a stored review marker (or an unreadable state) hold verification of `planId`? */
+async function reviewHolds(port: PlanFactsPort, planId: string): Promise<boolean> {
+  try {
+    const r = await port.read(planId)
+    return r.status === 'conflict' || r.status === 'error'
+  } catch { return true }
+}
+
 export async function resolvePlanFacts(
   live: PeriodPlanLookup,
   planId: string,
@@ -213,11 +223,14 @@ export async function resolvePlanFacts(
   if (!port) return { plan: live, source: 'live', conflict: false }
   const provenance: PlanFactsProvenance = { endpoint: 'GET /v1/plans/:id', via: 'period_verification', subscriptionId: ctx.subscriptionId, kind: ctx.kind }
   if (live && typeof live === 'object') {
-    if (live.id !== planId) return { plan: live, source: 'live', conflict: false } // the verifier reports plan_entity (mismatch)
+    if (live.id !== planId) return { plan: live, source: 'live', conflict: await reviewHolds(port, planId) } // the verifier reports plan_entity (mismatch)
     const write = await port.record(live, { retrievedAt: ctx.now, provenance })
     return { plan: live, source: 'live', conflict: write === 'conflict', write }
   }
-  if (live === 'not_found') return { plan: live, source: 'live', conflict: false }
+  // (PR #138 F7) a definite 'not found' still never substitutes a record, but an open review marker of
+  // this plan id (or an unreadable one: fail closed) keeps the claim held instead of letting it verify
+  // on a recorded amount
+  if (live === 'not_found') return { plan: live, source: 'live', conflict: await reviewHolds(port, planId) }
   const r = await port.read(planId)
   if (r.status === 'present') return { plan: recordAsPlanFacts(r.record), source: 'record', conflict: false, read: r.status }
   return { plan: live, source: 'live', conflict: r.status === 'conflict', read: r.status }
@@ -229,7 +242,18 @@ export async function resolvePlanFacts(
 export const INVENTORY_STATUSES = ['created', 'active', 'past_due', 'halted', 'cancelled'] as const
 
 export interface PlanInventoryRow { planId: string; subscriptions: number; configured: boolean; coverage: 'recorded' | 'missing' | 'conflict' | 'error' | 'mode_unknown' }
-export interface PlanInventory { plans: PlanInventoryRow[]; invalidPlanIds: number; withoutPlanId: number; complete: boolean }
+export interface PlanInventory { plans: PlanInventoryRow[]; invalidPlanIds: number; withoutPlanId: number; /** (PR #138 F10) records without a plan id the owner approved a disposition for */ withoutPlanIdApproved: number; complete: boolean }
+
+/**
+ * (PR #138 F10) An owner-approved disposition of renewable records that carry no plan id (for example
+ * checkouts that never completed): coverage can be complete only when there are none, or no more than
+ * the approved count. The approval is recorded in the release ticket (docs/trustseal/plan-facts-backfill.md).
+ */
+export interface WithoutPlanIdDisposition { approvedCount: number; approvedBy: string; reason: string }
+function withoutPlanIdCovered(n: number, d: WithoutPlanIdDisposition | null | undefined): boolean {
+  if (n === 0) return true
+  return !!d && Number.isInteger(d.approvedCount) && d.approvedCount >= n && typeof d.approvedBy === 'string' && d.approvedBy.trim().length > 0 && typeof d.reason === 'string' && d.reason.trim().length >= 3
+}
 
 /**
  * Inventory (READ-ONLY): every distinct plan id referenced by a subscription in a renewable status,
@@ -240,7 +264,7 @@ export interface PlanInventory { plans: PlanInventoryRow[]; invalidPlanIds: numb
 export async function inventoryPlanFacts(
   store: DocumentStore,
   port: PlanFactsPort,
-  opts: { configuredPlanIds?: Array<string | null | undefined>; pageLimit?: number } = {},
+  opts: { configuredPlanIds?: Array<string | null | undefined>; pageLimit?: number; withoutPlanIdDisposition?: WithoutPlanIdDisposition | null } = {},
 ): Promise<PlanInventory> {
   const counts = new Map<string, number>()
   let invalidPlanIds = 0, withoutPlanId = 0
@@ -260,7 +284,8 @@ export async function inventoryPlanFacts(
     const r = await port.read(planId)
     plans.push({ planId, subscriptions, configured: configured.has(planId), coverage: r.status === 'present' ? 'recorded' : r.status })
   }
-  return { plans, invalidPlanIds, withoutPlanId, complete: invalidPlanIds === 0 && plans.every((p) => p.coverage === 'recorded') }
+  const approved = withoutPlanIdCovered(withoutPlanId, opts.withoutPlanIdDisposition)
+  return { plans, invalidPlanIds, withoutPlanId, withoutPlanIdApproved: approved && withoutPlanId > 0 ? withoutPlanId : 0, complete: invalidPlanIds === 0 && approved && plans.every((p) => p.coverage === 'recorded') }
 }
 
 export interface BackfillResult { planId: string; result: PlanFactsWrite | 'not_found' | 'lookup_failed' | 'skipped_recorded' | 'skipped_conflict' }
@@ -317,6 +342,8 @@ export interface PlanFactsDryRun {
   subscriptionsExamined: number
   uniquePlanIds: number
   withoutPlanId: number
+  /** (PR #138 F10) of those, covered by an owner-approved disposition (0 when none is given) */
+  withoutPlanIdApproved: number
   invalidPlanIds: number
   /** Per-mode record coverage of the unique plan ids (each id counted once per mode). */
   coverage: { test: CoverageCounts; live: CoverageCounts }
@@ -334,7 +361,7 @@ export interface PlanFactsDryRun {
  * subscription, customer or payment data. Writes are impossible (readOnlyStore). It does not call
  * Razorpay. Run against Production ONLY with the owner's authorisation (operator procedure).
  */
-export async function planFactsDryRun(store: DocumentStore, opts: { serverMode?: RazorpayMode; pageLimit?: number } = {}): Promise<PlanFactsDryRun> {
+export async function planFactsDryRun(store: DocumentStore, opts: { serverMode?: RazorpayMode; pageLimit?: number; withoutPlanIdDisposition?: WithoutPlanIdDisposition | null } = {}): Promise<PlanFactsDryRun> {
   const ro = readOnlyStore(store)
   const serverMode = opts.serverMode ?? razorpayMode()
   const ids = new Set<string>()
@@ -364,8 +391,9 @@ export async function planFactsDryRun(store: DocumentStore, opts: { serverMode?:
     if (anyConflict) conflicting++
   }
   const unverifiable = invalidPlanIds + (serverMode === 'unknown' ? ids.size : missingInServerMode)
+  const approved = withoutPlanIdCovered(withoutPlanId, opts.withoutPlanIdDisposition)
   return {
-    readOnly: true, serverMode, subscriptionsExamined: examined, uniquePlanIds: ids.size, withoutPlanId, invalidPlanIds, coverage,
-    conflictingPlanIds: conflicting, unverifiable, complete: serverMode !== 'unknown' && invalidPlanIds === 0 && missingInServerMode === 0 && conflicting === 0,
+    readOnly: true, serverMode, subscriptionsExamined: examined, uniquePlanIds: ids.size, withoutPlanId, withoutPlanIdApproved: approved && withoutPlanId > 0 ? withoutPlanId : 0, invalidPlanIds, coverage,
+    conflictingPlanIds: conflicting, unverifiable, complete: serverMode !== 'unknown' && invalidPlanIds === 0 && missingInServerMode === 0 && conflicting === 0 && approved,
   }
 }

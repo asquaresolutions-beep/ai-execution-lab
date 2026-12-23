@@ -36,6 +36,8 @@ export const REFUNDS = 'ts_billing_refunds'
 export const PAYMENT_INDEX = 'ts_billing_payment_index'
 /** Refund re-check bookkeeping per verified payment (the reconcile sweep's bounded, oldest-first queue). */
 export const REFUND_CHECKS = 'ts_billing_refund_checks'
+/** (PR #138 F5) One document per refunded payment: the refund statuses, updated in the same commit as each ledger row. */
+export const REFUND_PAYMENTS = 'ts_billing_refund_payments'
 
 /**
  * Deterministic audit-entry id of one plan-conflict transition — the SAME id Phase 1 uses, so an entry
@@ -201,6 +203,13 @@ export interface RefundReview {
   refundedAmount: number
   paymentAmount: number | null
   refundIds: string[]
+  /**
+   * (PR #138 F1) The refunded payment's verified period, when attributed (null for a first payment or an
+   * unattributed one). A PARTIAL-refund review holds only claims overlapping this period; a later,
+   * distinct paid period is verified on its own evidence (period-payment.ts refundReviewBlocks).
+   */
+  periodStart?: number | null
+  periodEnd?: number | null
   openedAt: number
   source: 'webhook' | 'reconcile'
   resolvedAt: number | null

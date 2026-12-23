@@ -23,9 +23,9 @@
 import { applyTransition, pendingSubscription, planConflictReport, openPlanConflict } from './webhook.ts'
 import type { NormalizedSubEvent, BillingOpts, PlanConflictReport } from './webhook.ts'
 import { SUBSCRIPTIONS, BILLING_EVENTS, AUDIT_LOG, PAYMENT_INDEX, planConflictAuditId } from './model.ts'
-import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan } from './model.ts'
+import type { Subscription, BillingEvent, SubscriptionStatus, BillingInterval, BillingPlan, PeriodEvidence } from './model.ts'
 import { gatePeriodPayment, settlePeriodPayment, periodReviewDetail } from './period-payment.ts'
-import type { PeriodVerifier, PeriodOutcome, PeriodReviewDetail } from './period-payment.ts'
+import type { PeriodVerifier, PeriodOutcome, PeriodReviewDetail, PeriodCheck } from './period-payment.ts'
 import { storePlanFacts } from './plan-facts.ts'
 import { commitWithRetry } from './atomic.ts'
 import type { DocRef } from './atomic.ts'
@@ -100,11 +100,41 @@ export function keepConcurrentCancel(before: Subscription | null, cur: Subscript
 export interface PaymentIndexRow { paymentId: string; uid: string; subscriptionId: string; kind: 'renewal' | 'upgrade' | 'first'; invoiceId: string | null; periodStart: number | null; periodEnd: number | null; amount: number; verifiedAt: number }
 
 /** Create-only payment index entry of the record's latest verified period (best effort; never fails the caller). */
-export async function indexVerifiedPayment(store: DocumentStore, sub: Subscription | null | undefined): Promise<void> {
-  const e = sub?.lastPeriodVerified
-  if (!sub || !e || typeof e.paymentId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(e.paymentId)) return
-  const row: PaymentIndexRow = { paymentId: e.paymentId, uid: sub.accountId ?? sub.id, subscriptionId: e.subscriptionId, kind: e.kind, invoiceId: e.invoiceId ?? null, periodStart: e.periodStart, periodEnd: e.periodEnd, amount: e.amount, verifiedAt: e.verifiedAt }
-  try { await store.create(PAYMENT_INDEX, e.paymentId, row) } catch { /* the refund sweep and the record query still find it */ }
+const PAY_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+
+/** PURE: the payment-index row of one verified period of `sub` (null if the evidence has no usable id). */
+export function paymentIndexRow(sub: Subscription, e: PeriodEvidence | null | undefined): PaymentIndexRow | null {
+  if (!e || typeof e.paymentId !== 'string' || !PAY_ID_RE.test(e.paymentId)) return null
+  return { paymentId: e.paymentId, uid: sub.accountId ?? sub.id, subscriptionId: e.subscriptionId, kind: e.kind, invoiceId: e.invoiceId ?? null, periodStart: e.periodStart, periodEnd: e.periodEnd, amount: e.amount, verifiedAt: e.verifiedAt }
+}
+
+/**
+ * (PR #138 F4) The index refs of the payments a pre-commit verification found (memo), so the index row
+ * is written IN THE SAME conditional commit as the verified record (durable together, or not at all).
+ */
+export function verifiedIndexRefs(memo: Map<string, PeriodCheck> | null | undefined): DocRef[] {
+  const ids = new Set<string>()
+  for (const c of memo?.values() ?? []) if (c && c.status === 'verified' && typeof c.evidence?.paymentId === 'string' && PAY_ID_RE.test(c.evidence.paymentId)) ids.add(c.evidence.paymentId)
+  return [...ids].map((id) => ({ collection: PAYMENT_INDEX, id }))
+}
+
+/** PURE (PR #138 F4): the index write owed by `next` among the refs read (create-only: an existing row is kept). */
+export function indexWritesFor(next: Subscription | null, refs: DocRef[], docs: Array<Record<string, unknown> | null>): Array<{ collection: string; id: string; data: object }> {
+  const row = next ? paymentIndexRow(next, next.lastPeriodVerified) : null
+  if (!row) return []
+  const i = refs.findIndex((r) => r.collection === PAYMENT_INDEX && r.id === row.paymentId)
+  return i >= 0 && !docs[i] ? [{ collection: PAYMENT_INDEX, id: row.paymentId, data: row }] : []
+}
+
+/**
+ * Create-if-absent index row of the record's latest verified payment (a fallback after the commit, and
+ * the replay path). Returns whether a row exists now; a failure is NOT fatal — the refund sweep repairs
+ * missing rows from the records' own evidence (refunds.ts reconcileRefunds).
+ */
+export async function indexVerifiedPayment(store: DocumentStore, sub: Subscription | null | undefined): Promise<boolean> {
+  const row = sub ? paymentIndexRow(sub, sub.lastPeriodVerified) : null
+  if (!row) return false
+  try { await store.create(PAYMENT_INDEX, row.paymentId, row); return true } catch { return false }
 }
 
 /**
@@ -195,7 +225,8 @@ export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubE
   // 2) conditional commit: recompute the transition from the FRESH record each attempt and settle the
   //    claim with the memoised check only (an older pending decision never overwrites a newer state).
   let periodVerification: PeriodVerificationReport | undefined
-  const c = await commitSubscription(store, uid, (cur) => {
+  const ixRefs = verifiedIndexRefs(memo)
+  const c = await commitSubscription(store, uid, (cur, extra) => {
     periodVerification = undefined
     const raw = applyTransition(cur, event, opts)
     if (!raw || raw === cur) return { next: null }
@@ -203,13 +234,15 @@ export async function applyAndUpsert(store: DocumentStore, event: NormalizedSubE
     if (!candidate) return { next: null }
     const g = settlePeriodPayment(cur, candidate, { ...gateOpts, verifierPresent: !!opts.verifyPeriodPayment })
     periodVerification = periodVerificationReport(g)
-    return { next: g.next }
-  }, { label: 'webhook.apply' })
+    return { next: g.next, extra: g.outcome === 'verified' ? indexWritesFor(g.next, ixRefs, extra) : [] }
+  }, { label: 'webhook.apply', extraRefs: ixRefs })
   const current = c.current
   const next = c.written
 
   if (!next) {
     if (!current) return { applied: false, previousStatus: 'none', nextStatus: 'none' }
+    // (PR #138 F4) a replay re-indexes the record's latest verified payment (create-if-absent)
+    if (current.lastPeriodVerified) await indexVerifiedPayment(store, current)
     // A retry of an event whose record write landed but whose audit entry did not: backfill it here,
     // before the route marks the event processed (create-if-absent: never a duplicate).
     await ensurePlanConflictAudit(store, { uid, after: current, at: Date.now(), via: 'webhook', eventId: event.eventId })

@@ -575,7 +575,33 @@ export function appendVerifiedPeriod(current: Subscription, e: PeriodEvidence): 
   return [...hist, entry].slice(-VERIFIED_PERIOD_HISTORY)
 }
 
-/** PURE (2026-12-22): an OPEN refund review of subscription `S` on the record (no new paid period is verified while it is open). */
+/**
+ * PURE (PR #138 F1): does the record's open refund review hold THIS claimed period?
+ *   - a PARTIAL refund of an identified earlier period holds only a claim overlapping that period; a
+ *     later, distinct period (starting at or after the refunded period's end) is verified on its own
+ *     evidence — its own invoice, captured and unrefunded payment, subscription, plan and amount;
+ *   - every other review (full refund without a proven restore point, unclear attribution, a first
+ *     payment, another subscription, contradictory refund statuses) — and any review whose period is
+ *     unknown — holds every new paid period of the subscription until an operator resolves it.
+ * The review itself is never closed here, and the refunded period is never extended.
+ */
+export function refundReviewBlocks(sub: Subscription | null | undefined, q: { subscriptionId: string; periodStart: number; periodEnd: number }): boolean {
+  if (!openRefundReview(sub, q.subscriptionId)) return false
+  const r = (sub as Subscription).refundReview as NonNullable<Subscription['refundReview']>
+  if (r.reason !== 'partial_refund') return true
+  if (typeof r.periodEnd !== 'number' || typeof r.periodStart !== 'number') return true
+  const distinctLater = typeof q.periodStart === 'number' && typeof q.periodEnd === 'number'
+    && q.periodStart >= r.periodEnd - PERIOD_TOLERANCE_MS && q.periodEnd > r.periodEnd + PERIOD_TOLERANCE_MS
+  return !distinctLater
+}
+
+/** PURE (PR #138 F1): verified evidence that is the payment under refund review never verifies a period. */
+function refundedEvidence(sub: Subscription | null | undefined, check: PeriodCheck | undefined): boolean {
+  const r = sub?.refundReview
+  return !!r && r.resolvedAt == null && check?.status === 'verified' && check.evidence.paymentId === r.paymentId
+}
+
+/** PURE (2026-12-22): an OPEN refund review of subscription `S` on the record (see refundReviewBlocks for which claims it holds). */
 export function openRefundReview(sub: Subscription | null | undefined, S: string | null | undefined): boolean {
   const r = sub?.refundReview
   return !!r && !!S && r.resolvedAt == null && r.subscriptionId === S
@@ -624,12 +650,14 @@ export function settlePeriodPayment(current: Subscription | null, next: Subscrip
   const ctx = { now: opts.now, eventId: opts.eventId, source: opts.source, operator: !!opts.force }
   if (!claim.query) return applyPeriodCheck(current, next, claim, null, { ...ctx, attempted: false })
   const q = claim.query
-  // refunds (2026-12-22): while a refund review of this subscription is open, no new paid period is
-  // verified (kept pending, not counted, earned period unchanged) — resolved only by operator review
-  if (openRefundReview(current, q.subscriptionId)) return applyPeriodCheck(current, next, claim, { status: 'unavailable', reason: 'refund_review_open' }, { ...ctx, attempted: false })
+  // refunds (2026-12-22; scope PR #138 F1): while a refund review that holds this claim is open, no new
+  // paid period is verified (kept pending, not counted, earned period unchanged) — resolved only by
+  // operator review. A partial-refund review of an earlier period does not hold a later distinct period.
+  if (refundReviewBlocks(current, q)) return applyPeriodCheck(current, next, claim, { status: 'unavailable', reason: 'refund_review_open' }, { ...ctx, attempted: false })
   const prev = sameClaim(current.periodPending, claim, q.periodEnd) ? current.periodPending as PeriodPending : null
   if (prev?.state === 'mismatch') return applyPeriodCheck(current, next, claim, { status: 'mismatch', reason: prev.reason }, { ...ctx, attempted: false })
   const check = opts.memo?.get(periodMemoKey(q))
+  if (refundedEvidence(current, check)) return applyPeriodCheck(current, next, claim, { status: 'unavailable', reason: 'refund_review_open' }, { ...ctx, attempted: false })
   if (check) return applyPeriodCheck(current, next, claim, check, { ...ctx, attempted: true })
   if (prev && prev.attempts >= PERIOD_MAX_ATTEMPTS) return applyPeriodCheck(current, next, claim, null, { ...ctx, attempted: false, exhausted: true })
   return applyPeriodCheck(current, next, claim, opts.verifierPresent ? { status: 'unavailable', reason: 'not_verified' } : null, { ...ctx, attempted: false })
@@ -654,7 +682,7 @@ export async function gatePeriodPayment(
     const prev = sameClaim(current.periodPending, claim, q.periodEnd) ? current.periodPending as PeriodPending : null
     const key = periodMemoKey(q)
     const budget = !(prev && prev.attempts >= PERIOD_MAX_ATTEMPTS) || periodRecheckDue(prev, opts.now) || !!opts.force
-    if (prev?.state !== 'mismatch' && budget && !memo.has(key) && !openRefundReview(current, q.subscriptionId)) {
+    if (prev?.state !== 'mismatch' && budget && !memo.has(key) && !refundReviewBlocks(current, q)) {
       let check: PeriodCheck
       const vq = { ...q, ...(opts.deadlineAt != null ? { deadlineAt: opts.deadlineAt } : {}) }
       try { check = await (opts.verifyCtx ? opts.verify(vq, opts.verifyCtx) : opts.verify(vq)) } catch { check = { status: 'unavailable', reason: 'lookup_failed' } }

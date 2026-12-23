@@ -170,7 +170,8 @@ ok('constants: initial budget 24 attempts, recheck every 7 days', MAX === 24 && 
   ok('C1: review detail carries no customer / payment data (no email, customer id, amount, invoice or payment id)', !/email|customer|amount|inv_|pay_|key|secret|token/i.test(JSON.stringify(rv)))
   const cron = read('app/api/cron/billing-reconcile/route.ts'), hook = read('app/api/trustseal/webhooks/razorpay/route.ts')
   ok('C1: the cron warning includes the review detail per account; the webhook warning includes it too', /\.\.\.\(pv\.review \?\? \{\}\)/.test(cron) && /periodVerification\.review \? \{ review: periodVerification\.review \}/.test(hook))
-  ok('C1: the cron response stays aggregate counts only', /NextResponse\.json\(\{ ok: true, scanned, healed, planConflicts, periodVerification \}\)/.test(cron))
+  // CHANGED (PR #138 F11): ok reflects incomplete work, plus aggregate labels of unfinished steps only
+  ok('C1: the cron response stays aggregate counts only', /NextResponse\.json\(\{ ok: incomplete\.length === 0, scanned, healed, planConflicts, periodVerification, \.\.\.\(incomplete\.length \? \{ incomplete \} : \{\}\) \}, \{ status: failed \? 500 : 200 \}\)/.test(cron))
 }
 
 // ══ C2. operator retry with audit identity and reason ════════════════════════════════════════════
@@ -561,7 +562,7 @@ const RZV = { verify: RZ.verifyPeriodPaymentWithRazorpay }
   const rp = await recheck(sp, verifier('paid'), NOW, { operationId: 'op_syn_rechk_c12d' })
   ok('C12: billing hold: a never-paid record → refused (not_pending), still not entitled', rp.status === 'refused' && M.deriveEntitlement(recOf(sp), NOW).plan === 'free')
   const pg = read('app/api/trustseal/webhooks/razorpay/route.ts'), cr = read('app/api/cron/billing-reconcile/route.ts')
-  ok('C12: production wiring unchanged: webhook applyAndUpsert + cron reconcileDue with the production verifier', /applyAndUpsert\(store, event, \{ verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(pg) && /reconcileDue\(getStore\(\), fetchSubscriptionSnapshot, \{ limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(cr))
+  ok('C12: production wiring unchanged: webhook applyAndUpsert + cron reconcileDue with the production verifier', /applyAndUpsert\(store, event, \{ verifyPeriodPayment: verifyPeriodPaymentWithRazorpay \}\)/.test(pg) && /reconcileDue\(getStore\(\), fetchSubscriptionSnapshot, \{ limit: 200, verifyPeriodPayment: verifyPeriodPaymentWithRazorpay, deadlineAt: startedAt \+ CRON_ACCOUNTS_BUDGET_MS \}\)/.test(cr)) // CHANGED (PR #138 F3): + the shared cron deadline
   const rzsrc = read('lib/billing/razorpay.ts'), vfn = rzsrc.slice(rzsrc.indexOf('export async function verifyPeriodPaymentWithRazorpay'))
   const pfsrc = read('lib/billing/plan-facts.ts')
   ok('C12: the verifier and the plan-facts module make no write request to Razorpay (GET only) and import no network client', !/method:\s*'(POST|PATCH|PUT|DELETE)'/.test(vfn) && !/fetch\(|method:/.test(pfsrc))
