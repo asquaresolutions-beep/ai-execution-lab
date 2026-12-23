@@ -23,6 +23,37 @@ export const PLAN_OPTIONS: PlanOption[] = [
   { tier: 'business', interval: 'yearly', amountPaise: 1999000, label: 'Business · Yearly', envVar: 'RAZORPAY_PLAN_BUSINESS_YEARLY', totalCount: 10 },
 ]
 
+/**
+ * Plan options that are NOT SOLD (no new checkout, no reactivation onto them). Business yearly stays
+ * unavailable until its Production plan variable is configured and verified (owner decision,
+ * 2026-12-22: it is missing from every environment). Its catalog entry is kept, so a record that already
+ * holds it still prices, renews and is reconciled as before.
+ */
+export const UNSOLD_PLAN_ENV_VARS: readonly string[] = ['RAZORPAY_PLAN_BUSINESS_YEARLY']
+
+/** Error code of a subscribe / reactivate request for an option that is not sold (HTTP 409). */
+export const PLAN_UNAVAILABLE_ERROR = 'plan_unavailable'
+
+/** Can this option be sold (subscribe / reactivate)? */
+export function isPlanOptionSellable(opt: PlanOption): boolean {
+  return !UNSOLD_PLAN_ENV_VARS.includes(opt.envVar)
+}
+
+/**
+ * PURE: the plan option a cancel-scheduled record is reactivated onto — its OWN tier and interval
+ * (Business stays Business: never re-sold at Pro pricing). A record without a paid tier (free /
+ * unmapped / legacy) or without an interval is refused (fail closed), and so is an option that is not
+ * sold. The caller still requires the option's plan id to be configured (plan_not_configured).
+ */
+export function reactivationOption(sub: { plan?: string | null; interval?: string | null }): { opt: PlanOption } | { status: number; error: string } {
+  const tier = sub.plan === 'pro' || sub.plan === 'business' ? sub.plan : null
+  if (!tier) return { status: 409, error: 'not_eligible' }
+  const opt = sub.interval ? planOption(sub.interval, tier) : null
+  if (!opt) return { status: 400, error: 'invalid_plan' }
+  if (!isPlanOptionSellable(opt)) return { status: 409, error: PLAN_UNAVAILABLE_ERROR }
+  return { opt }
+}
+
 /** Resolve a plan option by tier + interval. Defaults to the Pro tier (back-compat). */
 export function planOption(interval: string, tier: 'pro' | 'business' = 'pro'): PlanOption | null {
   return PLAN_OPTIONS.find((p) => p.tier === tier && p.interval === interval) ?? null
@@ -41,6 +72,23 @@ export function planTierForRazorpayPlanId(
   if (!planId) return 'pro'
   const businessIds = [env.RAZORPAY_PLAN_BUSINESS_MONTHLY, env.RAZORPAY_PLAN_BUSINESS_YEARLY].filter(Boolean)
   return businessIds.includes(planId) ? 'business' : 'pro'
+}
+
+/**
+ * The tier a Razorpay plan id is EVIDENCE of: 'business' or 'pro' only when it is one of the configured
+ * plan ids of exactly that tier. null when the id is missing, is not a configured id (unknown), or is
+ * configured for both tiers (contradictory configuration). Unlike planTierForRazorpayPlanId, an
+ * unknown id is NOT read as Pro: callers decide how to fail closed.
+ */
+export function planEvidenceTier(
+  planId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): Exclude<BillingPlan, 'free'> | null {
+  if (!planId) return null
+  const isBusiness = [env.RAZORPAY_PLAN_BUSINESS_MONTHLY, env.RAZORPAY_PLAN_BUSINESS_YEARLY].includes(planId)
+  const isPro = [env.RAZORPAY_PLAN_PRO_MONTHLY, env.RAZORPAY_PLAN_PRO_YEARLY].includes(planId)
+  if (isBusiness === isPro) return null
+  return isBusiness ? 'business' : 'pro'
 }
 
 /** True when the configured Razorpay key is a TEST-mode key. */

@@ -7,12 +7,11 @@
 // ─────────────────────────────────────────────────────────────────
 
 import { env } from '@/lib/env'
+import { safeEqual, bearerToken } from '@/lib/security/safe-compare'
 
 export function isAuthorizedCron(req: Request): boolean {
   if (!env.cronSecret) return false
-  const header = req.headers.get('authorization') || ''
-  const token = header.replace(/^Bearer\s+/i, '').trim()
-  // Vercel also sets this header on cron requests in some configs.
-  const vercelHeader = req.headers.get('x-vercel-cron')
-  return token === env.cronSecret || (!!vercelHeader && token === env.cronSecret)
+  // 2026-12-22: constant-time comparison. (The former `x-vercel-cron` branch required the same token
+  // and so granted nothing extra; the header alone never authorises.)
+  return safeEqual(bearerToken(req), env.cronSecret)
 }

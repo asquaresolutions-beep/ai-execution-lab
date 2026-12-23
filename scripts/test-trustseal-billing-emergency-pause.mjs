@@ -7,6 +7,12 @@
 //   • @/lib/store/adapter     → a real in-memory MemoryStore behind a recorder that counts
 //                               every read and every write
 // Global fetch throws, so any network attempt fails the run. Env values are dummies.
+// CHANGED 2026-12-21 (owner-approved, compatibility only): the mocks also cover the interfaces the
+// first-payment release (PR #136) uses — Razorpay findSubscriptionByOperation and
+// verifyFirstPaymentWithRazorpay (recorded like every other call, returning the real result
+// types), and the store's getVersioned / commitAtomic / create, which DELEGATE to the real
+// MemoryStore when it implements them (reads and every committed write are counted exactly like
+// get / set). On a MemoryStore without them (master) they still throw, as before.
 // Run: node --experimental-strip-types scripts/test-trustseal-billing-emergency-pause.mjs
 import fs from 'node:fs'
 import path from 'node:path'
@@ -38,10 +44,20 @@ const MOCKS = {
   '@/lib/trustseal/account': `export async function requireUser() { return globalThis.__T.user }`,
   '@/lib/billing/razorpay': `
     const T = () => globalThis.__T
-    export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock_new', shortUrl: 'https://example.invalid/checkout', customerId: null } }
-    export async function updateSubscriptionPlan(id, plan) { T().rzp.push(['updateSubscriptionPlan', plan]); return true }
+    export async function createSubscription(a) { T().rzp.push(['createSubscription', a.planId]); return { id: 'sub_mock_new', status: 'created', shortUrl: 'https://example.invalid/checkout', planId: a.planId, customerId: null } }
+    export async function scheduleSubscriptionPlanChange(id, plan) { T().rzp.push(['scheduleSubscriptionPlanChange', plan]); return true } // CHANGED 2026-12-22: /upgrade schedules the plan change for the next cycle (the immediate change is removed)
     export async function cancelSubscription(id, atEnd) { T().rzp.push(['cancelSubscription', id]); return true }
-    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return T().snapshot }`,
+    export async function fetchSubscriptionSnapshot(id) { T().rzp.push(['fetchSubscriptionSnapshot', id]); return T().snapshot }
+    // read-only lookups of the first-payment release; results use the real FindByOperationResult /
+    // FirstPaymentCheck shapes (no subscription found; verification unavailable = fail-closed)
+    export async function findSubscriptionByOperation(q) { T().rzp.push(['findSubscriptionByOperation', q.operationId]); return { status: 'not_found' } }
+    export async function verifyFirstPaymentWithRazorpay(q) { T().rzp.push(['verifyFirstPaymentWithRazorpay', q.subscriptionId]); return { status: 'unavailable', reason: 'lookup_failed' } }
+    // CHANGED (renewal payment verification, 2026-12-22): the webhook / cron routes now import the
+    // read-only period verifier; the mock confirms exactly the claimed period (real PeriodCheck shape).
+    export async function verifyPeriodPaymentWithRazorpay(q) { T().rzp.push(['verifyPeriodPaymentWithRazorpay', q.subscriptionId]); return { status: 'verified', evidence: { kind: q.kind, subscriptionId: q.subscriptionId, invoiceId: q.invoiceId ?? 'inv_mock', paymentId: q.paymentId ?? 'pay_mock', amount: q.expectedAmountPaise, currency: 'INR', planId: q.razorpayPlanId, tier: q.tier, interval: q.interval, periodStart: q.periodStart, periodEnd: q.periodEnd, verifiedAt: 0 } } }
+    // CHANGED (late refunds, 2026-12-22): the webhook / cron routes now also import the read-only refund
+    // list lookup; recorded like every other call, it reports no refunds (real RefundListLookup shape).
+    export async function fetchPaymentRefunds(id) { T().rzp.push(['fetchPaymentRefunds', id]); return [] }`,
   '@/lib/store/adapter': `
     import { MemoryStore } from ${JSON.stringify(MEM_URL)}
     const T = () => globalThis.__T
@@ -57,10 +73,20 @@ const MOCKS = {
       async delete(c, id) { rec('delete')(c, id); return T().mem.delete(c, id) },
       async increment(c, id, f, by) { rec('increment')(c, id); return T().mem.increment(c, id, f, by) },
     }
-    for (const k of ['create', 'getVersioned', 'commitAtomic']) store[k] = async () => { throw new Error('unexpected store method ' + k) }
+    const real = (k) => typeof T().mem[k] === 'function'
+    const missing = (k) => async () => { throw new Error('unexpected store method ' + k) }
+    store.create = async (c, id, d) => { if (!real('create')) return missing('create')(); rec('create')(c, id); return T().mem.create(c, id, d) }
+    store.getVersioned = async (c, id) => { if (!real('getVersioned')) return missing('getVersioned')(); T().reads++; return T().mem.getVersioned(c, id) }
+    store.commitAtomic = async (ws) => { if (!real('commitAtomic')) return missing('commitAtomic')(); for (const w of ws) rec('commit')(w.collection, w.id); return T().mem.commitAtomic(ws) }
     export function getStore() { return store }`,
+  // CHANGED 2026-12-22 (UI/billing safety review): the in-place upgrade now has its own switch,
+  // IN_PLACE_UPGRADE_ENABLED (false in lib/billing/pause.ts). The pause-lifted control turns it on as
+  // well, so it still proves the pause gate alone is what blocks /upgrade. With the real switch the
+  // upgrade stays at 503 upgrade_unavailable: test-trustseal-billing-ui-safety.mjs asserts that.
   'pause-off': `export const PAID_BILLING_PAUSED = false
-    export const BILLING_PAUSED_ERROR = 'billing_temporarily_unavailable'`,
+    export const BILLING_PAUSED_ERROR = 'billing_temporarily_unavailable'
+    export const IN_PLACE_UPGRADE_ENABLED = true
+    export const UPGRADE_UNAVAILABLE_ERROR = 'upgrade_unavailable'`,
 }
 function resolveFile(base) {
   for (const c of [base, base + '.ts', base + '.tsx', path.join(base, 'index.ts')]) if (fs.existsSync(c) && fs.statSync(c).isFile()) return pathToFileURL(c).href
@@ -100,7 +126,7 @@ const CASES = [
   { label: 'subscribe (pro)', p: 'trustseal/billing/subscribe', body: { interval: 'monthly', plan: 'pro' }, state: null, expect: 'createSubscription' },
   { label: 'subscribe (business)', p: 'trustseal/billing/subscribe', body: { interval: 'monthly', plan: 'business' }, state: null, expect: 'createSubscription' },
   { label: 'reactivate', p: 'trustseal/billing/reactivate', body: {}, state: sub({ cancelAtCycleEnd: true }), expect: 'createSubscription' },
-  { label: 'upgrade', p: 'trustseal/billing/upgrade', body: {}, state: sub(), expect: 'updateSubscriptionPlan' },
+  { label: 'upgrade', p: 'trustseal/billing/upgrade', body: {}, state: sub(), expect: 'scheduleSubscriptionPlanChange', status: 202 }, // CHANGED 2026-12-22: /upgrade schedules the plan change for the next cycle (the immediate change is removed) — answered 202 (scheduled)
 ]
 for (const c of CASES) {
   const { POST } = await route(c.p)
@@ -125,7 +151,7 @@ for (const c of CASES) {
   const off = await route(c.p, true)
   reset(); S.user = { uid: 'u1', email: '' }; await seed(c.state)
   r = await off.POST(post(c.body))
-  ok(`${c.label}: control (pause lifted) reaches Razorpay (${c.expect})`, r.status === 200 && S.rzp.some(([f]) => f === c.expect))
+  ok(`${c.label}: control (pause lifted) reaches Razorpay (${c.expect})`, r.status === (c.status ?? 200) && S.rzp.some(([f]) => f === c.expect))
   ok(`${c.label}: control (pause lifted) reads the store`, S.reads > 0)
 }
 ok('no network attempt so far', netCalls === 0)
@@ -162,7 +188,10 @@ ok('no network attempt so far', netCalls === 0)
   const rec = (await S.mem.get('ts_subscriptions', 'u1')).data
   ok('webhook: renewal still accepted while paused (200)', r.status === 200)
   ok('webhook: renewal still extends currentEnd', rec.currentEnd === Math.floor(end / 1000) * 1000 && rec.status === 'active' && rec.plan === 'pro')
-  ok('webhook: makes no Razorpay mutation', !S.rzp.some(([f]) => f !== 'fetchSubscriptionSnapshot'))
+  // CHANGED (renewal payment verification): the renewal is verified through the READ-ONLY period
+  // verifier (allowed alongside the snapshot read); still no Razorpay mutation.
+  ok('webhook: makes no Razorpay mutation', !S.rzp.some(([f]) => f !== 'fetchSubscriptionSnapshot' && f !== 'verifyPeriodPaymentWithRazorpay'))
+  ok('webhook: the renewal extension was verified (read-only) before it applied', S.rzp.some(([f, id]) => f === 'verifyPeriodPaymentWithRazorpay' && id === 'sub_live_existing'))
 }
 { // reconcile cron
   const { GET } = await route('cron/billing-reconcile')
@@ -177,24 +206,31 @@ ok('no network attempt so far', netCalls === 0)
 }
 ok('no network attempt at all', netCalls === 0)
 
-// ── 3. Scope (static) ────────────────────────────────────────────
+// ── 3. Scope of the ORIGINAL PR #137 change (static, historical) ──
+// CHANGED 2026-12-21 (owner-approved): the scope check is pinned to PR #137's own, immutable commit
+// range ae87224..5b7f12f (5b7f12f = the PR #137 merge; ae87224 = its first parent, the production
+// base). It no longer compares the WORKING TREE with ae87224, which rejected every later, separately
+// reviewed billing change (e.g. the billing hold-compat Release 1). The pause's security contract
+// itself is enforced by the behavioural assertions above and the gate-order assertions below,
+// which run against the CURRENT code. Requires both commits in the clone (no shallow clone): a
+// missing commit makes git throw and the run fail — it is never skipped.
 const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf8' })
-const BASE = 'ae87224a49d5976fd6752ddec364731c6d04eae6'
-const changed = git('diff', '--name-only', BASE, '--').trim().split('\n').filter(Boolean)
-const untracked = git('ls-files', '--others', '--exclude-standard').trim().split('\n').filter(Boolean)
-const all = [...new Set([...changed, ...untracked])].sort()
+const PR137_BASE = 'ae87224a49d5976fd6752ddec364731c6d04eae6'
+const PR137_HEAD = '5b7f12f27e34ad33b6b7e02a14f89cef1c2145f6'
 const ALLOWED = ['app/api/trustseal/billing/reactivate/route.ts', 'app/api/trustseal/billing/subscribe/route.ts', 'app/api/trustseal/billing/upgrade/route.ts', 'lib/billing/pause.ts', 'scripts/test-trustseal-billing-emergency-pause.mjs']
-ok(`scope: only the pause module, the three routes and this test differ from ${BASE.slice(0, 7)} (got ${all.join(', ')})`, all.every((f) => ALLOWED.includes(f)))
+ok('scope: the PR #137 range is the merge and its first parent (provenance)', git('rev-parse', `${PR137_HEAD}^1`).trim() === PR137_BASE)
+const pr137 = git('diff', '--name-only', PR137_BASE, PR137_HEAD, '--').trim().split('\n').filter(Boolean).sort()
+ok(`scope: PR #137 (${PR137_BASE.slice(0, 7)}..${PR137_HEAD.slice(0, 7)}) changed EXACTLY the pause module, the three routes and this test (got ${pr137.join(', ')})`, JSON.stringify(pr137) === JSON.stringify([...ALLOWED].sort()))
 for (const f of ['app/api/trustseal/billing/cancel/route.ts', 'app/api/trustseal/billing/status/route.ts', 'app/api/trustseal/webhooks/razorpay/route.ts', 'app/api/cron/billing-reconcile/route.ts', 'lib/billing']) {
-  const d = git('diff', '--name-only', BASE, '--', f).trim().split('\n').filter((x) => x && x !== 'lib/billing/pause.ts')
-  ok(`scope: ${f} unchanged`, d.length === 0)
+  const d = git('diff', '--name-only', PR137_BASE, PR137_HEAD, '--', f).trim().split('\n').filter((x) => x && x !== 'lib/billing/pause.ts')
+  ok(`scope: PR #137 left ${f} unchanged`, d.length === 0)
 }
 for (const name of ['subscribe', 'reactivate', 'upgrade']) {
   const src = fs.readFileSync(path.join(ROOT, `app/api/trustseal/billing/${name}/route.ts`), 'utf8')
   const body = src.slice(src.indexOf('export async function POST'))
   const auth = body.indexOf("status: 401")
   const gate = body.indexOf('if (PAID_BILLING_PAUSED)')
-  const firstSide = Math.min(...['getStore(', 'getEntitlement(', 'getSubscription(', 'createSubscription(', 'updateSubscriptionPlan(', 'createPendingSubscription(', 'req.json('].map((k) => { const i = body.indexOf(k); return i < 0 ? Infinity : i }))
+  const firstSide = Math.min(...['getStore(', 'getEntitlement(', 'getSubscription(', 'createSubscription(', 'scheduleSubscriptionPlanChange(', 'planCycleEndUpgrade(', 'createPendingSubscription(', 'req.json('].map((k) => { const i = body.indexOf(k); return i < 0 ? Infinity : i }))
   ok(`${name}: gate follows the 401 check`, auth > 0 && gate > auth)
   ok(`${name}: gate precedes every store, Razorpay and body access`, gate > 0 && gate < firstSide)
 }

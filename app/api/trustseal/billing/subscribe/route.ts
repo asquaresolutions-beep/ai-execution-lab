@@ -14,7 +14,7 @@ import { getStore } from '@/lib/store/adapter'
 import { getEntitlement } from '@/lib/billing/entitlement'
 import { createPendingSubscription } from '@/lib/billing/writer'
 import { createSubscription } from '@/lib/billing/razorpay'
-import { planOption, isRazorpayConfigured } from '@/lib/billing/plans'
+import { planOption, isRazorpayConfigured, isPlanOptionSellable, PLAN_UNAVAILABLE_ERROR } from '@/lib/billing/plans'
 
 export const dynamic = 'force-dynamic'
 
@@ -41,6 +41,8 @@ export async function POST(req: Request) {
   } catch { /* empty */ }
   const opt = planOption(interval, plan)
   if (!opt) return NextResponse.json({ error: 'invalid_plan' }, { status: 400 })
+  // Business yearly is not sold until its Production plan variable is verified (lib/billing/plans.ts).
+  if (!isPlanOptionSellable(opt)) return NextResponse.json({ error: PLAN_UNAVAILABLE_ERROR, plan, interval }, { status: 409 })
 
   // The Razorpay plan id for this tier+interval must be configured (e.g.
   // RAZORPAY_PLAN_BUSINESS_MONTHLY). Until the Business SKU is set, business

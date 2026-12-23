@@ -10,6 +10,11 @@ import { planOption, isTestModeKey, isRazorpayConfigured, PLAN_OPTIONS } from '.
 import { pendingSubscription, parseRazorpayEvent } from '../lib/billing/webhook.ts'
 import { createPendingSubscription, applyAndUpsert } from '../lib/billing/writer.ts'
 import { deriveEntitlement, SUBSCRIPTIONS } from '../lib/billing/model.ts'
+// CHANGED 2026-12-21 (Release 1 paused first-grant hold): these assertions pin the subscription state
+// machine with paid billing ACTIVE. While PAID_BILLING_PAUSED is set, Release 1 holds a FIRST paid grant
+// (scripts/test-trustseal-billing-paused-grant.mjs pins that), so every call here passes UNPAUSED
+// explicitly. No assertion, input or expected value was changed.
+const UNPAUSED = { paused: false }
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -68,7 +73,7 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
     payload: { subscription: { entity: { id: 'sub_7', plan_id: 'plan_pro_monthly', status: 'active', current_start: T / 1000, current_end: (T / 1000) + 30 * 86400, notes: { uid: 'user_7' } } } },
   }, 'evt_act')
   ok('webhook-compat: parsed uid matches the created account', evt.uid === 'user_7')
-  const r = await applyAndUpsert(s, evt)
+  const r = await applyAndUpsert(s, evt, UNPAUSED)
   ok('webhook-compat: activation applies to the created subscription', r.applied && r.previousStatus === 'created' && r.nextStatus === 'active')
   ok('webhook-compat: account now entitled Pro', deriveEntitlement((await s.get(SUBSCRIPTIONS, 'user_7')).data, T + 2000).active === true)
 }
@@ -78,8 +83,8 @@ ok('pending: id == uid (one per account)', pend.id === 'user_1' && pend.accountI
   const s = fakeStore()
   await createPendingSubscription(s, { uid: 'user_c', interval: 'monthly', razorpaySubscriptionId: 'sub_c', razorpayPlanId: 'plan_pro_monthly' }, T)
   const mk = (event, over, atSec) => parseRazorpayEvent({ entity: 'event', event, created_at: atSec, payload: { subscription: { entity: { id: 'sub_c', plan_id: 'plan_pro_monthly', status: 'active', notes: { uid: 'user_c' }, ...over } } } }, event)
-  await applyAndUpsert(s, mk('subscription.activated', { current_start: T / 1000, current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 1))
-  const cancel = await applyAndUpsert(s, mk('subscription.cancelled', { current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 2))
+  await applyAndUpsert(s, mk('subscription.activated', { current_start: T / 1000, current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 1), UNPAUSED)
+  const cancel = await applyAndUpsert(s, mk('subscription.cancelled', { current_end: (T / 1000) + 30 * 86400 }, T / 1000 + 2), UNPAUSED)
   ok('cancel-lifecycle: cancelled applied, cancelAtCycleEnd set', cancel.nextStatus === 'cancelled' && (await s.get(SUBSCRIPTIONS, 'user_c')).data.cancelAtCycleEnd === true)
   const ent = deriveEntitlement((await s.get(SUBSCRIPTIONS, 'user_c')).data, T + 5 * 86400000)
   ok('cancel-lifecycle: still Pro until period end (server-authoritative)', ent.active === true)

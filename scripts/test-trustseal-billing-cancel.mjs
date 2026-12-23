@@ -6,6 +6,11 @@
 import fs from 'node:fs'
 import { parseRazorpayEvent, applyTransition, reconcileSubscription } from '../lib/billing/webhook.ts'
 import { deriveEntitlement, SUBSCRIPTIONS } from '../lib/billing/model.ts'
+// CHANGED 2026-12-21 (Release 1 paused first-grant hold): these assertions pin the subscription state
+// machine with paid billing ACTIVE. While PAID_BILLING_PAUSED is set, Release 1 holds a FIRST paid grant
+// (scripts/test-trustseal-billing-paused-grant.mjs pins that), so every call here passes UNPAUSED
+// explicitly. No assertion, input or expected value was changed.
+const UNPAUSED = { paused: false }
 
 let pass = 0, fail = 0
 const ok = (l, c) => { if (c) pass++; else { fail++; console.error(`✗ ${l}`) } }
@@ -36,7 +41,7 @@ ok('parse: absent → null', E('subscription.charged', 'c1').cancelAtCycleEnd ==
 // ── Fix #2 core: subscription.updated syncs the scheduled-cancel flag ──
 {
   const cur = sub() // active, not scheduled
-  const next = applyTransition(cur, E('subscription.updated', 'u2', { cancel_at_cycle_end: true }, T + 1))
+  const next = applyTransition(cur, E('subscription.updated', 'u2', { cancel_at_cycle_end: true }, T + 1), UNPAUSED)
   ok('updated: status STAYS active', next.status === 'active')
   ok('updated: cancelAtCycleEnd set true', next.cancelAtCycleEnd === true)
   ok('updated: currentEnd unchanged (still future)', next.currentEnd === cur.currentEnd)
@@ -46,18 +51,18 @@ ok('parse: absent → null', E('subscription.charged', 'c1').cancelAtCycleEnd ==
 }
 
 // ── updated clearing the flag (reactivation reflected by Razorpay) ──
-ok('updated: cancel flag false clears it', applyTransition(sub({ cancelAtCycleEnd: true }), E('subscription.updated', 'u3', { cancel_at_cycle_end: false }, T + 1)).cancelAtCycleEnd === false)
+ok('updated: cancel flag false clears it', applyTransition(sub({ cancelAtCycleEnd: true }), E('subscription.updated', 'u3', { cancel_at_cycle_end: false }, T + 1), UNPAUSED).cancelAtCycleEnd === false)
 
 // ── charged honors the flag (default false when absent) ──
-ok('charged: absent flag → cancelAtCycleEnd false (unchanged behavior)', applyTransition(sub(), E('subscription.charged', 'c2', {}, T + 1)).cancelAtCycleEnd === false)
+ok('charged: absent flag → cancelAtCycleEnd false (unchanged behavior)', applyTransition(sub(), E('subscription.charged', 'c2', {}, T + 1), UNPAUSED).cancelAtCycleEnd === false)
 
 // ── Fix #1 (reconcile): heal scheduled-cancel set directly in Razorpay ──
 {
   const snap = { subscriptionId: 'sub_C', status: 'active', uid: 'user_C', planId: 'plan_pro_yearly', currentStart: (T - 5 * 86400) * 1000, currentEnd: (T + 300 * 86400) * 1000, cancelAtCycleEnd: true }
-  const r = reconcileSubscription(sub({ cancelAtCycleEnd: false }), snap, T * 1000)
+  const r = reconcileSubscription(sub({ cancelAtCycleEnd: false }), snap, T * 1000, UNPAUSED)
   ok('reconcile: heals cancelAtCycleEnd true from snapshot', r.changed && r.next.cancelAtCycleEnd === true && r.next.status === 'active')
   // no drift when already matching
-  const r2 = reconcileSubscription(sub({ cancelAtCycleEnd: true }), snap, T * 1000)
+  const r2 = reconcileSubscription(sub({ cancelAtCycleEnd: true }), snap, T * 1000, UNPAUSED)
   ok('reconcile: no-op when flag already matches', r2.changed === false)
 }
 

@@ -3,15 +3,18 @@
 // Minimal admin guard for write/admin API routes. Checks a bearer token
 // against ADMIN_API_TOKEN. Returns the admin id when authorised, else null.
 // Swap for Firebase Auth custom claims when wiring to real accounts.
+// 2026-12-22: constant-time comparison (lib/security/safe-compare.ts); behaviour otherwise unchanged
+// (same header, same token, same { ok, adminId } result). This is a SHARED credential: it does not
+// identify an individual — routes that need one add their own check (lib/billing/operator-access.ts).
 // ─────────────────────────────────────────────────────────────────
+import { safeEqual, bearerToken } from '@/lib/security/safe-compare'
 
 const ADMIN_TOKEN = process.env.ADMIN_API_TOKEN || ''
 
 export function requireAdmin(req: Request): { ok: true; adminId: string } | { ok: false } {
   if (!ADMIN_TOKEN) return { ok: false }
-  const header = req.headers.get('authorization') || ''
-  const token = header.replace(/^Bearer\s+/i, '').trim()
-  if (token && token === ADMIN_TOKEN) return { ok: true, adminId: 'admin' }
+  const token = bearerToken(req)
+  if (token && safeEqual(token, ADMIN_TOKEN)) return { ok: true, adminId: 'admin' }
   return { ok: false }
 }
 
